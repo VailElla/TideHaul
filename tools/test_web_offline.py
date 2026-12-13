@@ -5,6 +5,9 @@ import http.server
 import json
 import os
 import re
+import select
+import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -21,6 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 _state = tempfile.TemporaryDirectory()
+unittest.addModuleCleanup(_state.cleanup)
 os.environ['TIDEHAUL_DATA_ROOT'] = _state.name
 
 from app import APP_VERSION, core, task_store
@@ -82,6 +86,42 @@ class DownloadTest(unittest.TestCase):
         manager._download.assert_called_once_with(running)
 
 
+class ProbeSocket(socket.socket):
+    """Apply one monotonic deadline to connect, send and every buffered HTTP read."""
+
+    def __init__(self, deadline):
+        super().__init__(socket.AF_INET, socket.SOCK_STREAM)
+        self.deadline = deadline
+
+    def set_remaining_timeout(self):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        self.settimeout(remaining)
+
+    def recv_into(self, *args, **kwargs):
+        # HTTPResponse reads both headers and body through socket.makefile().
+        # A fixed socket timeout would restart whenever a single byte arrives.
+        self.set_remaining_timeout()
+        return super().recv_into(*args, **kwargs)
+
+
+def probe_health(port, deadline):
+    with ProbeSocket(deadline) as sock:
+        sock.set_remaining_timeout()
+        sock.connect(('127.0.0.1', port))
+        sock.set_remaining_timeout()
+        sock.sendall(f'GET /health HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n\r\n'.encode('ascii'))
+        with http.client.HTTPResponse(sock) as response:
+            response.begin()
+            if response.status != 200:
+                return f'HTTP {response.status}'
+            payload = json.loads(response.read(256))
+            if isinstance(payload, dict) and payload.get('ok') is True:
+                return 'ready'
+            return 'invalid response'
+
+
 def wait_for_web(process, log, timeout=60):
     start = time.monotonic()
     deadline = start + timeout
@@ -102,21 +142,12 @@ def wait_for_web(process, log, timeout=60):
                 f'health={probe}, log_lines={len(text.splitlines())}')
         if match:
             port = int(match[1])
-            conn = http.client.HTTPConnection('127.0.0.1', port, timeout=min(1, remaining))
             try:
-                conn.request('GET', '/health')
-                with conn.getresponse() as response:
-                    probe = f'HTTP {response.status}'
-                    if response.status == 200:
-                        probe = 'invalid response'
-                        payload = json.loads(response.read(256))
-                        if (isinstance(payload, dict) and payload.get('ok') is True
-                                and process.poll() is None and time.monotonic() < deadline):
-                            return port
+                probe = probe_health(port, min(deadline, time.monotonic() + 1))
             except (OSError, http.client.HTTPException, ValueError) as exc:
                 probe = type(exc).__name__
-            finally:
-                conn.close()
+            if probe == 'ready' and process.poll() is None and time.monotonic() < deadline:
+                return port
         time.sleep(max(0, min(.1, deadline - time.monotonic())))
 
 
@@ -144,6 +175,71 @@ class StartupTest(unittest.TestCase):
             log.touch()
             with self.assertRaisesRegex(AssertionError, r'timeout: elapsed=.*exit=running, .*log_lines=0'):
                 wait_for_web(Mock(poll=Mock(return_value=None)), log, timeout=.1)
+
+    def test_health_deadline_and_connection_cleanup(self):
+        for slow in ('body', 'headers', None):
+            with self.subTest(slow=slow):
+                self.check_probe(slow)
+
+    def check_probe(self, slow):
+        disconnected = threading.Event()
+        completed = threading.Event()
+
+        class Health(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = b'{"ok": true}  '
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(body)))
+                if slow == 'headers':
+                    self.flush_headers()
+                else:
+                    self.end_headers()
+                # Each byte arrives inside the socket idle timeout, but the
+                # whole response takes longer than the startup budget.
+                try:
+                    if slow:
+                        for byte in (b'X-Pad: abcdefghijklmno\r\n' if slow == 'headers' else body):
+                            if select.select([self.connection], [], [], .08)[0]:
+                                if not self.connection.recv(1):
+                                    disconnected.set()
+                                return
+                            self.wfile.write(bytes([byte]))
+                    if slow == 'headers':
+                        self.end_headers()
+                    if slow != 'body':
+                        self.wfile.write(body)
+                    completed.set()
+                    self.connection.settimeout(2)
+                    if not self.connection.recv(1):
+                        disconnected.set()
+                except ConnectionError:
+                    disconnected.set()
+
+            def log_message(self, *args):
+                pass
+
+        with tempfile.TemporaryDirectory() as root, socketserver.TCPServer(('127.0.0.1', 0), Health) as server:
+            server.timeout = 3
+            log = Path(root) / 'server.log'
+            log.write_text(f'Web UI listening on http://127.0.0.1:{server.server_address[1]}')
+            worker = threading.Thread(target=server.handle_request)
+            worker.start()
+            process = Mock(poll=Mock(return_value=None))
+            try:
+                if slow:
+                    start = time.monotonic()
+                    with self.assertRaisesRegex(AssertionError, 'timeout: .*stage=health, health=TimeoutError'):
+                        wait_for_web(process, log, timeout=.5)
+                    elapsed = time.monotonic() - start
+                    self.assertGreaterEqual(elapsed, .5)
+                    self.assertLess(elapsed, .9)
+                else:
+                    self.assertEqual(wait_for_web(process, log, timeout=3), server.server_address[1])
+            finally:
+                worker.join(timeout=4)
+            self.assertFalse(worker.is_alive())
+            self.assertTrue(disconnected.is_set())
+            self.assertEqual(completed.is_set(), not slow)
 
     def test_listener_without_healthy_response_is_not_ready(self):
         class Unhealthy(http.server.BaseHTTPRequestHandler):
