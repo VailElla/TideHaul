@@ -1,5 +1,6 @@
 """Offline Web UI startup and HTTP boundary tests on Unix and Windows."""
 
+import http.client
 import http.server
 import json
 import os
@@ -81,10 +82,94 @@ class DownloadTest(unittest.TestCase):
         manager._download.assert_called_once_with(running)
 
 
+def wait_for_web(process, log, timeout=60):
+    start = time.monotonic()
+    deadline = start + timeout
+    probe = 'not attempted'
+    while True:
+        code = process.poll()
+        text = log.read_text(encoding='utf-8', errors='replace')
+        match = re.search(r'Web UI listening on http://127\.0\.0\.1:(\d+)', text)
+        remaining = deadline - time.monotonic()
+        if code is not None or remaining <= 0:
+            # Allow-list markers only: stderr can contain paths, URLs and credentials.
+            stages = re.findall(r'Web startup: (preparing state|loading downloads)', text)
+            stage = 'health' if match else stages[-1] if stages else 'before startup markers'
+            reason = 'early exit' if code is not None else 'timeout'
+            raise AssertionError(
+                f'Web startup {reason}: elapsed={time.monotonic() - start:.3f}s, '
+                f'exit={code if code is not None else "running"}, stage={stage}, '
+                f'health={probe}, log_lines={len(text.splitlines())}')
+        if match:
+            port = int(match[1])
+            conn = http.client.HTTPConnection('127.0.0.1', port, timeout=min(1, remaining))
+            try:
+                conn.request('GET', '/health')
+                with conn.getresponse() as response:
+                    probe = f'HTTP {response.status}'
+                    if response.status == 200:
+                        probe = 'invalid response'
+                        payload = json.loads(response.read(256))
+                        if (isinstance(payload, dict) and payload.get('ok') is True
+                                and process.poll() is None and time.monotonic() < deadline):
+                            return port
+            except (OSError, http.client.HTTPException, ValueError) as exc:
+                probe = type(exc).__name__
+            finally:
+                conn.close()
+        time.sleep(max(0, min(.1, deadline - time.monotonic())))
+
+
+class StartupTest(unittest.TestCase):
+    def test_early_exit_redacts_output(self):
+        with tempfile.TemporaryDirectory() as root:
+            log = Path(root) / 'server.log'
+            with log.open('wb') as output:
+                child = subprocess.Popen([sys.executable, '-c',
+                                          'print("Web startup: preparing state"); '
+                                          'print("https://private.invalid/?token=secret"); raise SystemExit(23)'],
+                                         stdout=output, stderr=subprocess.STDOUT)
+            try:
+                expected = r'early exit: elapsed=.*exit=23, stage=preparing state'
+                with self.assertRaisesRegex(AssertionError, expected) as error:
+                    wait_for_web(child, log)
+                self.assertNotIn('secret', str(error.exception))
+                self.assertNotIn('private', str(error.exception))
+            finally:
+                WebTest.stop(child)
+
+    def test_timeout_without_output(self):
+        with tempfile.TemporaryDirectory() as root:
+            log = Path(root) / 'server.log'
+            log.touch()
+            with self.assertRaisesRegex(AssertionError, r'timeout: elapsed=.*exit=running, .*log_lines=0'):
+                wait_for_web(Mock(poll=Mock(return_value=None)), log, timeout=.1)
+
+    def test_listener_without_healthy_response_is_not_ready(self):
+        class Unhealthy(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(503)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Unhealthy) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                with tempfile.TemporaryDirectory() as root:
+                    log = Path(root) / 'server.log'
+                    log.write_text(f'Web UI listening on http://127.0.0.1:{server.server_port}')
+                    with self.assertRaisesRegex(AssertionError, 'timeout: .*stage=health, health=HTTP 503'):
+                        wait_for_web(Mock(poll=Mock(return_value=None)), log, timeout=.5)
+            finally:
+                server.shutdown()
+
+
 class WebTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.tmp = tempfile.TemporaryDirectory(prefix='link-web-test-')
+        cls.tmp = tempfile.TemporaryDirectory(prefix='tidehaul-web-test-')
         cls.addClassCleanup(cls.tmp.cleanup)
         cls.root = Path(cls.tmp.name).resolve()
         cls.data = cls.root / 'state'
@@ -100,16 +185,8 @@ class WebTest(unittest.TestCase):
             running = subprocess.Popen(cls.command(cls.data, 0), cwd=ROOT, env=cls.env, stdout=output,
                                        stderr=subprocess.STDOUT)
         cls.addClassCleanup(cls.stop, running)
-        for _ in range(200):
-            text = log.read_text(encoding='utf-8', errors='replace')
-            if match := re.search(r'listening on http://127\.0\.0\.1:(\d+)', text):
-                cls.port = int(match[1])
-                cls.origin = 'http://127.0.0.1:' + match[1]
-                return
-            if running.poll() is not None:
-                break
-            time.sleep(.05)
-        raise AssertionError(text)
+        cls.port = wait_for_web(running, log)
+        cls.origin = f'http://127.0.0.1:{cls.port}'
 
     @staticmethod
     def stop(process):

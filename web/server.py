@@ -497,6 +497,7 @@ def main():
     os.environ['TIDEHAUL_DATA_ROOT'] = str(data_dir / 'core')
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s',
                         filename=args.log_file, encoding='utf-8')
+    log.info('Web startup: preparing state')
     data_dir.mkdir(parents=True, exist_ok=True)
     download_dir = args.download_dir.expanduser().resolve()
     download_dir.mkdir(parents=True, exist_ok=True)
@@ -510,6 +511,7 @@ def main():
         except OSError as exc:
             parser.exit(1, f'无法监听本机端口 {args.port}：{exc}\n')
         with server:
+            log.info('Web startup: loading downloads')
             server.downloads = Downloads(download_dir, args.pan_engine.expanduser().resolve())
             stack.callback(server.downloads.close)
             shutdown_event = threading.Event()
