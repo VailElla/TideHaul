@@ -8,7 +8,6 @@ package telegram
 import (
 	"bufio"
 	"context"
-	"embed"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -18,7 +17,6 @@ import (
 	"net/url"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -36,40 +34,6 @@ import (
 
 // ProviderID 是队列里 Telegram 任务的平台 ID。
 const ProviderID = "telegram"
-
-// 内置的 api_id / api_hash（每个 Telegram 客户端软件都要有自己的一对，在 my.telegram.org 申请）。
-// 放在 builtin/api.txt（不进 Git，见 builtin/README.md），编译时嵌进来；也可以用
-// -ldflags "-X pandl/internal/provider/telegram.builtinAPIID=… -X …builtinAPIHash=…" 写入。
-// 都没有的时候，用户在登录窗口里填自己申请的。
-var (
-	builtinAPIID   string
-	builtinAPIHash string
-)
-
-//go:embed builtin
-var builtinFS embed.FS
-
-func init() {
-	if builtinAPIID != "" {
-		return
-	}
-	data, err := builtinFS.ReadFile("builtin/api.txt")
-	if err != nil {
-		return
-	}
-	for _, line := range strings.Split(string(data), "\n") {
-		k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
-		if !ok {
-			continue
-		}
-		switch strings.TrimSpace(strings.ToLower(k)) {
-		case "api_id":
-			builtinAPIID = strings.TrimSpace(v)
-		case "api_hash":
-			builtinAPIHash = strings.TrimSpace(v)
-		}
-	}
-}
 
 // filePoolSize 是每个数据中心用来下载文件的连接数（每条连接同一时间只跑一个请求）。
 const filePoolSize = 8
@@ -154,8 +118,8 @@ func (m *Manager) SetProxy(p string) {
 
 // Status 是给界面显示的登录状态。
 type Status struct {
-	HasAPI     bool   `json:"hasApi"`     // 有可用的 api_id（内置的或自己填的）
-	BuiltinAPI bool   `json:"builtinApi"` // 软件里内置了 api_id
+	HasAPI     bool   `json:"hasApi"`     // 有可用的 api_id
+	BuiltinAPI bool   `json:"builtinApi"` // 兼容旧协议，始终为 false
 	CustomAPI  bool   `json:"customApi"`  // 正在用自己填的 api_id
 	APIID      int    `json:"apiId"`      // 自己填的 api_id（不回显 api_hash）
 	LoggedIn   bool   `json:"loggedIn"`
@@ -167,7 +131,7 @@ type Status struct {
 func (m *Manager) Status() Status {
 	id, _ := m.store.apiCreds()
 	_, _, err := m.creds()
-	st := Status{HasAPI: err == nil, BuiltinAPI: builtinID() != 0, CustomAPI: id != 0, APIID: id}
+	st := Status{HasAPI: err == nil, CustomAPI: id != 0, APIID: id}
 	if u := m.store.user(); u != nil && m.store.hasSession() {
 		st.LoggedIn, st.User = true, u
 	}
@@ -179,7 +143,7 @@ func (m *Manager) Status() Status {
 	return st
 }
 
-// SetAPI 设置自己申请的 api_id / api_hash（id 为 0 表示改回用内置的）。换了 api_id 要重新登录。
+// SetAPI 设置自己申请的 api_id / api_hash（id 为 0 表示清除）。换了 api_id 要重新登录。
 func (m *Manager) SetAPI(ctx context.Context, id int, hash string) error {
 	hash = strings.TrimSpace(hash)
 	if id != 0 && (id < 0 || len(hash) != 32 || !isHex(hash)) {
@@ -217,21 +181,10 @@ func isHex(s string) bool {
 	return true
 }
 
-func builtinID() int {
-	id, _ := strconv.Atoi(strings.TrimSpace(builtinAPIID))
-	if id <= 0 || len(strings.TrimSpace(builtinAPIHash)) != 32 {
-		return 0
-	}
-	return id
-}
-
-// creds 返回要用的 api_id / api_hash：自己填的优先，否则用内置的。
+// TideHaul never embeds Telegram credentials.
 func (m *Manager) creds() (int, string, error) {
 	if id, hash := m.store.apiCreds(); id != 0 && hash != "" {
 		return id, hash, nil
-	}
-	if id := builtinID(); id != 0 {
-		return id, strings.TrimSpace(builtinAPIHash), nil
 	}
 	return 0, "", ErrNoAPI
 }

@@ -72,7 +72,7 @@ _TEMPLATE = r"""<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="generator" content="链接解析下载器">
+<meta name="generator" content="TideHaul">
 <title>%%TITLE%%</title>
 <style>
 /* 字体：VDSans / VDSerif（SIL Open Font License 1.1） */
@@ -780,7 +780,7 @@ addEventListener('keydown', function (e) {
 function drawTop() {
   var m = D.meta, o = D.options;
   var top = document.getElementById('top');
-  top.append(h('div', {class: 'brandline'}, h('span', {class: 'logo'}), h('b', null, '评论存档'), '· 链接解析下载器',
+  top.append(h('div', {class: 'brandline'}, h('span', {class: 'logo'}), h('b', null, '评论存档'), '· TideHaul',
     h('button', {class: 'iconb', id: 'theme'})));
   top.querySelector('.logo').innerHTML = LOGO;
   var info = h('div', null, h('h1', null, m.title),
@@ -968,7 +968,7 @@ function barH() {
 }
 addEventListener('resize', barH);
 
-document.getElementById('foot').append(h('span', {class: 'logo'}), '这份评论存档由「链接解析下载器」生成，数据来自 ' + PF + ' 公开的评论区。',
+document.getElementById('foot').append(h('span', {class: 'logo'}), '这份评论存档由「TideHaul」生成，数据来自 ' + PF + ' 公开的评论区。',
   h('br'), '评论的内容和图片属于各自的作者，请只用于个人存档、阅读和研究。动图没有保存，点开会在浏览器里打开原图。');
 document.querySelector('#foot .logo').innerHTML = LOGO;
 drawOverview();

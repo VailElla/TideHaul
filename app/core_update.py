@@ -249,7 +249,7 @@ def is_prerelease(v):
 
 
 # ---------------------------------------------------------------- 下载
-_UA = {'User-Agent': 'LinkDownloader-core-update'}
+_UA = {'User-Agent': 'TideHaul-core-update'}
 
 
 def _open(url, timeout):

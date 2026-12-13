@@ -2,13 +2,13 @@
   color-scheme: light;
   font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
   color: #19192b;
-  background: #f5f5f9;
+  background: #f3f7f7;
   --ink: #19192b;
   --muted: #606174;
   --line: #e5e5ee;
-  --accent: #5143bc;
-  --accent-strong: #42349e;
-  --accent-bg: #efedfb;
+  --accent: #006b69;
+  --accent-strong: #005553;
+  --accent-bg: #e1f5f1;
   --error: #ae2441;
 }
 
@@ -20,7 +20,7 @@ button { cursor: pointer; }
 button:disabled { cursor: wait; opacity: .6; }
 button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible,
 details summary:focus-visible, [role="tabpanel"]:focus-visible {
-  outline: 3px solid #8273e4;
+  outline: 3px solid #299d97;
   outline-offset: 3px;
 }
 
@@ -35,7 +35,7 @@ details summary:focus-visible, [role="tabpanel"]:focus-visible {
 .identity { font-size: 1rem; }
 .brand-icon {
   position: relative; flex: 0 0 34px; height: 34px; border-radius: 10px;
-  background: linear-gradient(145deg, #6757d1, #4d3ba9);
+  background: linear-gradient(145deg, #00a19b, #075873);
 }
 .brand-icon::before, .brand-icon::after {
   content: ""; position: absolute; width: 12px; height: 6px;

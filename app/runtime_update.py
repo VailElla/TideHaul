@@ -25,7 +25,7 @@ CHECK_EVERY = 7 * 86400
 
 _REPO = 'denoland/deno'
 _API = f'https://api.github.com/repos/{_REPO}/releases/latest'
-_UA = {'User-Agent': 'LinkDownloader-runtime', 'Accept': 'application/vnd.github+json'}
+_UA = {'User-Agent': 'TideHaul-runtime', 'Accept': 'application/vnd.github+json'}
 _lock = threading.Lock()
 _verified = None            # (修改时间, 大小)：这次启动后已经核对过哈希的那个 deno.exe
 log = None                  # 可选：log(level, msg)，由界面接到日志页

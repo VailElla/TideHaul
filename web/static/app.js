@@ -29,7 +29,7 @@ function notify(text, error = false) {
 async function request(path, data) {
   const options = data === undefined ? {} : {
     method: 'POST',
-    headers: {'Content-Type': 'application/json', 'X-Link-Downloader': '1'},
+    headers: {'Content-Type': 'application/json', 'X-TideHaul': '1'},
     body: JSON.stringify(data)
   };
   const response = await fetch(path, options);
@@ -296,7 +296,7 @@ async function refresh() {
   if (sequence < appliedSequence) return;
   appliedSequence = sequence;
   get('service').classList.add('online');
-  get('service').textContent = '本机服务运行中';
+  get('service').textContent = 'v' + result.version + ' · 本机运行中';
   get('directory').textContent = result.directory;
   const modules = [result.panError || '网盘引擎已就绪', result.ffmpeg ? '' : 'FFmpeg 未就绪'];
   get('pan-status').textContent = modules.filter(Boolean).join(' · ');

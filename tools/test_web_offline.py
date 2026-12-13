@@ -1,5 +1,6 @@
 """Offline Web UI startup and HTTP boundary tests on Unix and Windows."""
 
+import http.server
 import json
 import os
 import re
@@ -18,7 +19,10 @@ from unittest.mock import Mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from app import core, task_store
+_state = tempfile.TemporaryDirectory()
+os.environ['TIDEHAUL_DATA_ROOT'] = _state.name
+
+from app import APP_VERSION, core, task_store
 from web.server import Downloads
 
 
@@ -136,13 +140,60 @@ class WebTest(unittest.TestCase):
 
     def test_startup_and_static_assets(self):
         self.assertEqual(json.loads(self.request('/health')), {'ok': True})
+        self.assertEqual(self.request('/LICENSE'), (ROOT / 'LICENSE').read_bytes())
+        self.assertIn(b'TideHaul', self.request('/'))
         self.assertIn(b'/app.js', self.request('/'))
         self.assertTrue(self.request('/app.js'))
         self.assertTrue(self.request('/style.css'))
         overview = json.loads(self.request('/api/overview'))
         self.assertEqual(Path(overview['directory']), self.downloads)
+        self.assertEqual(overview['version'], APP_VERSION)
         self.assertTrue(overview['panError'])
-        self.assertTrue((self.data / 'VideoDownloader' / 'history.db').is_file())
+        self.assertTrue((self.data / 'core' / 'history.db').is_file())
+
+    def test_loopback_download_and_history(self):
+        payload = b'\x00\x00\x00\x18ftypmp42' + bytes(range(256)) * 64
+
+        class Media(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header('Content-Type', 'video/mp4')
+                self.send_header('Content-Length', str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Media)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        url = f'http://127.0.0.1:{server.server_port}/fixture.mp4'
+        headers = {'Origin': self.origin, 'X-TideHaul': '1', 'Content-Type': 'application/json'}
+
+        def wait_for(key, identifier, states):
+            for _ in range(300):
+                result = json.loads(self.request('/api/overview'))
+                for item in result[key]:
+                    if item['id'] == identifier and item['state'] in states:
+                        return item
+                time.sleep(.1)
+            self.fail(f'{key} did not reach {states}')
+
+        parsed = self.request('/api/parse', data={'text': url}, headers=headers)
+        job = wait_for('jobs', json.loads(parsed)['ids'][0], {'ready', 'error'})
+        self.assertEqual(job['state'], 'ready', job)
+        body = {'job': job['id'], 'video': 0, 'quality': 0}
+        added = self.request('/api/download-video', data=body, headers=headers)
+        task = wait_for('tasks', json.loads(added)['task'], {'done', 'failed'})
+        self.assertEqual(task['state'], 'done', task)
+        self.assertEqual((self.downloads / task['file']).read_bytes(), payload)
+        for _ in range(50):
+            if json.loads(self.request('/api/overview'))['history']:
+                return
+            time.sleep(.1)
+        self.fail('missing download history')
 
     def test_distinct_ports_cannot_share_data(self):
         result = subprocess.run(self.command(self.data, 0), cwd=ROOT, env=self.env,
@@ -160,13 +211,13 @@ class WebTest(unittest.TestCase):
     def test_browser_request_checks(self):
         self.request('/health', 403, headers={'Host': 'other.invalid'})
         self.request('/api/overview', 403, headers={'Sec-Fetch-Site': 'cross-site'})
-        headers = {'Origin': self.origin, 'X-Link-Downloader': '1', 'Content-Type': 'application/json'}
+        headers = {'Origin': self.origin, 'X-TideHaul': '1', 'Content-Type': 'application/json'}
         self.request('/api/parse', 403, data={'text': 'not a link'})
         self.request('/api/parse', 403, data={'text': 'not a link'}, headers={**headers, 'Origin': 'https://other.invalid'})
         self.request('/api/parse', 400, data={'text': 'not a link'}, headers=headers)
 
     def test_mixed_links_keep_video_without_pan_engine(self):
-        headers = {'Origin': self.origin, 'X-Link-Downloader': '1', 'Content-Type': 'application/json'}
+        headers = {'Origin': self.origin, 'X-TideHaul': '1', 'Content-Type': 'application/json'}
         share = 'pan.baidu.com/s/1Example'
         magnet = 'magnet:?xt=urn:btih:' + 'a' * 40 + '&tr=https://tracker.example.invalid/announce'
         video = self.origin + '/example.mp4'
@@ -189,21 +240,21 @@ class WebTest(unittest.TestCase):
                     cwd=ROOT, env={**env, 'XDG_STATE_HOME': state},
                     capture_output=True, text=True, timeout=8, check=True,
                 )
-                self.assertEqual(Path(result.stdout.strip()), base / 'link-downloader')
+                self.assertEqual(Path(result.stdout.strip()), base / 'tidehaul')
 
     @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux headless behavior')
     def test_linux_headless_open_folder(self):
-        headers = {'Origin': self.origin, 'X-Link-Downloader': '1', 'Content-Type': 'application/json'}
+        headers = {'Origin': self.origin, 'X-TideHaul': '1', 'Content-Type': 'application/json'}
         response = self.request('/api/open-folder', 400, data={}, headers=headers)
         self.assertIn('没有图形桌面', json.loads(response)['error'])
         self.request('/health')
 
     def test_bilibili_uses_isolated_data(self):
-        isolated = self.data / 'VideoDownloader'
+        isolated = self.data / 'core'
         result = subprocess.run(
             [sys.executable, '-X', 'utf8', '-c',
              'from app import bilibili; assert not bilibili.load_cookies(); print(bilibili.DATA_DIR)'],
-            cwd=ROOT, env={**self.env, 'LINK_DOWNLOADER_DATA_ROOT': str(isolated)},
+            cwd=ROOT, env={**self.env, 'TIDEHAUL_DATA_ROOT': str(isolated)},
             capture_output=True, encoding='utf-8', timeout=8, check=True,
         )
         self.assertEqual(Path(result.stdout.strip()), isolated)

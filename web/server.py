@@ -16,6 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import count
 from pathlib import Path
 
+from app import APP_NAME, APP_VERSION
 from .pan import PanEngine, PanError
 
 
@@ -33,18 +34,18 @@ CONTENT = {
     '/app.js': ('app.js', 'text/javascript; charset=utf-8'),
     '/style.css': ('style.css', 'text/css; charset=utf-8'),
 }
-log = logging.getLogger('link-downloader')
+log = logging.getLogger('tidehaul')
 
 
 def default_data_dir():
     if os.name == 'nt':
         local = os.environ.get('LOCALAPPDATA')
-        return (Path(local) if local else Path.home() / 'AppData' / 'Local') / 'LinkDownloaderWeb'
+        return (Path(local) if local else Path.home() / 'AppData' / 'Local') / 'TideHaul'
     if sys.platform == 'darwin':
-        return Path.home() / 'Library' / 'Application Support' / 'LinkDownloaderWeb'
+        return Path.home() / 'Library' / 'Application Support' / 'TideHaul'
     xdg_state = Path(os.environ.get('XDG_STATE_HOME', ''))
     state = xdg_state if xdg_state.is_absolute() else Path.home() / '.local' / 'state'
-    return state / 'link-downloader'
+    return state / 'tidehaul'
 
 
 @contextmanager
@@ -81,7 +82,7 @@ class InputError(ValueError):
 
 class Downloads:
     def __init__(self, download_dir, pan_binary):
-        from app import APP_VERSION, core, task_store
+        from app import core, task_store
         from app.config import DATA, Settings, ffmpeg_dir
         from app.history import History
 
@@ -141,7 +142,7 @@ class Downloads:
             else:
                 self.pan_error = ''
         history.sort(key=lambda item: item['ts'], reverse=True)
-        return {'jobs': jobs, 'tasks': tasks, 'history': history[:100], 'directory': str(self.folder),
+        return {'version': APP_VERSION, 'jobs': jobs, 'tasks': tasks, 'history': history[:100], 'directory': str(self.folder),
                 'ffmpeg': self.ffmpeg, 'pan': self.pan_version, 'panError': self.pan_error}
 
     @staticmethod
@@ -273,7 +274,7 @@ class Downloads:
                     self.jobs[job_id].update(session=result['sessionId'], entries={'': result['entries'] or []})
                     note = result['downloadNote']
                     if note and link['provider'] in ('baidu', 'quark', 'pan123'):
-                        note = '此分享需要网盘账号，请在桌面版登录后打开此分享并下载。'
+                        note = '此分享需要网盘账号，TideHaul 不支持登录。'
                     self.update(job_id, state='ready', title=result['title'], platform=result['providerName'],
                                 dirs=[], entries=result['entries'] or [], note=note, error='')
         except PanError as exc:
@@ -403,7 +404,7 @@ class Downloads:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = 'LinkDownloader'
+    server_version = f'{APP_NAME}/{APP_VERSION}'
     timeout = 5  # Bound idle sockets while the server waits for request handlers to exit.
     post_routes = {
         '/api/parse': 'submit',
@@ -437,12 +438,14 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get('Host') != host or self.headers.get('Sec-Fetch-Site') == 'cross-site':
             return False
         return not mutation or (self.headers.get('Origin') == f'http://{host}'
-                                and self.headers.get('X-Link-Downloader') == '1'
+                                and self.headers.get('X-TideHaul') == '1'
                                 and self.headers.get_content_type() == 'application/json')
 
     def do_GET(self):
         if not self.authorized():
             self.respond(403, {'error': '仅接受本机 Web 界面的请求'})
+        elif self.path == '/LICENSE':
+            self.respond(200, (ROOT / 'LICENSE').read_bytes(), 'text/plain; charset=utf-8')
         elif self.path in CONTENT:
             filename, content_type = CONTENT[self.path]
             self.respond(200, (STATIC / filename).read_bytes(), content_type)
@@ -480,9 +483,10 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--version', action='version', version=f'{APP_NAME} {APP_VERSION}')
     parser.add_argument('--port', type=int, default=8787)
     parser.add_argument('--data-dir', type=Path, default=default_data_dir())
-    parser.add_argument('--download-dir', type=Path, default=Path.home() / 'Downloads' / '链接解析下载器')
+    parser.add_argument('--download-dir', type=Path, default=Path.home() / 'Downloads' / 'TideHaul')
     engine = 'pan-engine.exe' if os.name == 'nt' else 'pan-engine'
     parser.add_argument('--pan-engine', type=Path, default=ROOT / 'build' / engine)
     parser.add_argument('--log-file', type=Path, help='append logs to this file instead of stderr')
@@ -490,7 +494,7 @@ def main():
     os.umask(0o077)
     data_dir = args.data_dir.expanduser().resolve()
     # Point only the application at this data, not APPDATA for the entire process.
-    os.environ['LINK_DOWNLOADER_DATA_ROOT'] = str(data_dir / 'VideoDownloader')
+    os.environ['TIDEHAUL_DATA_ROOT'] = str(data_dir / 'core')
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s',
                         filename=args.log_file, encoding='utf-8')
     data_dir.mkdir(parents=True, exist_ok=True)

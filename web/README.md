@@ -1,4 +1,4 @@
-# 本机 Web UI
+# TideHaul 本机 Web UI
 
 Windows、macOS 和 Linux 都可从源码运行。Web UI 复用视频和图文解析、格式选择、下载队列，以及网盘分享和 BT 引擎；无需打开桌面客户端。
 
@@ -23,7 +23,7 @@ try {
 }
 ```
 
-运行 `.\web\start-windows.bat`，或双击 `web\start-windows.bat`。在同一台 Windows 电脑打开 [127.0.0.1:8787](http://127.0.0.1:8787/)。手动运行时可在终端按 `Ctrl+C` 退出。Web UI 状态默认放在 `%LOCALAPPDATA%\LinkDownloaderWeb`，文件下载到 `%USERPROFILE%\Downloads\链接解析下载器`。Web UI 不会从桌面版自动迁移登录、配置或历史。
+运行 `.\web\start-windows.bat`，或双击 `web\start-windows.bat`。在同一台 Windows 电脑打开 [127.0.0.1:8787](http://127.0.0.1:8787/)。手动运行时可在终端按 `Ctrl+C` 退出。Web UI 状态默认放在 `%LOCALAPPDATA%\TideHaul`，文件下载到 `%USERPROFILE%\Downloads\TideHaul`。Web UI 不会从桌面版自动迁移登录、配置或历史。
 
 ## macOS 启动
 
@@ -36,7 +36,7 @@ uv pip install -r web/requirements.txt
 .venv/bin/python -m web.server
 ```
 
-浏览器地址同为 [127.0.0.1:8787](http://127.0.0.1:8787/)。macOS 默认状态目录为 `~/Library/Application Support/LinkDownloaderWeb`，下载目录为 `~/Downloads/链接解析下载器`。
+浏览器地址同为 [127.0.0.1:8787](http://127.0.0.1:8787/)。macOS 默认状态目录为 `~/Library/Application Support/TideHaul`，下载目录为 `~/Downloads/TideHaul`。
 
 ## Linux 启动
 
@@ -54,7 +54,7 @@ uv pip install -r web/requirements.txt
 (cd pan && go build -mod=readonly -tags nowebtorrent,purego_utp -trimpath -ldflags '-s -w' -o ../build/pan-engine ./cmd/pan-engine)
 ```
 
-浏览器地址为 [127.0.0.1:8787](http://127.0.0.1:8787/)。状态默认存放于 `~/.local/state/link-downloader`；设置了绝对路径的 `XDG_STATE_HOME` 时使用 `$XDG_STATE_HOME/link-downloader`。下载目录默认为 `~/Downloads/链接解析下载器`。无桌面服务器可正常解析和下载，但不能从页面打开主机上的文件管理器。
+浏览器地址为 [127.0.0.1:8787](http://127.0.0.1:8787/)。状态默认存放于 `~/.local/state/tidehaul`；设置了绝对路径的 `XDG_STATE_HOME` 时使用 `$XDG_STATE_HOME/tidehaul`。下载目录默认为 `~/Downloads/TideHaul`。无桌面服务器可正常解析和下载，但不能从页面打开主机上的文件管理器。
 
 **从另一台电脑访问无桌面 Linux 主机**：保留服务的回环监听，用已授权的 SSH 连接转发（下例中两端都用同一端口，因为服务校验 HTTP Host 和 Origin）：
 
@@ -66,16 +66,16 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8787:127.0.0.1:8787 user@linux-h
 
 各平台均可用 `--port`、`--data-dir`、`--download-dir` 和 `--pan-engine` 指定目录或端口，用 `--log-file` 将服务日志写入文件。参数可直接传给启动脚本。更新源码后，如需使用网盘或 BT，请按上面的命令重新编译对应版本的网盘引擎。
 
-Web 版支持无需账号的来源和带提取码的网盘分享。百度网盘、夸克网盘和 123 云盘的分享可在 Web 版浏览目录。遇到图片验证码或要求账号才能下载的分享时，请在桌面版打开原链接并完成验证或登录，然后在桌面版下载。桌面版和 Web 版各自保存账号。站点登录、网盘账号管理、Telegram 和 Google Drive 备份可使用桌面客户端。
+Web 版支持无需账号的来源和带提取码的网盘分享。百度网盘、夸克网盘和 123 云盘的分享可在 Web 版浏览目录。暂不支持登录、需要账号的分享、交互验证码、Telegram 或 Google Drive 备份。
 
 ## 同机程序调用
 
-服务只监听 `127.0.0.1`，API 和 Web 页面共用端口。`GET /health` 检查 HTTP 服务，`GET /api/overview` 查询解析结果、下载任务和历史。发送 JSON 写请求时，请设置 `Origin` 为当前回环服务地址、`X-Link-Downloader: 1`、`Content-Type: application/json`。例如：
+服务只监听 `127.0.0.1`，API 和 Web 页面共用端口。`GET /health` 检查 HTTP 服务，`GET /api/overview` 查询解析结果、下载任务和历史。发送 JSON 写请求时，请设置 `Origin` 为当前回环服务地址、`X-TideHaul: 1`、`Content-Type: application/json`。例如：
 
 ```powershell
 $base = 'http://127.0.0.1:8787'
 Invoke-RestMethod "$base/health"
-$headers = @{ Origin = $base; 'X-Link-Downloader' = '1' }
+$headers = @{ Origin = $base; 'X-TideHaul' = '1' }
 $body = @{ text = 'https://www.example.com/video.mp4' } | ConvertTo-Json -Compress
 # 把示例地址替换为实际获许可的媒体链接。
 Invoke-RestMethod "$base/api/parse" -Method Post -Headers $headers -ContentType 'application/json' -Body $body

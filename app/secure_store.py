@@ -149,7 +149,7 @@ def parse_cookies(text):
 
 
 def dump_cookies(cookies):
-    lines = [_HEADER, '# 由链接解析下载器保存\n\n']
+    lines = [_HEADER, '# 由TideHaul保存\n\n']
     for c in cookies:
         name, value = (c.name, c.value) if c.value is not None else ('', c.name)
         prefix = '#HttpOnly_' if c.has_nonstandard_attr('HttpOnly') else ''
