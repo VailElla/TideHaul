@@ -1,4 +1,4 @@
-"""历史：数据存在数据目录（%APPDATA%\\VideoDownloader）的 history.db（手机版在 App 私有目录），电脑版和手机版共用这份代码。
+"""历史记录保存在 TideHaul 数据目录（TIDEHAUL_DATA_ROOT）的 history.db 文件中。
 
 两种记录：
 - downloads 下载记录：下载好的视频。用于「已下载过」提示、侧边栏「最近下载」和视频分区。

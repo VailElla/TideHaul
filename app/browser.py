@@ -1,7 +1,7 @@
 """内置浏览器：独立配置的 Edge（没有就用 Chrome）+ Chrome DevTools 协议（CDP）。
 
 不内嵌浏览器内核（QtWebEngine 会让安装包大 100 MB 以上），而是用电脑上已有的 Edge / Chrome，
-给它一个只属于本软件的配置目录（%APPDATA%\\VideoDownloader\\browser），通过 CDP 和它说话：
+给它一个只属于本软件的配置目录（TIDEHAUL_DATA_ROOT\\browser），通过 CDP 和它说话：
 - 网站登录：在这个浏览器窗口里登录网站，再让浏览器把它自己解密好的 Cookie 交出来
   （新版 Chrome / Edge 的 Cookie 加了密，从外面读不出来；这样就绕开了）。
 - 网页资源嗅探：页面真正播放视频时监听网络请求（见 sniffer.py）。

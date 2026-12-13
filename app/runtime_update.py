@@ -3,7 +3,7 @@
 yt-dlp 从 2025.11 起解 YouTube 的验证要靠外部 JS 运行时（推荐 Deno）。普通用户的电脑上既没有 Deno 也没有 Node.js，
 YouTube 就会少清晰度或者直接失败。Deno 约 40 MB（解压后 110 MB），所以第一次解析 YouTube 时才下载一次：
 从 Deno 官方 GitHub Releases 下载 Windows 版 zip，用 GitHub API 给出的 sha256（asset.digest）核对后，
-解压到 %APPDATA%\\VideoDownloader\\runtime\\deno.exe；之后每周检查一次新版本。
+解压到 TIDEHAUL_DATA_ROOT\\runtime\\deno.exe；之后每周检查一次新版本。
 启动后第一次使用前还会核对 deno.exe 的哈希（数据目录用户可写，文件被换掉就删除重下，不运行来路不明的程序）。
 """
 import hashlib

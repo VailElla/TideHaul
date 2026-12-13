@@ -360,7 +360,7 @@ get('paste').addEventListener('click', async () => {
     source.setRangeText(content.slice(0, source.maxLength - source.value.length
       + source.selectionEnd - source.selectionStart), source.selectionStart, source.selectionEnd, 'end');
   } catch {
-    notify('可在输入框中使用 ⌘V 粘贴', true);
+    notify('请在输入框中按 Ctrl+V（macOS 用 ⌘V）粘贴', true);
   }
   source.focus();
 });
