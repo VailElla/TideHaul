@@ -434,6 +434,19 @@ func TestDecryptWhileDownloading(t *testing.T) {
 	checkFile(t, path, plain)
 }
 
+func TestRateLimitFinalRead(t *testing.T) {
+	// A single read completes this segment. Cancellation must still reach WaitN.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	d := &Download{opts: Options{Limiter: NewRateLimiter(1)}}
+	stall := time.NewTimer(time.Minute)
+	defer stall.Stop()
+	n, err := d.fill(ctx, strings.NewReader("data"), make([]byte, 4), stall, &segment{end: 4}, 0)
+	if n != 4 || !errors.Is(err, context.Canceled) {
+		t.Fatalf("final read bypassed limiter: n=%d, err=%v", n, err)
+	}
+}
+
 func TestRateLimit(t *testing.T) {
 	ts := &testServer{data: randomData(t, 4<<20)}
 	srv := httptest.NewServer(ts)
