@@ -6,7 +6,7 @@
 - 登录：浏览器里授权一次（本机回环地址接收授权码，PKCE）。权限只申请 drive.file：
   软件只能看到、管理自己上传的文件和文件夹，碰不到云盘里的其它东西。
   refresh token 用 Windows DPAPI 加密保存（只有当前 Windows 用户能解开）。
-- 文件夹：链接解析下载器 / 视频分区 / 平台 / 年-月；链接解析下载器 / 网盘分区 / 网盘名 / 年-月 / 分享里的目录。
+- 文件夹：TideHaul / 视频分区 / 平台 / 年-月；TideHaul / 网盘分区 / 网盘名 / 年-月 / 分享里的目录。
 - 上传：断点续传（resumable upload），每块 16 MB；断网、关掉软件后下次从断点接着传。
   云盘同一文件夹里已有同名同大小的文件时直接跳过。
 - 上传完不保留本地文件时，本地文件移到回收站（不是彻底删除）。
@@ -41,7 +41,7 @@ API = 'https://www.googleapis.com/drive/v3'
 UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3/files'
 FOLDER_MIME = 'application/vnd.google-apps.folder'
 CHUNK = 16 * 1024 * 1024            # 必须是 256 KB 的整数倍
-ROOT_NAME = '链接解析下载器'
+ROOT_NAME = 'TideHaul'
 VIDEO_DIR, PAN_DIR = '视频分区', '网盘分区'
 OTHER_SITES = '其他网站'
 
@@ -239,9 +239,9 @@ class Auth:
                     return
                 ok = q.get('state', [''])[0] == state and 'code' in q
                 result.update(code=q.get('code', [''])[0] if ok else '', error=q.get('error', [''])[0])
-                body = ('<h2>已连接谷歌云盘</h2><p>可以关闭这个页面，回到链接解析下载器。</p>' if ok else
+                body = ('<h2>已连接谷歌云盘</h2><p>可以关闭这个页面，回到TideHaul。</p>' if ok else
                         '<h2>没有完成授权</h2><p>可以关闭这个页面，回到软件里重试。</p>')
-                page = (f'<!doctype html><meta charset="utf-8"><title>链接解析下载器</title>'
+                page = (f'<!doctype html><meta charset="utf-8"><title>TideHaul</title>'
                         f'<body style="font-family:sans-serif;text-align:center;padding-top:80px;color:#333">{body}')
                 self.send_response(200)
                 self.send_header('Content-Type', 'text/html; charset=utf-8')

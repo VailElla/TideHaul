@@ -59,8 +59,15 @@ local.properties
 .DS_Store
 Thumbs.db
 
-# Telegram 的 API 凭据（编译时嵌进引擎，见 pan/internal/provider/telegram/builtin/README.md）
+# Never commit local Telegram credentials
 pan/internal/provider/telegram/builtin/api.txt
 
 # 开发交接记录（本地用，含测试账号/链接说明）
 /开发交接/
+
+/runtime/
+*.bin
+*.dat
+/tasks.json
+/state/
+/downloads/

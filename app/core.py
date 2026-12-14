@@ -889,7 +889,7 @@ class Parser:
         """on_status(url, 文字)：解析前要等一会儿的准备工作（如第一次解析 YouTube 时下载组件）显示在卡片上。
         extra：网页嗅探到的资源地址，解析 / 下载时要带上浏览器里那个页面的东西：
                {'headers': 请求头, 'cookies': [Cookie], 'title': 页面标题, 'page': 页面地址, 'id': 稳定的 ID}"""
-        self.pool.submit(self._run, url, on_result, on_error, on_expand, probe, on_status, extra)
+        return self.pool.submit(self._run, url, on_result, on_error, on_expand, probe, on_status, extra)
 
     def _run(self, url, on_result, on_error, on_expand, probe=True, on_status=None, extra=None):
         settings = self.get_settings()
@@ -1235,8 +1235,9 @@ class DownloadManager:
         self.on_update = on_update      # 回调(task)，在下载线程中调用
         self.log = log
         self.tasks = []
-        self._lock = threading.Lock()
+        self._lock = threading.Condition()
         self._running = 0
+        self._closing = False
 
     # 队列控制 ----------------------------------------------------------
     def add(self, task):
@@ -1283,10 +1284,23 @@ class DownloadManager:
                 return True
         return False
 
+    def shutdown(self):
+        """Stop scheduling, preserve incomplete downloads and wait for worker callbacks."""
+        with self._lock:
+            self._closing = True
+            for task in self.tasks:
+                if task.status == QUEUED:
+                    task.status = PAUSED
+                elif task.status == RUNNING and not task._stop:
+                    task._stop = 'pause'
+            self._lock.wait_for(lambda: self._running == 0)
+
     def _schedule(self):
         limit = self.get_settings().max_concurrent
         started = []
         with self._lock:
+            if self._closing:
+                return
             while self._running < limit:
                 task = next((t for t in self.tasks if t.status == QUEUED), None)
                 if not task:
@@ -1295,16 +1309,19 @@ class DownloadManager:
                 self._running += 1
                 started.append(task)
         for task in started:
-            self.on_update(task)
             threading.Thread(target=self._worker, args=(task,), daemon=True, name=f'dl-{task.id}').start()
 
     def _worker(self, task):
         try:
-            self._download(task)
+            try:
+                self.on_update(task)
+                self._download(task)
+            finally:
+                self.on_update(task)
         finally:
             with self._lock:
                 self._running -= 1
-            self.on_update(task)
+                self._lock.notify_all()
             self._schedule()
 
     # 实际下载 ----------------------------------------------------------
@@ -1651,7 +1668,7 @@ class DownloadManager:
             task.burned_path = out
             task.extras.append('burned')
             return
-        ff = os.path.join(ffmpeg_dir() or '', 'ffmpeg.exe')
+        ff = os.path.join(ffmpeg_dir() or '', 'ffmpeg.exe' if os.name == 'nt' else 'ffmpeg')
         if not os.path.isfile(ff):
             return
         fps = s.danmaku_fps if s.danmaku_fps in (60, 120) else 60

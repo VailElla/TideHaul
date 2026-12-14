@@ -1,2 +1,2 @@
-APP_NAME = '链接解析下载器'
-APP_VERSION = '2.7.1'
+APP_NAME = 'TideHaul'
+APP_VERSION = '0.1.0'

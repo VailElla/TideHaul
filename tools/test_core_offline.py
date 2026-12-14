@@ -17,7 +17,7 @@ import unittest
 import urllib.request
 
 _TMP = tempfile.mkdtemp(prefix='vd-test-')
-os.environ['APPDATA'] = _TMP          # 数据目录放到临时文件夹：不动本机的设置和历史
+os.environ['TIDEHAUL_DATA_ROOT'] = _TMP          # 数据目录放到临时文件夹：不动本机的设置和历史
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app import comments, core, fastdl, gdrive, page_sniff, task_store  # noqa: E402
