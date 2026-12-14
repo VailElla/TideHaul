@@ -27,7 +27,7 @@ def notices(dest):
         section(f'Python {platform.python_version()}', [python_license])
         for dist in sorted(metadata.distributions(), key=lambda d: d.name.lower()):
             files = [Path(dist.locate_file(p)) for p in dist.files or ()
-                     if p.name.upper().startswith(('LICENSE', 'COPYING', 'NOTICE')) and '.dist-info/' in str(p)]
+                     if p.name.upper().startswith(('LICENSE', 'LICENCE', 'COPYING', 'NOTICE')) and '.dist-info/' in str(p)]
             section(f'{dist.name} {dist.version}', files)
         go_root = subprocess.check_output(['go', 'env', 'GOROOT'], text=True).strip()
         root = Path(go_root)
@@ -39,8 +39,15 @@ def notices(dest):
         for line in sorted(set(modules.splitlines()) - {''}):
             name, version, folder = line.split(' ', 2)
             files = sorted(p for p in Path(folder).iterdir() if p.is_file()
-                           and p.name.upper().startswith(('LICENSE', 'COPYING', 'NOTICE', 'UNLICENSE')))
+                           and p.name.upper().startswith(('LICENSE', 'LICENCE', 'COPYING', 'NOTICE', 'UNLICENSE')))
+            if not files:
+                raise ValueError(f'Missing license for {name} {version}')
             section(f'{name} {version} (https://pkg.go.dev/{name}@{version})', files)
+
+            if name == 'github.com/anacrolix/upnp':
+                # The module LICENCE is MPL-2.0. The ported code carries additional BSD terms.
+                source = (Path(folder) / 'upnp.go').read_text(encoding='utf-8')
+                print(source.split('\n\n', 1)[0], file=out)
 
 
 def main():

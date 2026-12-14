@@ -17,7 +17,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
+          - os: macos-latest
             archive: macos-arm64.tar.gz
           - os: ubuntu-22.04
             archive: linux-x64.tar.gz

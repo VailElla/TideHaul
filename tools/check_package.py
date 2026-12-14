@@ -16,10 +16,36 @@ import test_web_offline as web_test
 from app import APP_NAME, APP_VERSION
 
 
+def check_notices(text):
+    # Check each module separately. Other modules also carry the MPL.
+    mpl_digest = '1f256ecad192880510e84ad60474eab7589218784b9a50bc7ceee34c2b91f1d5'
+    header_digest = 'df5a12abc9a72248b95d1f1476fe48302d848fa2ca893737131bf2e1a71919c9'
+    for module in ('multiless', 'sync', 'upnp'):
+        marker = f'===== github.com/anacrolix/{module} '
+        section = text.partition(marker)[2].partition('\n===== ')[0].partition('\n\n')[2]
+        licence, _, header = section.partition('\n// Copyright')
+        if hashlib.sha256((licence.rstrip('\n') + '\n').encode()).hexdigest() != mpl_digest:
+            raise ValueError(f'Missing or changed {module} LICENCE')
+        if module == 'upnp':
+            # Exact 31 lines of upnp.go v0.1.4: both credits, conditions and disclaimer.
+            notice = '// Copyright' + header.rstrip('\n') + '\n'
+            if hashlib.sha256(notice.encode()).hexdigest() != header_digest:
+                raise ValueError('Missing or changed upnp.go license header')
+
+
 class PortableTest(web_test.WebTest):
     @classmethod
     def command(cls, data, port):
         return [str(cls.binary), '--port', str(port), '--data-dir', str(data), '--download-dir', str(cls.downloads)]
+
+    def test_missing_notices_are_rejected(self):
+        text = (self.binary.parent / 'THIRD-PARTY.txt').read_text(encoding='utf-8')
+        for fragment in ('===== github.com/anacrolix/multiless ', '===== github.com/anacrolix/sync ',
+                         '===== github.com/anacrolix/upnp ', 'The Syncthing Authors.',
+                         'Copyright (c) 2010 Jack Palevich', '//    * Redistributions in binary form',
+                         '// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.'):
+            with self.subTest(fragment=fragment), self.assertRaises(ValueError):
+                check_notices(text.replace(fragment, ''))
 
     def test_browser_download(self):
         from playwright.sync_api import sync_playwright
@@ -82,13 +108,13 @@ def main(archive):
         shutil.unpack_archive(archive, root, **({} if archive.suffix == '.zip' else {'filter': 'data'}))
         bundle = Path(root) / APP_NAME
         PortableTest.binary = bundle / (APP_NAME + ('.exe' if os.name == 'nt' else ''))
-        if not (bundle / 'THIRD-PARTY.txt').stat().st_size:
-            sys.exit('Missing dependency notices')
+        check_notices((bundle / 'THIRD-PARTY.txt').read_text(encoding='utf-8'))
         output = subprocess.check_output([PortableTest.binary, '--version'], cwd=root, text=True, timeout=60)
         if output.strip() != f'{APP_NAME} {APP_VERSION}':
             sys.exit('Unexpected executable version')
         suite = unittest.TestSuite(PortableTest(name) for name in (
-            'test_startup_and_static_assets', 'test_browser_download', 'test_browser_request_checks', 'test_loopback_download_and_history'))
+            'test_missing_notices_are_rejected', 'test_startup_and_static_assets', 'test_browser_download',
+            'test_browser_request_checks', 'test_loopback_download_and_history'))
         if not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful():
             sys.exit(1)
 
