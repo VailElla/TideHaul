@@ -51,6 +51,8 @@ SUB_LANG_MODES = {
     'all': '全部人工字幕',
 }
 
+DANMAKU_AREAS = (10, 25, 50, 75, 100)
+
 BROWSERS = ['firefox', 'edge', 'chrome', 'brave', 'opera', 'vivaldi', 'chromium']
 
 
@@ -76,6 +78,7 @@ class Settings:
     save_danmaku: bool = True     # B站弹幕转 ASS
     burn_danmaku: bool = True     # 另外生成弹幕画进视频的高帧率「弹幕版」，任何播放器都流畅
     danmaku_fps: int = 60
+    danmaku_area: int = 75
     danmaku_4k_60: bool = True    # 4K 及以上的视频，弹幕版最高 60 帧（4K 120 帧软件编码极慢，很多设备硬件解码不了）
     keep_original: bool = False   # 生成弹幕版后是否保留原视频和外挂弹幕
     close_to_tray: bool = True    # 关闭窗口时缩小到托盘，下载继续
@@ -122,6 +125,8 @@ class Settings:
             s.codec_preference = 'compat'
         if s.sub_langs not in SUB_LANG_MODES:
             s.sub_langs = 'zh_orig'
+        if s.danmaku_area not in DANMAKU_AREAS:
+            s.danmaku_area = 75
         if s.subfolder not in SUBFOLDER_MODES:
             s.subfolder = 'none'
         if s.cookie_mode not in COOKIE_MODES:

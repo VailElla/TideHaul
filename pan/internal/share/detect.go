@@ -22,8 +22,43 @@ type DetectResult struct {
 // 遇到空白、引号和中文标点就结束（中文字符本身不结束，因为直链里可能有中文文件名）。
 var candRe = regexp.MustCompile(`(?i)(?:https?://|\b(?:pan\.baidu\.com|yun\.baidu\.com|pan\.quark\.cn|mega\.nz|mega\.co\.nz)/)[^\s"'<>，。；！？、（）【】《》「」]+`)
 
-// 提取码：如 “提取码: abcd”“密码：1234”“?pwd=xxxx” 以外写在文字里的形式。
-var codeRe = regexp.MustCompile(`(?i)(?:提取码|提取碼|访问码|訪問碼|密码|密碼|passcode|pwd|code)\s*[:：=]?\s*([A-Za-z0-9]{4,8})\b`)
+// 提取码：如 “提取码: abcd”“密码：1234”“提取码【abcd】”“提取码是 abcd”“?pwd=xxxx” 以外写在文字里的形式。
+var codeRe = regexp.MustCompile(`(?i)(提取码|提取碼|访问码|訪問碼|密码|密碼|passcode|pwd|code)\s*(?:为|為|是)?\s*[:：=]?\s*[【\[（(「『“"]?\s*([A-Za-z0-9]{4,8})\b`)
+
+var (
+	// 「无密码」「免提取码」是说没有。要紧挨着：「解压密码：无 提取码：x9y8」「有效期：无⏎提取码：x9y8」后面的照样是
+	noneRe = regexp.MustCompile(`(?i)(?:无需?|無需?|免|没有?|沒有?|不需要?|不用|\bno *)$`)
+	// 「解压密码」「zip 密码」是压缩包的。只看同一行里挨着的；「某某.zip 密码：x9y8」是文件名，后面的照样是
+	zipRe = regexp.MustCompile(`(?i)(?:(?:解压|解壓|压缩|壓縮)(?:\pL{0,4}| +)|(?:^|[^.])(?:zip|rar|7z) *)$`)
+	// 「提取码/解压密码：x9y8」「提取码、解压密码：x9y8」：两个是同一个
+	bothRe = regexp.MustCompile(`(?:提取码|提取碼|访问码|訪問碼) *[/／、和与&+] *(?:解压|解壓|压缩|壓縮)\pL{0,4}$`)
+)
+
+// findCodes 找出一段文字里的提取码，按先后排。写明是「提取码」「访问码」的优先，旁边另外写着的「密码」多半是压缩包的；
+// 写明了的也不用看前面是不是在说压缩包（「资源是压缩包 提取码：x9y8」）。
+func findCodes(s string) []string {
+	var sure, maybe []string
+	for _, m := range codeRe.FindAllStringSubmatchIndex(s, -1) {
+		before := s[:m[0]]
+		if noneRe.MatchString(before) {
+			continue
+		}
+		switch word, code := s[m[2]:m[3]], s[m[4]:m[5]]; word {
+		case "提取码", "提取碼", "访问码", "訪問碼":
+			sure = append(sure, code)
+		default:
+			if bothRe.MatchString(before) {
+				sure = append(sure, code)
+			} else if !zipRe.MatchString(before) {
+				maybe = append(maybe, code)
+			}
+		}
+	}
+	if len(sure) > 0 {
+		return sure
+	}
+	return maybe
+}
 
 // Mega 密钥单独写在文字里时：“密钥: xxxx”。
 var megaKeyRe = regexp.MustCompile(`(?i)(?:密钥|解密密钥|key)\s*[:：=]?\s*#?([A-Za-z0-9_-]{22,43})\b`)
@@ -88,12 +123,12 @@ func Detect(text string) DetectResult {
 		// 提取码：链接里的 ?pwd= 优先；其次链接后面的文字；最后链接前面（没被上一个链接用掉）的文字
 		after := raw[matched:] + segment(i+1)
 		if link.Pwd == "" {
-			if m := codeRe.FindStringSubmatch(after); m != nil {
-				link.Pwd = m[1]
+			if codes := findCodes(after); len(codes) > 0 {
+				link.Pwd = codes[0]
 				consumed[i+1] = true
 			} else if !consumed[i] {
-				if ms := codeRe.FindAllStringSubmatch(segment(i), -1); len(ms) > 0 {
-					link.Pwd = ms[len(ms)-1][1]
+				if codes := findCodes(segment(i)); len(codes) > 0 {
+					link.Pwd = codes[len(codes)-1]
 				}
 			}
 		}

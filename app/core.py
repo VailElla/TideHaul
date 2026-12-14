@@ -4,6 +4,7 @@ import glob
 import os
 import re
 import shutil
+import tempfile
 import threading
 import time
 import types
@@ -1040,6 +1041,7 @@ class DownloadTask:
         self.overwrite = False     # 用户确认「重新下载」时覆盖已有文件
         self.save_subs = True
         self.save_danmaku = True
+        self.danmaku_area = None
         self.extras = []
         self.burned_path = ''
         self.danmaku_xml = ''
@@ -1352,8 +1354,7 @@ class DownloadManager:
             'postprocessor_hooks': [lambda d: self._on_postprocess(task, d)],
             'merge_output_format': 'mp4',
         })
-        if task.overwrite:
-            opts['overwrites'] = True
+        opts['overwrites'] = task.overwrite
         if task.section:
             # 只下载一段：yt-dlp 交给 ffmpeg 按时间跳转读取，不用下完整视频
             from yt_dlp.utils import download_range_func
@@ -1396,14 +1397,17 @@ class DownloadManager:
         reparsed = idle = locked = 0
         mark = -1
         first_name = ''
-        # 「已存在」只认第一次尝试、而且之前没下过：接着下 / 重试时 yt-dlp 说「已经下载过」的，是这个任务自己
-        # 刚下好的部分（比如 .part 下完了、改名时被占用，重试时 yt-dlp 发现它是完整的）
-        resumed = bool(task.downloaded)
         while True:
             try:
                 with new_ydl(self._build_opts(task, logger)) as ydl:
                     task._expected_name = ydl.prepare_filename(info)
                     first_name = first_name or task._expected_name
+                    ext = _final_ext(task)
+                    expected = os.path.splitext(task._expected_name)[0] + '.' + ext if ext else task._expected_name
+                    if not task.overwrite and os.path.isfile(expected):
+                        task.filepath = expected
+                        self._finish(task, exists=True)
+                        return
                     job = copy.deepcopy(info)
                     for host in pick_fast_urls(job, [fid for fid, _ in task.option.streams], ydl):
                         self.log('info', f'[任务{task.id}] 已选用较快的下载节点 {host}')
@@ -1411,9 +1415,13 @@ class DownloadManager:
                 path = (result.get('requested_downloads') or [{}])[0].get('filepath') or result.get('filepath')
                 if path:
                     task.filepath = path
+                # 实际文件名可能在选流后变化。已有成片不是本次产物，即使重试也不能再烧录、删除或改字幕。
+                if logger.already_downloaded and not task.overwrite:
+                    self._finish(task, exists=True)
+                    return
                 self._drop_old_partials(task, first_name)
                 self._download_extras(task, logger)
-                self._finish(task, logger.already_downloaded and not (resumed or locked or reparsed))
+                self._finish(task)
                 return
             except y.DownloadCancelled:
                 break
@@ -1614,10 +1622,24 @@ class DownloadManager:
             task.downloaded = task.total = size
         task.status = EXISTS if exists else DONE
 
+    @staticmethod
+    def _publish_extra(source, target, overwrite):
+        """在同一文件系统发布临时目录里的成品；未授权覆盖时原子地拒绝重名。"""
+        if overwrite:
+            os.replace(source, target)
+        else:
+            try:
+                os.link(source, target)
+            except FileExistsError:
+                return False
+        return True
+
     def _download_extras(self, task, logger):
         """字幕和弹幕单独下载：失败只记警告，不影响已经下好的视频。"""
         s = self.get_settings()
         info = task.video.info
+        task.extras = []
+        task.danmaku_xml = task.burned_path = ''
         if task.option.kind == 'image' or not task.filepath:
             return
         human, autos = pick_subtitles(info, s.sub_langs) if s.save_subs and task.save_subs and not task.section \
@@ -1628,45 +1650,70 @@ class DownloadManager:
         task.status, task.stage = MERGING, '下载字幕/弹幕'
         self.on_update(task)
         base = os.path.splitext(task.filepath)[0]
-        opts = base_options(s, logger)
-        opts.update({
-            'skip_download': True, 'writesubtitles': True, 'writeautomaticsub': bool(autos),
-            'subtitleslangs': human + autos + (['danmaku'] if want_dm else []),
-            'subtitlesformat': 'srt/best', 'ignoreerrors': True, 'overwrites': True,
-            'format': task.option.format,
-            'outtmpl': {'default': base.replace('%', '%%') + '.%(ext)s'},
-        })
         try:
-            with new_ydl(opts) as ydl:
-                ydl.process_ie_result(copy.deepcopy(info), download=True)
-        except Exception as e:  # noqa: BLE001
-            self.log('warning', f'[任务{task.id}] 字幕/弹幕下载失败：{e}')
-        got = [lang for lang in human + autos
-               if glob.glob(glob.escape(f'{base}.{lang}.') + '*')]
-        if got:
-            self.log('info', f'[任务{task.id}] 已保存字幕：' + '、'.join(sub_name(lang, lang in autos) for lang in got))
-        xml = base + '.danmaku.xml'
-        if os.path.exists(xml):
-            fmt = next((f for f in info.get('formats') or [] if f.get('format_id') == task.option.streams[0][0]),
-                       info) if task.option.streams else info
-            try:
-                n = danmaku.convert_file(xml, base + '.danmaku.ass', fmt.get('width'), fmt.get('height'),
-                                         section=task.section)
-                task.danmaku_xml = self._stash_danmaku_xml(xml, base, task.section)
-                self.log('info', f'[任务{task.id}] 已保存弹幕 {n} 条 → {os.path.basename(base)}.danmaku.ass')
-            except Exception as e:  # noqa: BLE001
-                self.log('warning', f'[任务{task.id}] 弹幕转换失败（保留原始 XML）：{e}')
-        task.extras = got + (['danmaku'] if os.path.exists(base + '.danmaku.ass') else [])
-        if 'danmaku' in task.extras and s.burn_danmaku and task.option.kind == 'video':
-            self._burn_danmaku(task, base, s)
-        task.stage = ''
+            # 每次只处理本次下载的文件，不以下载目录里同名的 XML/ASS 判断成功。
+            with tempfile.TemporaryDirectory(dir=os.path.dirname(base), prefix='.extras-') as folder:
+                stem = os.path.join(folder, 'media')
+                opts = base_options(s, logger)
+                opts.update({
+                    'skip_download': True, 'writesubtitles': True, 'writeautomaticsub': bool(autos),
+                    'subtitleslangs': human + autos + (['danmaku'] if want_dm else []),
+                    'subtitlesformat': 'srt/best', 'ignoreerrors': True, 'overwrites': True,
+                    'format': task.option.format,
+                    'outtmpl': {'default': stem.replace('%', '%%') + '.%(ext)s'},
+                })
+                try:
+                    with new_ydl(opts) as ydl:
+                        ydl.process_ie_result(copy.deepcopy(info), download=True)
+                except Exception as e:  # noqa: BLE001
+                    self.log('warning', f'[任务{task.id}] 字幕/弹幕下载失败：{e}')
+                    return
+                xml = stem + '.danmaku.xml'
+                if want_dm and os.path.isfile(xml):
+                    self._convert_danmaku(task, base, s, xml, stem + '.danmaku.ass')
+                # 只从临时目录发布本次字幕，直接匹配最终成片，不扫描、重命名旧字幕。
+                final_base = os.path.splitext(task.filepath)[0]
+                for name in os.listdir(folder):
+                    prefix, _, lang = name.rpartition('.')[0].partition('.')
+                    if prefix != 'media' or lang not in human + autos or name.endswith('.part'):
+                        continue
+                    target = final_base + name[len('media'):]
+                    if self._publish_extra(os.path.join(folder, name), target, task.overwrite):
+                        task.extras.append(lang)
+                        self.log('info', f'[任务{task.id}] 已保存字幕：{sub_name(lang, lang in autos)}')
+        except OSError as e:
+            self.log('warning', f'[任务{task.id}] 字幕/弹幕保存失败：{e}')
+        finally:
+            task.stage = ''
 
-    def _burn_danmaku(self, task, base, s):
+    def _convert_danmaku(self, task, base, s, xml, ass):
+        info = task.video.info
+        fmt = next((f for f in info.get('formats') or [] if f.get('format_id') == task.option.streams[0][0]),
+                   info) if task.option.streams else info
+        try:
+            n = danmaku.convert_file(xml, ass, fmt.get('width'), fmt.get('height'),
+                                     section=task.section, area=task.danmaku_area or s.danmaku_area)
+            if not n:
+                return
+        except Exception as e:  # noqa: BLE001
+            self.log('warning', f'[任务{task.id}] 弹幕转换失败：{e}')
+            return
+        if s.burn_danmaku and task.option.kind == 'video':
+            self._burn_danmaku(task, base, s, ass)
+        final_base = os.path.splitext(task.filepath)[0]
+        task.danmaku_xml = self._stash_danmaku_xml(xml, final_base, task.section, task.overwrite)
+        if not task.burned_path or s.keep_original:
+            if not self._publish_extra(ass, base + '.danmaku.ass', task.overwrite):
+                self.log('warning', f'[任务{task.id}] 保留已有同名弹幕文件')
+                return
+            task.extras.append('danmaku')
+            self.log('info', f'[任务{task.id}] 已保存弹幕 {n} 条 → {os.path.basename(base)}.danmaku.ass')
+
+    def _burn_danmaku(self, task, base, s, ass):
         """生成「弹幕版」：弹幕画进视频并升到 60/120 帧，VLC 等任何播放器里都和网页版一样顺滑。"""
         out = f'{base} [弹幕版].mp4'
-        if os.path.exists(out) and os.path.getmtime(out) >= os.path.getmtime(task.filepath) and not task.overwrite:
-            task.burned_path = out
-            task.extras.append('burned')
+        if not task.overwrite and os.path.lexists(out):
+            self.log('warning', f'[任务{task.id}] 保留已有弹幕版视频')
             return
         ff = os.path.join(ffmpeg_dir() or '', 'ffmpeg.exe' if os.name == 'nt' else 'ffmpeg')
         if not os.path.isfile(ff):
@@ -1693,15 +1740,19 @@ class DownloadManager:
         t0 = time.monotonic()
         try:
             dur = (task.section[1] - task.section[0]) if task.section else task.video.info.get('duration')
-            danmaku.burn(ff, task.filepath, base + '.danmaku.ass', out, fps=fps,
+            staged = os.path.join(os.path.dirname(ass), 'burned.mp4')
+            danmaku.burn(ff, task.filepath, ass, staged, fps=fps,
                          duration=dur, on_progress=progress,
                          should_stop=lambda: bool(task._stop))
+            if not self._publish_extra(staged, out, task.overwrite):
+                return
             task.burned_path = out
             task.extras.append('burned')
             self.log('info', f'[任务{task.id}] 已生成弹幕版（{fps}帧，用时 {time.monotonic() - t0:.0f} 秒）→ '
                              f'{os.path.basename(out)}')
             if not s.keep_original:
-                self._keep_only_burned(task, base, out)
+                os.remove(task.filepath)
+                task.filepath = out
         except InterruptedError:
             raise yt().DownloadCancelled()
         except Exception as e:  # noqa: BLE001 - 弹幕版失败不影响原视频
@@ -1710,42 +1761,17 @@ class DownloadManager:
     DANMAKU_DIR = '弹幕数据'
 
     @classmethod
-    def _stash_danmaku_xml(cls, xml, base, section=None):
+    def _stash_danmaku_xml(cls, xml, base, section, overwrite):
         """原始弹幕数据单独存到视频旁边的「弹幕数据」文件夹（文件名与视频相同），留给以后的播放器做弹幕开关。
         片段任务只保留片段时间内的弹幕，并把时间平移到从 0 开始，和片段视频对齐。"""
         folder = os.path.join(os.path.dirname(base), cls.DANMAKU_DIR)
         os.makedirs(folder, exist_ok=True)
         target = os.path.join(folder, os.path.basename(base) + '.xml')
         if section:
-            danmaku.write_xml_section(xml, target, section)
-            os.remove(xml)
-        else:
-            os.replace(xml, target)
-        return target
-
-    def _keep_only_burned(self, task, base, out):
-        """只保留弹幕版：删掉原视频和外挂弹幕，字幕改名配给弹幕版（播放器才会自动加载）。"""
-        new_base = os.path.splitext(out)[0]
-        for path in (task.filepath, base + '.danmaku.ass'):
-            try:
-                os.remove(path)
-            except OSError:
-                pass
-        for sub in glob.glob(glob.escape(base) + '.*.srt') + glob.glob(glob.escape(base) + '.*.vtt'):
-            try:
-                os.replace(sub, new_base + sub[len(base):])
-            except OSError:
-                pass
-        if task.danmaku_xml and os.path.exists(task.danmaku_xml):
-            # 弹幕数据跟着改名，和弹幕版视频同名
-            new_xml = os.path.join(os.path.dirname(task.danmaku_xml), os.path.basename(new_base) + '.xml')
-            try:
-                os.replace(task.danmaku_xml, new_xml)
-                task.danmaku_xml = new_xml
-            except OSError:
-                pass
-        task.filepath = out
-        self.log('info', f'[任务{task.id}] 已删除原视频，只保留弹幕版（原始弹幕数据在「{self.DANMAKU_DIR}」文件夹）')
+            clipped = xml + '.clip'
+            danmaku.write_xml_section(xml, clipped, section)
+            xml = clipped
+        return target if cls._publish_extra(xml, target, overwrite) else ''
 
     def _on_progress(self, task, d):
         if task._stop:

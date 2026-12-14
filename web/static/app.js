@@ -97,8 +97,20 @@ function renderVideo(video, job, index) {
     node.value = String(i);
     select.append(node);
   }
-  row.append(select, action('下载', async () => {
-    const result = await request('/api/download-video', {job: job.id, video: index, quality: Number(select.value)});
+  row.append(select);
+  const area = document.createElement('select');
+  if (video.danmaku) {
+    area.setAttribute('aria-label', video.title + '的弹幕范围');
+    for (const percent of [0, 10, 25, 50, 75, 100]) {
+      area.append(new Option(percent ? `弹幕 ${percent}%` : '不下载弹幕', percent));
+    }
+    area.value = '75';
+    row.append(area);
+  }
+  row.append(action('下载', async () => {
+    const body = {job: job.id, video: index, quality: Number(select.value)};
+    if (video.danmaku) body.danmakuArea = Number(area.value);
+    const result = await request('/api/download-video', body);
     if (result.existing === 'paused') notify('任务已暂停，可在下载列表中继续');
     else notify(result.existing ? '任务已在下载列表中' : '已加入下载队列');
     selectTab('tasks', true);

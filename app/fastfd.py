@@ -8,6 +8,7 @@ HLS / DASH 分片格式照旧走 yt-dlp（它们本来就是几个片段同时�
 只有 params 里有 vd_connections 时才启用（DownloadManager._build_opts 传进来；解析、字幕、安卓都不受影响）：
 - vd_connections：每个文件几条连接。1 = 单连接（交给 yt-dlp 自己的下载器，有多连接下了一半的进度时除外）
 - vd_should_stop：返回 True 时尽快停下（暂停 / 取消），不用等下一次进度回调
+- vd_on_stall：一点数据都没有、正在重新连接时调用（界面上说一声）
 
 续传：多连接下了一半的文件是「xxx.part」（已经是完整大小，中间有空洞）+「xxx.part.vdstate」（还没下完的各段）。
 yt-dlp 自己的下载器只看 .part 的大小，会把这种文件当成下完了 —— 所以有 .vdstate 时一定用 FastHttpFD 接着下。
@@ -77,6 +78,19 @@ def fd_class():
     from yt_dlp.utils import DownloadCancelled
 
     class FastHttpFD(HttpFD):
+        def _plain(self, filename, info_dict):
+            """交给 yt-dlp 自己的单连接。它不看内容：公共 Wi-Fi 的登录网页也当成视频存下来"""
+            ok = super().real_download(filename, info_dict)
+            try:
+                with open(filename, 'rb') as f:
+                    page = fastdl.is_page(f.read(512))
+            except OSError:
+                return ok
+            if page:
+                _remove(filename)
+                raise fastdl.DownloadFailed(fastdl.PAGE_TEXT)
+            return ok
+
         def real_download(self, filename, info_dict):
             conns = max(1, int(self.params.get('vd_connections') or 1))
             tmp = self.temp_name(filename)
@@ -84,12 +98,12 @@ def fd_class():
             if not self.params.get('continuedl', True):
                 _remove(tmp, state, state + '.tmp')
             if conns <= 1 and not os.path.exists(state):
-                return super().real_download(filename, info_dict)
+                return self._plain(filename, info_dict)
             urls = candidates(info_dict)
             if not urls or not all(hasattr(self, name) for name in _NEEDED):
                 if os.path.exists(state):           # 多连接下了一半的文件，单连接接不上：从头下
                     _remove(tmp, state, state + '.tmp')
-                return super().real_download(filename, info_dict)
+                return self._plain(filename, info_dict)
 
             # 和 yt-dlp 自己的下载器一样：确定临时文件名（非法字符时会被改掉）、先建好文件夹
             os.makedirs(os.path.dirname(os.path.abspath(tmp)) or '.', exist_ok=True)
@@ -103,7 +117,10 @@ def fd_class():
             ext = {'impersonate': target} if target is not None else None
 
             def urlopen(url, headers):
-                return self.ydl.urlopen(Request(url, headers=headers, extensions=ext))
+                e = dict(ext or {})
+                if attempt == 0 and headers.get('Range') == 'bytes=0-0':
+                    e['timeout'] = 10       # 先问文件多大：第一次 10 秒没回应就重来，不等满 20 秒
+                return self.ydl.urlopen(Request(url, headers=headers, extensions=e))
 
             headers = dict(info_dict.get('http_headers') or {})
             chunk = (self.params.get('http_chunk_size')
@@ -138,7 +155,7 @@ def fd_class():
                 dl = fastdl.FastDownloader(
                     urls, headers, tmp, urlopen, on_progress=on_progress, is_cancelled=stopping,
                     connections=conns, total_hint=info_dict.get('filesize') or info_dict.get('filesize_approx') or 0,
-                    state_path=state, max_request=chunk, adopt_partial=True, spread=1)
+                    state_path=state, max_request=chunk, adopt_partial=True, spread=1, on_stall=self.params.get('vd_on_stall'))
                 try:
                     dl.run()
                     break
@@ -148,7 +165,7 @@ def fd_class():
                     # 服务器其实不支持分段：删掉多连接的临时文件，交给 yt-dlp 单连接从头下
                     self.report_warning(f'这个地址不支持多连接下载，改用单连接：{e}')
                     _remove(tmp, state, state + '.tmp')
-                    return super().real_download(filename, info_dict)
+                    return self._plain(filename, info_dict)
                 except Exception as e:  # noqa: BLE001
                     if not stopping():
                         if isinstance(e, HTTPError) and e.status < 500 and e.status != 429:
@@ -171,9 +188,16 @@ def fd_class():
                     raise stopped[0]
                 raise DownloadCancelled()
             self.to_screen(f'[download] 多连接下载完成：{conns} 条连接，{dl.steals} 次拆分 / 接管，{dl.switches} 次换线，'
-                           f'用时 {time.time() - start:.1f} 秒')
+                           f'{dl.stalls} 条卡死换掉，用时 {time.time() - start:.1f} 秒')
             size = os.path.getsize(tmp)
+            # 改名时文件可能被别的程序占着（杀毒软件）：先记下「全部下完了」，再来一次直接改名，不用从头下
+            try:
+                with open(state, 'w', encoding='utf-8') as f:
+                    f.write('{"total": %d, "segments": []}' % size)
+            except OSError:
+                pass                    # 磁盘正好满了之类：视频已经下完了，不能算失败
             self.try_rename(tmp, filename)
+            _remove(state)
             self._hook_progress({
                 'status': 'finished', 'downloaded_bytes': size, 'total_bytes': size, 'filename': filename,
                 'elapsed': time.time() - start, 'ctx_id': info_dict.get('ctx_id'),

@@ -1,0 +1,123 @@
+"""Validate a downloaded portable archive in a new directory, not the build tree."""
+import hashlib
+import http.server
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+import test_web_offline as web_test
+from app import APP_NAME, APP_VERSION
+
+
+def check_notices(text):
+    # Check each module separately. Other modules also carry the MPL.
+    mpl_digest = '1f256ecad192880510e84ad60474eab7589218784b9a50bc7ceee34c2b91f1d5'
+    header_digest = 'df5a12abc9a72248b95d1f1476fe48302d848fa2ca893737131bf2e1a71919c9'
+    for module in ('multiless', 'sync', 'upnp'):
+        marker = f'===== github.com/anacrolix/{module} '
+        section = text.partition(marker)[2].partition('\n===== ')[0].partition('\n\n')[2]
+        licence, _, header = section.partition('\n// Copyright')
+        if hashlib.sha256((licence.rstrip('\n') + '\n').encode()).hexdigest() != mpl_digest:
+            raise ValueError(f'Missing or changed {module} LICENCE')
+        if module == 'upnp':
+            # Exact 31 lines of upnp.go v0.1.4: both credits, conditions and disclaimer.
+            notice = '// Copyright' + header.rstrip('\n') + '\n'
+            if hashlib.sha256(notice.encode()).hexdigest() != header_digest:
+                raise ValueError('Missing or changed upnp.go license header')
+
+
+class PortableTest(web_test.WebTest):
+    @classmethod
+    def command(cls, data, port):
+        return [str(cls.binary), '--port', str(port), '--data-dir', str(data), '--download-dir', str(cls.downloads)]
+
+    def test_missing_notices_are_rejected(self):
+        text = (self.binary.parent / 'THIRD-PARTY.txt').read_text(encoding='utf-8')
+        for fragment in ('===== github.com/anacrolix/multiless ', '===== github.com/anacrolix/sync ',
+                         '===== github.com/anacrolix/upnp ', 'The Syncthing Authors.',
+                         'Copyright (c) 2010 Jack Palevich', '//    * Redistributions in binary form',
+                         '// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.'):
+            with self.subTest(fragment=fragment), self.assertRaises(ValueError):
+                check_notices(text.replace(fragment, ''))
+
+    def test_browser_download(self):
+        from playwright.sync_api import sync_playwright
+
+        payload = b'\x00\x00\x00\x18ftypmp42' + bytes(range(256)) * 16384
+
+        class Media(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header('Content-Type', 'video/mp4')
+                self.send_header('Content-Length', str(len(payload)))
+                self.end_headers()
+                try:
+                    for i in range(0, len(payload), 32768):
+                        self.wfile.write(payload[i:i + 32768])
+                        time.sleep(.04)
+                except ConnectionError:
+                    pass  # Pausing closes the current connection.
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Media)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel='chrome')
+            page = browser.new_page()
+            page.goto(self.origin)
+            page.fill('#source', f'http://127.0.0.1:{server.server_port}/browser.mp4')
+            page.click('#parse')
+            for label in ('下载', '暂停', '继续'):
+                page.get_by_role('button', name=label, exact=True).click()
+            page.locator('#tasks .finished').first.wait_for()
+            page.click('#tab-history')
+            page.locator('#history article').first.wait_for()
+            browser.close()
+        task = json.loads(self.request('/api/overview'))['tasks'][0]
+        self.assertEqual((self.downloads / task['file']).read_bytes(), payload)
+
+    def test_startup_and_static_assets(self):
+        self.assertEqual(json.loads(self.request('/health')), {'ok': True})
+        for url, path in [('/', 'web/static/index.html'), ('/app.js', 'web/static/app.js'),
+                          ('/style.css', 'web/static/style.css'), ('/LICENSE', 'LICENSE')]:
+            self.assertEqual(self.request(url), (web_test.ROOT / path).read_bytes())
+        overview = json.loads(self.request('/api/overview'))
+        self.assertEqual(overview['version'], APP_VERSION)
+        self.assertTrue(overview['pan'])
+        self.assertFalse(overview['panError'])
+        self.assertEqual(Path(overview['directory']), self.downloads)
+
+
+def main(archive):
+    checksum = archive.with_name(archive.name + '.sha256').read_text(encoding='ascii').strip()
+    with archive.open('rb') as f:
+        if checksum != hashlib.file_digest(f, 'sha256').hexdigest() + '  ' + archive.name:
+            sys.exit('Bad package checksum or filename')
+    with tempfile.TemporaryDirectory(prefix='portable test ') as root:
+        shutil.unpack_archive(archive, root, **({} if archive.suffix == '.zip' else {'filter': 'data'}))
+        bundle = Path(root) / APP_NAME
+        PortableTest.binary = bundle / (APP_NAME + ('.exe' if os.name == 'nt' else ''))
+        check_notices((bundle / 'THIRD-PARTY.txt').read_text(encoding='utf-8'))
+        output = subprocess.check_output([PortableTest.binary, '--version'], cwd=root, text=True, timeout=60)
+        if output.strip() != f'{APP_NAME} {APP_VERSION}':
+            sys.exit('Unexpected executable version')
+        suite = unittest.TestSuite(PortableTest(name) for name in (
+            'test_missing_notices_are_rejected', 'test_startup_and_static_assets', 'test_browser_download',
+            'test_browser_request_checks', 'test_loopback_download_and_history'))
+        if not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful():
+            sys.exit(1)
+
+
+if __name__ == '__main__':
+    main(Path(sys.argv[1]))

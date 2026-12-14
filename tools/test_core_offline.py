@@ -3,18 +3,22 @@
 运行：.venv\\Scripts\\python.exe tools\\test_core_offline.py
 """
 import csv
+import errno
 import hashlib
 import http.cookiejar
 import http.server
 import importlib.util
 import json
 import os
+import re
 import sys
 import tempfile
 import threading
 import time
 import unittest
 import urllib.request
+from pathlib import Path
+from unittest import mock
 
 _TMP = tempfile.mkdtemp(prefix='vd-test-')
 os.environ['TIDEHAUL_DATA_ROOT'] = _TMP          # 数据目录放到临时文件夹：不动本机的设置和历史
@@ -306,6 +310,210 @@ class SniffCookieTest(unittest.TestCase):
 
 # ---------------------------------------------------------------- 任务列表保存
 
+class DanmakuAreaTest(unittest.TestCase):
+    """弹幕显示范围（#37）：滚动、顶部弹幕不超出选的范围，底部弹幕从最下面往上排、行数一样多；两端用同一套规则"""
+    # 滚动 1、底部 4、顶部 5、逆向 6：每种在同一时刻来一大堆，都能把轨道占满
+    XML = '<i>' + ''.join(f'<d p="{mode * 20}.0,{mode},25,16777215,0,0,0,0">弹幕{mode}-{i}</d>' for mode in (1, 4, 5, 6) for i in range(60)) + '</i>'
+
+    @staticmethod
+    def boxes(ass):
+        """ASS 里每条弹幕：(种类, 上边, 下边)"""
+        for m in re.finditer(r'\\(?:move\((-?)\d+,(\d+),|an(8|2)\\pos\(\d+,(\d+)\))', ass):
+            y = int(m[2] or m[4])
+            kind = {'8': 'top', '2': 'bottom'}.get(m[3]) or ('rscroll' if m[1] else 'scroll')
+            yield (kind, y - 46, y) if kind == 'bottom' else (kind, y, y + 46)
+
+    @staticmethod
+    def rows(h, area):
+        """每种弹幕有几行。默认的 3/4 只管滚动弹幕，顶部、底部的不限（2.8.0 和更早就是这样）；选得更小才一起限制"""
+        n = int(h * area / 100 // 52)
+        fixed = n if area < 75 else h // 52
+        return {'scroll': n, 'rscroll': n, 'top': fixed, 'bottom': fixed}
+
+    def test_rows_stay_inside(self):
+        from app import danmaku
+        from app.config import DANMAKU_AREAS
+        items = danmaku.parse_xml(self.XML)
+        for w, h in ((1920, 1080), (1080, 1920)):
+            for area in DANMAKU_AREAS:
+                with self.subTest(size=(w, h), area=area):
+                    ass = danmaku.to_ass(items, w, h, area=area)
+                    seen = {}
+                    for kind, top, bottom in self.boxes(ass):
+                        seen.setdefault(kind, []).append((top, bottom))
+                    self.assertEqual({k: len(set(v)) for k, v in seen.items()}, self.rows(h, area))     # 范围里都用上了
+                    limit = h * area / 100
+                    self.assertLessEqual(max(b for k in ('scroll', 'rscroll') for _, b in seen[k]), limit)
+                    if area != 75:
+                        self.assertLessEqual(max(b for _, b in seen['top']), limit)
+                        self.assertGreaterEqual(min(t for t, _ in seen['bottom']), h - limit)
+                    self.assertEqual(max(b for _, b in seen['bottom']), h)          # 底部弹幕还贴着最下面
+
+    def test_default_is_three_quarters(self):
+        from app import danmaku
+        items = danmaku.parse_xml(self.XML)
+        self.assertEqual(danmaku.to_ass(items), danmaku.to_ass(items, area=75))
+        self.assertNotEqual(danmaku.to_ass(items), danmaku.to_ass(items, area=50))
+
+
+class DanmakuFilesTest(unittest.TestCase):
+    def setUp(self):
+        from app.config import Settings
+        self.folder = Path(tempfile.mkdtemp(dir=_TMP))
+        self.original = self.folder / 'clip.mp4'
+        self.ass = self.folder / 'clip.danmaku.ass'
+        self.xml = self.folder / 'clip.danmaku.xml'
+        self.original.write_bytes(b'original')
+        self.ass.write_bytes(b'old ASS')
+        self.xml.write_text(DanmakuAreaTest.XML, encoding='utf-8')
+        self.settings = Settings(burn_danmaku=True, keep_original=False)
+        option = core.QualityOption('Video', '720p', 'best', 'video')
+        info = {'id': 'clip', 'title': 'clip', 'ext': 'mp4', 'url': 'https://example.invalid/clip.mp4',
+                'subtitles': {'zh-Hans': [{'ext': 'srt', 'data': 'caption'}],
+                              'danmaku': [{'ext': 'xml', 'data': DanmakuAreaTest.XML}]}}
+        video = core.ParsedVideo(info['url'], info, 'Clip', 'Test', 30, '', [option])
+        self.task = core.DownloadTask(video, option, str(self.folder))
+        self.task.filepath = str(self.original)
+        self.manager = core.DownloadManager.__new__(core.DownloadManager)
+        self.manager.get_settings = lambda: self.settings
+        self.manager.log = self.manager.on_update = mock.Mock()
+
+    def assert_kept(self):
+        self.assertEqual(self.original.read_bytes(), b'original')
+        self.assertEqual(self.ass.read_bytes(), b'old ASS')
+        self.assertEqual(self.xml.read_text(encoding='utf-8'), DanmakuAreaTest.XML)
+        self.assertEqual(self.task.filepath, str(self.original))
+        self.assertNotIn('danmaku', self.task.extras)
+        self.assertNotIn('burned', self.task.extras)
+
+    def test_existing_video_skips_all_extras(self):
+        base = 'clip [720p]'
+        files = {self.folder / (base + suffix): suffix.encode() for suffix in
+                 ('.mp4', '.zh-Hans.srt', '.en.vtt', '.danmaku.ass', '.danmaku.xml', ' [弹幕版].mp4')}
+        for path, data in files.items():
+            path.write_bytes(data)
+        for enabled in (False, True):
+            self.task.save_danmaku = enabled
+            self.task.filepath = ''
+            with self.subTest(enabled=enabled), mock.patch.object(self.manager, '_download_extras',
+                    wraps=self.manager._download_extras) as extras:
+                self.manager._download(self.task)
+                self.assertEqual(self.task.status, core.EXISTS, self.task.error)
+                self.assertEqual(Path(self.task.filepath), self.folder / (base + '.mp4'))
+                self.assertEqual({p: p.read_bytes() for p in files}, files)
+                extras.assert_not_called()
+
+    def test_yt_dlp_reports_existing_after_initial_check(self):
+        with mock.patch.object(core, 'new_ydl') as new, mock.patch.object(self.manager, '_download_extras') as extras:
+            ydl = new.return_value.__enter__.return_value
+            ydl.prepare_filename.return_value = str(self.folder / 'different.mp4')
+            def existing(*args, **kwargs):
+                new.call_args.args[0]['logger'].debug(f'[download] {self.original} has already been downloaded')
+                return {'filepath': str(self.original)}
+            ydl.process_ie_result.side_effect = existing
+            self.task.downloaded = 123
+            self.manager._download(self.task)
+            extras.assert_not_called()
+            self.assertEqual(self.task.status, core.EXISTS)
+            self.assert_kept()
+
+    def test_older_burned_video_subtitles_and_archive_survive(self):
+        archive = self.folder / self.manager.DANMAKU_DIR
+        archive.mkdir()
+        burned = self.folder / 'clip [弹幕版].mp4'
+        paths = [burned, self.folder / 'clip.zh-Hans.srt', self.folder / 'clip.en.vtt', archive / 'clip.xml']
+        for path in paths:
+            path.write_bytes(b'old')
+        os.utime(burned, (1, 1))
+        with mock.patch.object(core.danmaku, 'burn') as encoder:
+            self.manager._download_extras(self.task, mock.Mock())
+            encoder.assert_not_called()
+        self.assertEqual(self.original.read_bytes(), b'original')
+        self.assertEqual(self.ass.read_bytes(), b'old ASS')
+        for path in paths:
+            self.assertEqual(path.read_bytes(), b'old')
+        self.assertFalse(self.task.danmaku_xml)
+
+    def test_burn_does_not_move_foreign_sidecars_or_replace_destinations(self):
+        archive = self.folder / self.manager.DANMAKU_DIR
+        archive.mkdir()
+        paths = [self.folder / 'clip.en.vtt', self.folder / 'clip.zh-Hans.srt',
+                 self.folder / 'clip [弹幕版].zh-Hans.srt', archive / 'clip [弹幕版].xml', archive / 'clip.xml']
+        for path in paths:
+            path.write_bytes(b'old')
+        (self.folder / ('ffmpeg.exe' if os.name == 'nt' else 'ffmpeg')).touch()
+        def burn(ff, video, ass, out, **kwargs):
+            Path(out).write_bytes(b'fresh')
+        with mock.patch.object(core, 'ffmpeg_dir', return_value=str(self.folder)), \
+                mock.patch.object(core.danmaku, 'burn', side_effect=burn):
+            self.manager._download_extras(self.task, mock.Mock())
+        self.assertEqual(Path(self.task.filepath).read_bytes(), b'fresh')
+        for path in paths:
+            self.assertEqual(path.read_bytes(), b'old')
+        self.assertFalse(self.task.danmaku_xml)
+
+    def test_section_xml_respects_overwrite(self):
+        archive = self.folder / self.manager.DANMAKU_DIR
+        archive.mkdir()
+        target = archive / 'clip.xml'
+        target.write_bytes(b'old')
+        self.settings.burn_danmaku = False
+        self.task.section = (0, 30)
+        self.manager._download_extras(self.task, mock.Mock())
+        self.assertEqual(target.read_bytes(), b'old')
+        self.task.overwrite = True
+        self.manager._download_extras(self.task, mock.Mock())
+        self.assertIn(b'<d ', target.read_bytes())
+        self.assertIn('Dialogue:', self.ass.read_text(encoding='utf-8-sig'))
+
+    def test_disabled_with_subtitles_keeps_original_and_old_ass(self):
+        self.task.save_danmaku = False  # Web danmakuArea=0
+        with mock.patch.object(core.danmaku, 'burn') as burn:
+            self.manager._download_extras(self.task, mock.Mock())
+            self.assert_kept()
+            burn.assert_not_called()
+        self.assertEqual((self.folder / 'clip.zh-Hans.srt').read_text(), 'caption')
+
+    def test_missing_fresh_xml_does_not_reuse_previous_files(self):
+        with mock.patch.object(core, 'new_ydl'), mock.patch.object(core.danmaku, 'burn') as burn:
+            self.manager._download_extras(self.task, mock.Mock())
+            self.assert_kept()
+            burn.assert_not_called()
+
+    def test_failed_conversion_does_not_burn_old_ass(self):
+        self.task.video.info['subtitles']['danmaku'][0]['data'] = '<invalid'
+        with mock.patch.object(core.danmaku, 'burn') as burn:
+            self.manager._download_extras(self.task, mock.Mock())
+            self.assert_kept()
+            burn.assert_not_called()
+
+    def test_burn_uses_only_new_ass_and_keeps_existing_sidecars(self):
+        def burn(ff, video, ass, out, **kwargs):
+            self.assertNotEqual(Path(ass), self.ass)
+            self.assertIn('Dialogue:', Path(ass).read_text(encoding='utf-8-sig'))
+            Path(out).write_bytes(b'burned')
+
+        (self.folder / ('ffmpeg.exe' if os.name == 'nt' else 'ffmpeg')).touch()
+        with mock.patch.object(core, 'ffmpeg_dir', return_value=str(self.folder)), \
+                mock.patch.object(core.danmaku, 'burn', side_effect=burn) as encoder:
+            self.manager._download_extras(self.task, mock.Mock())
+            encoder.assert_called_once()
+        self.assertEqual(Path(self.task.filepath).read_bytes(), b'burned')
+        self.assertEqual(self.ass.read_bytes(), b'old ASS')
+        self.assertEqual(self.xml.read_text(encoding='utf-8'), DanmakuAreaTest.XML)
+
+    def test_fresh_xml_generates_ass_with_selected_area(self):
+        self.task.danmaku_area = 25
+        self.settings.burn_danmaku = False
+        self.ass.unlink()
+        self.manager._download_extras(self.task, mock.Mock())
+        self.assertIn('danmaku', self.task.extras)
+        items = core.danmaku.parse_xml(DanmakuAreaTest.XML)
+        self.assertEqual(self.ass.read_text(encoding='utf-8-sig'), core.danmaku.to_ass(items, area=25))
+        self.assertEqual(self.original.read_bytes(), b'original')
+        self.assertEqual(self.xml.read_text(encoding='utf-8'), DanmakuAreaTest.XML)
+
+
 class TaskStoreTest(unittest.TestCase):
     def test_older_snapshot_cannot_overwrite_newer(self):
         old_path = task_store.PATH
@@ -328,6 +536,101 @@ def _urlopen(url, headers):
 
 
 class FastDownloadTest(unittest.TestCase):
+    def test_disk_gets_full(self):
+        """下到一半存储空间用光：系统先写进去一部分、不报错，再写才报错。清理出空间接着下，中间不能缺一段"""
+        body, free, lock = os.urandom(6 * 1024 * 1024), [0], threading.Lock()
+
+        class File:
+            def __init__(self, path):
+                self.f = open(path, 'r+b', buffering=0)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                self.f.close()
+
+            def __getattr__(self, name):
+                return getattr(self.f, name)
+
+            def write(self, data):
+                with lock:
+                    if not free[0]:
+                        raise OSError(errno.ENOSPC, 'No space left on device')
+                    n = min(len(data), free[0])
+                    free[0] -= n
+                return self.f.write(data[:n])
+        srv = self._range_server(body)
+        self.addCleanup(srv.close)
+        fake = lambda p, mode='r', *a, **k: File(p) if mode == 'r+b' else open(p, mode, *a, **k)     # noqa: E731
+        with mock.patch.object(fastdl, 'open', fake, create=True), mock.patch.object(fastdl, 'RETRY_STEP', 0.02):
+            for room in (1_000_001, 2_345_678, 4_000_003):
+                path, free[0] = os.path.join(tempfile.mkdtemp(dir=_TMP), 'a.part'), room
+                kw = dict(connections=4, state_path=path + '.vdstate')
+                with self.assertRaises(OSError) as e:
+                    fastdl.download([f'http://127.0.0.1:{srv.port}/a'], {}, path, _urlopen, **kw)
+                self.assertEqual(e.exception.errno, errno.ENOSPC)
+                self.assertLessEqual(fastdl.saved_progress(path, path + '.vdstate')[0], room)      # 没写进去的不能算下好了
+                free[0] = 1 << 40
+                fastdl.download([f'http://127.0.0.1:{srv.port}/a'], {}, path, _urlopen, **kw)
+                with open(path, 'rb') as f:
+                    self.assertTrue(f.read() == body, room)
+
+    def test_web_page_is_not_the_file(self):
+        """公共 Wi-Fi 的登录网页不能存成视频、不能盖掉下了一半的；只是类型写错的照样下"""
+        body = [b'<!DOCTYPE html><html>login</html>']
+
+        def handle(h, n):
+            h.send_response(200)
+            h.send_header('Content-Type', 'text/html; charset=UTF-8')
+            h.send_header('Content-Length', str(len(body[0])))
+            h.end_headers()
+            h.wfile.write(body[0])
+        srv = _Server(handle)
+        self.addCleanup(srv.close)
+        path = os.path.join(tempfile.mkdtemp(dir=_TMP), 'a.part')
+        with open(path, 'wb') as f:
+            f.write(b'x' * 1000)
+        with open(path + '.vdstate', 'w') as f:
+            json.dump({'total': 1000, 'segments': [[0, 1000, 600]]}, f)
+        with self.assertRaises(fastdl.DownloadFailed) as e:
+            fastdl.download([f'http://127.0.0.1:{srv.port}/a'], {}, path, _urlopen, state_path=path + '.vdstate')
+        self.assertIn('网页', str(e.exception))
+        self.assertEqual(fastdl.saved_progress(path, path + '.vdstate'), (600, 1000))
+        body[0] = b'\0\0\0\x18ftypmp42' + os.urandom(5000)
+        path += '2'
+        fastdl.download([f'http://127.0.0.1:{srv.port}/a'], {}, path, _urlopen)
+        with open(path, 'rb') as f:
+            self.assertEqual(f.read(), body[0])
+
+    def test_every_connection_is_cut_early(self):
+        """有的网络每条连接只让下一小截就断（连 GitHub 常见）：只要还能下到东西就接着下；一点都下不到才放弃"""
+        data, give, asked = os.urandom(1024 * 1024 + 7), [40_000], []
+
+        def handle(h, n):
+            a, b = h.headers['Range'].replace('bytes=', '').split('-')
+            a, b = int(a), min(int(b), len(data) - 1)
+            asked.append(a)
+            h.send_response(206)
+            h.send_header('Content-Range', f'bytes {a}-{b}/{len(data)}')
+            h.send_header('Content-Length', str(b - a + 1))
+            h.end_headers()
+            h.wfile.write(data[a:b + 1][:give[0]])
+            h.close_connection = True
+        srv = _Server(handle)
+        self.addCleanup(srv.close)
+        url, path = f'http://127.0.0.1:{srv.port}/a', os.path.join(tempfile.mkdtemp(dir=_TMP), 'a.part')
+        with mock.patch.object(fastdl, 'RETRY_STEP', 0.01):
+            fastdl.download([url], {}, path, _urlopen, connections=2, state_path=path + '.vdstate')
+            with open(path, 'rb') as f:
+                self.assertTrue(f.read() == data)
+            self.assertGreater(len(asked), 2 * 8)
+            give[0] = 100                           # 每次只给几个字节：不能一直试下去
+            asked.clear()
+            with self.assertRaises(fastdl.Broken):
+                fastdl.download([url], {}, path + '2', _urlopen, connections=2, state_path=path + '2.vdstate')
+            self.assertLess(len(asked), 40)
+
     def test_estimate_is_not_used_as_exact_size(self):
         body = b'x' * 17
 
