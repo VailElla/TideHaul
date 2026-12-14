@@ -2,6 +2,8 @@
 
 Windows、macOS 和 Linux 都可从源码运行。Web UI 复用视频和图文解析、格式选择、下载队列，以及网盘分享和 BT 引擎；无需打开桌面客户端。
 
+便携包的运行方式见[项目首页](https://github.com/VailElla/TideHaul#下载与启动)。以下是源码启动方法。
+
 ## Windows 启动
 
 准备 Python 3.13 与 [uv](https://docs.astral.sh/uv/getting-started/installation/)。将 `ffmpeg.exe`、`ffprobe.exe` 放在项目的 `ffmpeg\` 目录，或把两者所在的目录加入 `PATH`。解析 YouTube 推荐准备 Deno（加入 `PATH` 或放在项目的 `runtime\deno.exe`）。在项目根目录用 PowerShell 执行：
@@ -81,6 +83,6 @@ $body = @{ text = 'https://www.example.com/video.mp4' } | ConvertTo-Json -Compre
 Invoke-RestMethod "$base/api/parse" -Method Post -Headers $headers -ContentType 'application/json' -Body $body
 ```
 
-`/api/parse` 返回 `ids`。在 `overview.jobs` 中等待该任务进入 `ready` 状态，再向 `POST /api/download-video` 提交 `{"job":"<id>","video":0,"quality":0}`（两个索引从 0 开始，以返回的选项为准）。接口返回 `task` ID；在 `overview.tasks` 查询任务状态和文件名。网盘或 BT 使用 `/api/download-share`，提交 `job` 和需要下载的 `entries` ID。
+`/api/parse` 返回 `ids`。在 `overview.jobs` 中等待该任务进入 `ready` 状态，再向 `POST /api/download-video` 提交 `{"job":"<id>","video":0,"quality":0}`（两个索引从 0 开始，以返回的选项为准）。对提供弹幕的视频，可加 `"danmakuArea":25`，可选 10、25、50、75（默认）、100，表示 ASS 滚动弹幕占画面的百分比；0 关闭弹幕下载。底部弹幕仍从底部排起。接口返回 `task` ID；在 `overview.tasks` 查询任务状态和文件名。网盘或 BT 使用 `/api/download-share`，提交 `job` 和需要下载的 `entries` ID。
 
 这是信任本机调用者的接口，**不是带账号认证的公网服务，也不是面向 QQ 任意链接的代理**。不要直接暴露到局域网／公网；若接入聊天 bot，应在 bot 侧继续做链接来源、访问目标、内容、文件及配额检查，不要把聊天消息无条件转发给它。

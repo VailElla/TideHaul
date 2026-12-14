@@ -16,7 +16,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest, windows-latest]
+        include:
+          - os: macos-15
+            archive: macos-arm64.tar.gz
+          - os: ubuntu-22.04
+            archive: linux-x64.tar.gz
+          - os: windows-2025
+            archive: windows-x64.zip
     env:
       PYTHONUTF8: '1'
     steps:
@@ -30,7 +36,7 @@ jobs:
         with:
           go-version-file: pan/go.mod
           cache: false
-      - run: python -m pip install -r web/requirements.txt
+      - run: python -m pip install -r tools/packaging.txt
       - run: python -m compileall -q app web tools
       - run: node --check web/static/app.js
       - run: python tools/test_core_offline.py
@@ -39,7 +45,26 @@ jobs:
         working-directory: pan
       - run: go test -mod=readonly -tags nowebtorrent,purego_utp ./...
         working-directory: pan
-      - run: go build -mod=readonly -tags nowebtorrent,purego_utp -trimpath -ldflags '-s -w' -o ../build/ ./cmd/pan-engine
+      - run: go build -mod=readonly -tags nowebtorrent,purego_utp -trimpath -ldflags '-s -w -buildid=' -o ../build/ ./cmd/pan-engine
         working-directory: pan
       - run: python tools/check_engine.py
       - run: python tools/source_archive.py
+      - run: python tools/package.py
+      - run: python -m pip install playwright==1.66.0
+      - name: Verify extracted portable archive with Chrome
+        shell: bash
+        run: python tools/check_package.py dist/TideHaul-*-${{ matrix.archive }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: portable-${{ matrix.os }}
+          path: dist/TideHaul-*-${{ matrix.archive }}*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'Linux'
+        with:
+          name: source
+          path: dist/TideHaul-*-source.zip*
+          if-no-files-found: error
+          retention-days: 14
