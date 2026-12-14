@@ -386,6 +386,86 @@ class DanmakuFilesTest(unittest.TestCase):
         self.assertNotIn('danmaku', self.task.extras)
         self.assertNotIn('burned', self.task.extras)
 
+    def test_existing_video_skips_all_extras(self):
+        base = 'clip [720p]'
+        files = {self.folder / (base + suffix): suffix.encode() for suffix in
+                 ('.mp4', '.zh-Hans.srt', '.en.vtt', '.danmaku.ass', '.danmaku.xml', ' [弹幕版].mp4')}
+        for path, data in files.items():
+            path.write_bytes(data)
+        for enabled in (False, True):
+            self.task.save_danmaku = enabled
+            self.task.filepath = ''
+            with self.subTest(enabled=enabled), mock.patch.object(self.manager, '_download_extras',
+                    wraps=self.manager._download_extras) as extras:
+                self.manager._download(self.task)
+                self.assertEqual(self.task.status, core.EXISTS, self.task.error)
+                self.assertEqual(Path(self.task.filepath), self.folder / (base + '.mp4'))
+                self.assertEqual({p: p.read_bytes() for p in files}, files)
+                extras.assert_not_called()
+
+    def test_yt_dlp_reports_existing_after_initial_check(self):
+        with mock.patch.object(core, 'new_ydl') as new, mock.patch.object(self.manager, '_download_extras') as extras:
+            ydl = new.return_value.__enter__.return_value
+            ydl.prepare_filename.return_value = str(self.folder / 'different.mp4')
+            def existing(*args, **kwargs):
+                new.call_args.args[0]['logger'].debug(f'[download] {self.original} has already been downloaded')
+                return {'filepath': str(self.original)}
+            ydl.process_ie_result.side_effect = existing
+            self.task.downloaded = 123
+            self.manager._download(self.task)
+            extras.assert_not_called()
+            self.assertEqual(self.task.status, core.EXISTS)
+            self.assert_kept()
+
+    def test_older_burned_video_subtitles_and_archive_survive(self):
+        archive = self.folder / self.manager.DANMAKU_DIR
+        archive.mkdir()
+        burned = self.folder / 'clip [弹幕版].mp4'
+        paths = [burned, self.folder / 'clip.zh-Hans.srt', self.folder / 'clip.en.vtt', archive / 'clip.xml']
+        for path in paths:
+            path.write_bytes(b'old')
+        os.utime(burned, (1, 1))
+        with mock.patch.object(core.danmaku, 'burn') as encoder:
+            self.manager._download_extras(self.task, mock.Mock())
+            encoder.assert_not_called()
+        self.assertEqual(self.original.read_bytes(), b'original')
+        self.assertEqual(self.ass.read_bytes(), b'old ASS')
+        for path in paths:
+            self.assertEqual(path.read_bytes(), b'old')
+        self.assertFalse(self.task.danmaku_xml)
+
+    def test_burn_does_not_move_foreign_sidecars_or_replace_destinations(self):
+        archive = self.folder / self.manager.DANMAKU_DIR
+        archive.mkdir()
+        paths = [self.folder / 'clip.en.vtt', self.folder / 'clip.zh-Hans.srt',
+                 self.folder / 'clip [弹幕版].zh-Hans.srt', archive / 'clip [弹幕版].xml', archive / 'clip.xml']
+        for path in paths:
+            path.write_bytes(b'old')
+        (self.folder / ('ffmpeg.exe' if os.name == 'nt' else 'ffmpeg')).touch()
+        def burn(ff, video, ass, out, **kwargs):
+            Path(out).write_bytes(b'fresh')
+        with mock.patch.object(core, 'ffmpeg_dir', return_value=str(self.folder)), \
+                mock.patch.object(core.danmaku, 'burn', side_effect=burn):
+            self.manager._download_extras(self.task, mock.Mock())
+        self.assertEqual(Path(self.task.filepath).read_bytes(), b'fresh')
+        for path in paths:
+            self.assertEqual(path.read_bytes(), b'old')
+        self.assertFalse(self.task.danmaku_xml)
+
+    def test_section_xml_respects_overwrite(self):
+        archive = self.folder / self.manager.DANMAKU_DIR
+        archive.mkdir()
+        target = archive / 'clip.xml'
+        target.write_bytes(b'old')
+        self.settings.burn_danmaku = False
+        self.task.section = (0, 30)
+        self.manager._download_extras(self.task, mock.Mock())
+        self.assertEqual(target.read_bytes(), b'old')
+        self.task.overwrite = True
+        self.manager._download_extras(self.task, mock.Mock())
+        self.assertIn(b'<d ', target.read_bytes())
+        self.assertIn('Dialogue:', self.ass.read_text(encoding='utf-8-sig'))
+
     def test_disabled_with_subtitles_keeps_original_and_old_ass(self):
         self.task.save_danmaku = False  # Web danmakuArea=0
         with mock.patch.object(core.danmaku, 'burn') as burn:
