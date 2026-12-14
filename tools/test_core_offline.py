@@ -4,7 +4,6 @@
 """
 import csv
 import errno
-from unittest import mock
 import hashlib
 import http.cookiejar
 import http.server
@@ -18,6 +17,8 @@ import threading
 import time
 import unittest
 import urllib.request
+from pathlib import Path
+from unittest import mock
 
 _TMP = tempfile.mkdtemp(prefix='vd-test-')
 os.environ['TIDEHAUL_DATA_ROOT'] = _TMP          # 数据目录放到临时文件夹：不动本机的设置和历史
@@ -353,6 +354,84 @@ class DanmakuAreaTest(unittest.TestCase):
         items = danmaku.parse_xml(self.XML)
         self.assertEqual(danmaku.to_ass(items), danmaku.to_ass(items, area=75))
         self.assertNotEqual(danmaku.to_ass(items), danmaku.to_ass(items, area=50))
+
+
+class DanmakuFilesTest(unittest.TestCase):
+    def setUp(self):
+        from app.config import Settings
+        self.folder = Path(tempfile.mkdtemp(dir=_TMP))
+        self.original = self.folder / 'clip.mp4'
+        self.ass = self.folder / 'clip.danmaku.ass'
+        self.xml = self.folder / 'clip.danmaku.xml'
+        self.original.write_bytes(b'original')
+        self.ass.write_bytes(b'old ASS')
+        self.xml.write_text(DanmakuAreaTest.XML, encoding='utf-8')
+        self.settings = Settings(burn_danmaku=True, keep_original=False)
+        option = core.QualityOption('Video', '720p', 'best', 'video')
+        info = {'id': 'clip', 'title': 'clip', 'ext': 'mp4', 'url': 'https://example.invalid/clip.mp4',
+                'subtitles': {'zh-Hans': [{'ext': 'srt', 'data': 'caption'}],
+                              'danmaku': [{'ext': 'xml', 'data': DanmakuAreaTest.XML}]}}
+        video = core.ParsedVideo(info['url'], info, 'Clip', 'Test', 30, '', [option])
+        self.task = core.DownloadTask(video, option, str(self.folder))
+        self.task.filepath = str(self.original)
+        self.manager = core.DownloadManager.__new__(core.DownloadManager)
+        self.manager.get_settings = lambda: self.settings
+        self.manager.log = self.manager.on_update = mock.Mock()
+
+    def assert_kept(self):
+        self.assertEqual(self.original.read_bytes(), b'original')
+        self.assertEqual(self.ass.read_bytes(), b'old ASS')
+        self.assertEqual(self.xml.read_text(encoding='utf-8'), DanmakuAreaTest.XML)
+        self.assertEqual(self.task.filepath, str(self.original))
+        self.assertNotIn('danmaku', self.task.extras)
+        self.assertNotIn('burned', self.task.extras)
+
+    def test_disabled_with_subtitles_keeps_original_and_old_ass(self):
+        self.task.save_danmaku = False  # Web danmakuArea=0
+        with mock.patch.object(core.danmaku, 'burn') as burn:
+            self.manager._download_extras(self.task, mock.Mock())
+            self.assert_kept()
+            burn.assert_not_called()
+        self.assertEqual((self.folder / 'clip.zh-Hans.srt').read_text(), 'caption')
+
+    def test_missing_fresh_xml_does_not_reuse_previous_files(self):
+        with mock.patch.object(core, 'new_ydl'), mock.patch.object(core.danmaku, 'burn') as burn:
+            self.manager._download_extras(self.task, mock.Mock())
+            self.assert_kept()
+            burn.assert_not_called()
+
+    def test_failed_conversion_does_not_burn_old_ass(self):
+        self.task.video.info['subtitles']['danmaku'][0]['data'] = '<invalid'
+        with mock.patch.object(core.danmaku, 'burn') as burn:
+            self.manager._download_extras(self.task, mock.Mock())
+            self.assert_kept()
+            burn.assert_not_called()
+
+    def test_burn_uses_only_new_ass_and_keeps_existing_sidecars(self):
+        def burn(ff, video, ass, out, **kwargs):
+            self.assertNotEqual(Path(ass), self.ass)
+            self.assertIn('Dialogue:', Path(ass).read_text(encoding='utf-8-sig'))
+            Path(out).write_bytes(b'burned')
+
+        (self.folder / ('ffmpeg.exe' if os.name == 'nt' else 'ffmpeg')).touch()
+        with mock.patch.object(core, 'ffmpeg_dir', return_value=str(self.folder)), \
+                mock.patch.object(core.danmaku, 'burn', side_effect=burn) as encoder:
+            self.manager._download_extras(self.task, mock.Mock())
+            encoder.assert_called_once()
+        self.assertEqual(Path(self.task.filepath).read_bytes(), b'burned')
+        self.assertEqual(self.ass.read_bytes(), b'old ASS')
+        self.assertEqual(self.xml.read_text(encoding='utf-8'), DanmakuAreaTest.XML)
+
+    def test_fresh_xml_generates_ass_with_selected_area(self):
+        self.task.danmaku_area = 25
+        self.settings.burn_danmaku = False
+        self.ass.unlink()
+        self.manager._download_extras(self.task, mock.Mock())
+        self.assertIn('danmaku', self.task.extras)
+        items = core.danmaku.parse_xml(DanmakuAreaTest.XML)
+        self.assertEqual(self.ass.read_text(encoding='utf-8-sig'), core.danmaku.to_ass(items, area=25))
+        self.assertEqual(self.original.read_bytes(), b'original')
+        self.assertEqual(self.xml.read_text(encoding='utf-8'), DanmakuAreaTest.XML)
 
 
 class TaskStoreTest(unittest.TestCase):
