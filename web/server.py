@@ -233,6 +233,7 @@ class Downloads:
                 videos.append(video)
                 result = {'title': video.title, 'platform': video.platform, 'duration': video.duration,
                           'uploader': video.uploader, 'locked': video.locked,
+                          'danmaku': self.core.has_danmaku(video.info) and self.settings.save_danmaku,
                           'options': [{'label': opt.label, 'size': opt.size} for opt in video.options]}
                 self.update(job_id, videos=[*job['view'].get('videos', []), result])
 
@@ -340,6 +341,11 @@ class Downloads:
         return {'added': len(result['added']), 'errors': result['errors']}
 
     def download_video(self, body):
+        from app.config import DANMAKU_AREAS
+
+        area = body.get('danmakuArea', self.settings.danmaku_area)
+        if type(area) is not int or area not in (0, *DANMAKU_AREAS):
+            raise InputError('请选择有效的弹幕范围')
         with self.lock:
             job = self.get_job(body, 'video', ready=True)
             index, quality = body.get('video'), body.get('quality')
@@ -355,6 +361,8 @@ class Downloads:
             if duplicate:
                 return {'task': f'video:{duplicate.id}', 'existing': duplicate.status}
             task = self.core.DownloadTask(video, option, self.settings.download_dir)
+            task.save_danmaku = area != 0
+            task.danmaku_area = area or None
             self.manager.add(task)
             return {'task': f'video:{task.id}'}
 

@@ -1040,6 +1040,7 @@ class DownloadTask:
         self.overwrite = False     # 用户确认「重新下载」时覆盖已有文件
         self.save_subs = True
         self.save_danmaku = True
+        self.danmaku_area = None
         self.extras = []
         self.burned_path = ''
         self.danmaku_xml = ''
@@ -1651,7 +1652,7 @@ class DownloadManager:
                        info) if task.option.streams else info
             try:
                 n = danmaku.convert_file(xml, base + '.danmaku.ass', fmt.get('width'), fmt.get('height'),
-                                         section=task.section)
+                                         section=task.section, area=task.danmaku_area or s.danmaku_area)
                 task.danmaku_xml = self._stash_danmaku_xml(xml, base, task.section)
                 self.log('info', f'[任务{task.id}] 已保存弹幕 {n} 条 → {os.path.basename(base)}.danmaku.ass')
             except Exception as e:  # noqa: BLE001

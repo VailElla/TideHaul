@@ -105,10 +105,12 @@ func getStoken(ctx context.Context, client *http.Client, cookie, pwdID, passcode
 	}
 	if r.Code != 0 {
 		switch {
-		case r.Code == 41006 || r.Status == http.StatusNotFound:
-			return "", "", fmt.Errorf("%w（%s）", share.ErrNotFound, r.Message)
+		// 先看是不是提取码的事：没填提取码（41008）、填错了（41007）时，夸克回的 status 也是 404，
+		// 先看 status 就会当成「分享不存在」
 		case r.Code == 41007 || r.Code == 41008 || strings.Contains(r.Message, "提取码") || strings.Contains(r.Message, "密码"):
 			return "", "", &share.PasswordError{Label: "提取码", Wrong: passcode != ""}
+		case r.Code == 41006 || r.Status == http.StatusNotFound:
+			return "", "", fmt.Errorf("%w（%s）", share.ErrNotFound, r.Message)
 		default:
 			return "", "", fmt.Errorf("夸克：%s（%d）", r.Message, r.Code)
 		}

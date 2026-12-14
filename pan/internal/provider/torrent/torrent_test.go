@@ -236,3 +236,17 @@ func TestTaskSourceJSON(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestPrivateTrackerIsolation(t *testing.T) {
+	private := true
+	info := &metainfo.Info{Private: &private}
+	own := "https://private.invalid/announce"
+	cached := metainfo.AnnounceList{{own, extraTrackers[0]}, extraTrackers}
+	got := downloadTrackers(cached, info)
+	if len(got) != 1 || len(got[0]) != 1 || got[0][0] != own || len(cached[0]) != 2 {
+		t.Fatal("private tracker list or cache changed unexpectedly")
+	}
+	if len(downloadTrackers(nil, info)) != 0 || len(downloadTrackers(nil, &metainfo.Info{})) == 0 {
+		t.Fatal("only confirmed public torrents may use extra trackers")
+	}
+}

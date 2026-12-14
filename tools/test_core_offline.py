@@ -3,12 +3,15 @@
 运行：.venv\\Scripts\\python.exe tools\\test_core_offline.py
 """
 import csv
+import errno
+from unittest import mock
 import hashlib
 import http.cookiejar
 import http.server
 import importlib.util
 import json
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -306,6 +309,52 @@ class SniffCookieTest(unittest.TestCase):
 
 # ---------------------------------------------------------------- 任务列表保存
 
+class DanmakuAreaTest(unittest.TestCase):
+    """弹幕显示范围（#37）：滚动、顶部弹幕不超出选的范围，底部弹幕从最下面往上排、行数一样多；两端用同一套规则"""
+    # 滚动 1、底部 4、顶部 5、逆向 6：每种在同一时刻来一大堆，都能把轨道占满
+    XML = '<i>' + ''.join(f'<d p="{mode * 20}.0,{mode},25,16777215,0,0,0,0">弹幕{mode}-{i}</d>' for mode in (1, 4, 5, 6) for i in range(60)) + '</i>'
+
+    @staticmethod
+    def boxes(ass):
+        """ASS 里每条弹幕：(种类, 上边, 下边)"""
+        for m in re.finditer(r'\\(?:move\((-?)\d+,(\d+),|an(8|2)\\pos\(\d+,(\d+)\))', ass):
+            y = int(m[2] or m[4])
+            kind = {'8': 'top', '2': 'bottom'}.get(m[3]) or ('rscroll' if m[1] else 'scroll')
+            yield (kind, y - 46, y) if kind == 'bottom' else (kind, y, y + 46)
+
+    @staticmethod
+    def rows(h, area):
+        """每种弹幕有几行。默认的 3/4 只管滚动弹幕，顶部、底部的不限（2.8.0 和更早就是这样）；选得更小才一起限制"""
+        n = int(h * area / 100 // 52)
+        fixed = n if area < 75 else h // 52
+        return {'scroll': n, 'rscroll': n, 'top': fixed, 'bottom': fixed}
+
+    def test_rows_stay_inside(self):
+        from app import danmaku
+        from app.config import DANMAKU_AREAS
+        items = danmaku.parse_xml(self.XML)
+        for w, h in ((1920, 1080), (1080, 1920)):
+            for area in DANMAKU_AREAS:
+                with self.subTest(size=(w, h), area=area):
+                    ass = danmaku.to_ass(items, w, h, area=area)
+                    seen = {}
+                    for kind, top, bottom in self.boxes(ass):
+                        seen.setdefault(kind, []).append((top, bottom))
+                    self.assertEqual({k: len(set(v)) for k, v in seen.items()}, self.rows(h, area))     # 范围里都用上了
+                    limit = h * area / 100
+                    self.assertLessEqual(max(b for k in ('scroll', 'rscroll') for _, b in seen[k]), limit)
+                    if area != 75:
+                        self.assertLessEqual(max(b for _, b in seen['top']), limit)
+                        self.assertGreaterEqual(min(t for t, _ in seen['bottom']), h - limit)
+                    self.assertEqual(max(b for _, b in seen['bottom']), h)          # 底部弹幕还贴着最下面
+
+    def test_default_is_three_quarters(self):
+        from app import danmaku
+        items = danmaku.parse_xml(self.XML)
+        self.assertEqual(danmaku.to_ass(items), danmaku.to_ass(items, area=75))
+        self.assertNotEqual(danmaku.to_ass(items), danmaku.to_ass(items, area=50))
+
+
 class TaskStoreTest(unittest.TestCase):
     def test_older_snapshot_cannot_overwrite_newer(self):
         old_path = task_store.PATH
@@ -328,6 +377,101 @@ def _urlopen(url, headers):
 
 
 class FastDownloadTest(unittest.TestCase):
+    def test_disk_gets_full(self):
+        """下到一半存储空间用光：系统先写进去一部分、不报错，再写才报错。清理出空间接着下，中间不能缺一段"""
+        body, free, lock = os.urandom(6 * 1024 * 1024), [0], threading.Lock()
+
+        class File:
+            def __init__(self, path):
+                self.f = open(path, 'r+b', buffering=0)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                self.f.close()
+
+            def __getattr__(self, name):
+                return getattr(self.f, name)
+
+            def write(self, data):
+                with lock:
+                    if not free[0]:
+                        raise OSError(errno.ENOSPC, 'No space left on device')
+                    n = min(len(data), free[0])
+                    free[0] -= n
+                return self.f.write(data[:n])
+        srv = self._range_server(body)
+        self.addCleanup(srv.close)
+        fake = lambda p, mode='r', *a, **k: File(p) if mode == 'r+b' else open(p, mode, *a, **k)     # noqa: E731
+        with mock.patch.object(fastdl, 'open', fake, create=True), mock.patch.object(fastdl, 'RETRY_STEP', 0.02):
+            for room in (1_000_001, 2_345_678, 4_000_003):
+                path, free[0] = os.path.join(tempfile.mkdtemp(dir=_TMP), 'a.part'), room
+                kw = dict(connections=4, state_path=path + '.vdstate')
+                with self.assertRaises(OSError) as e:
+                    fastdl.download([f'http://127.0.0.1:{srv.port}/a'], {}, path, _urlopen, **kw)
+                self.assertEqual(e.exception.errno, errno.ENOSPC)
+                self.assertLessEqual(fastdl.saved_progress(path, path + '.vdstate')[0], room)      # 没写进去的不能算下好了
+                free[0] = 1 << 40
+                fastdl.download([f'http://127.0.0.1:{srv.port}/a'], {}, path, _urlopen, **kw)
+                with open(path, 'rb') as f:
+                    self.assertTrue(f.read() == body, room)
+
+    def test_web_page_is_not_the_file(self):
+        """公共 Wi-Fi 的登录网页不能存成视频、不能盖掉下了一半的；只是类型写错的照样下"""
+        body = [b'<!DOCTYPE html><html>login</html>']
+
+        def handle(h, n):
+            h.send_response(200)
+            h.send_header('Content-Type', 'text/html; charset=UTF-8')
+            h.send_header('Content-Length', str(len(body[0])))
+            h.end_headers()
+            h.wfile.write(body[0])
+        srv = _Server(handle)
+        self.addCleanup(srv.close)
+        path = os.path.join(tempfile.mkdtemp(dir=_TMP), 'a.part')
+        with open(path, 'wb') as f:
+            f.write(b'x' * 1000)
+        with open(path + '.vdstate', 'w') as f:
+            json.dump({'total': 1000, 'segments': [[0, 1000, 600]]}, f)
+        with self.assertRaises(fastdl.DownloadFailed) as e:
+            fastdl.download([f'http://127.0.0.1:{srv.port}/a'], {}, path, _urlopen, state_path=path + '.vdstate')
+        self.assertIn('网页', str(e.exception))
+        self.assertEqual(fastdl.saved_progress(path, path + '.vdstate'), (600, 1000))
+        body[0] = b'\0\0\0\x18ftypmp42' + os.urandom(5000)
+        path += '2'
+        fastdl.download([f'http://127.0.0.1:{srv.port}/a'], {}, path, _urlopen)
+        with open(path, 'rb') as f:
+            self.assertEqual(f.read(), body[0])
+
+    def test_every_connection_is_cut_early(self):
+        """有的网络每条连接只让下一小截就断（连 GitHub 常见）：只要还能下到东西就接着下；一点都下不到才放弃"""
+        data, give, asked = os.urandom(1024 * 1024 + 7), [40_000], []
+
+        def handle(h, n):
+            a, b = h.headers['Range'].replace('bytes=', '').split('-')
+            a, b = int(a), min(int(b), len(data) - 1)
+            asked.append(a)
+            h.send_response(206)
+            h.send_header('Content-Range', f'bytes {a}-{b}/{len(data)}')
+            h.send_header('Content-Length', str(b - a + 1))
+            h.end_headers()
+            h.wfile.write(data[a:b + 1][:give[0]])
+            h.close_connection = True
+        srv = _Server(handle)
+        self.addCleanup(srv.close)
+        url, path = f'http://127.0.0.1:{srv.port}/a', os.path.join(tempfile.mkdtemp(dir=_TMP), 'a.part')
+        with mock.patch.object(fastdl, 'RETRY_STEP', 0.01):
+            fastdl.download([url], {}, path, _urlopen, connections=2, state_path=path + '.vdstate')
+            with open(path, 'rb') as f:
+                self.assertTrue(f.read() == data)
+            self.assertGreater(len(asked), 2 * 8)
+            give[0] = 100                           # 每次只给几个字节：不能一直试下去
+            asked.clear()
+            with self.assertRaises(fastdl.Broken):
+                fastdl.download([url], {}, path + '2', _urlopen, connections=2, state_path=path + '2.vdstate')
+            self.assertLess(len(asked), 40)
+
     def test_estimate_is_not_used_as_exact_size(self):
         body = b'x' * 17
 

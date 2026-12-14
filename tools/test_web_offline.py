@@ -40,11 +40,20 @@ class DownloadTest(unittest.TestCase):
         downloads = Downloads.__new__(Downloads)
         downloads.lock = threading.RLock()
         downloads.core, downloads.store = core, task_store
+        downloads.settings = SimpleNamespace(danmaku_area=75, download_dir='unused')
         downloads.manager = Mock(tasks=[task])
         downloads.jobs = {'1': {'view': {'kind': 'video', 'state': 'ready'}, 'videos': [video]}}
         body = {'job': '1', 'video': 0, 'quality': 0}
         self.assertEqual(downloads.download_video(body), {'task': f'video:{task.id}', 'existing': core.PAUSED})
         downloads.manager.add.assert_not_called()
+        downloads.manager.tasks.clear()
+        with self.assertRaises(ValueError):
+            downloads.download_video(dict(body, danmakuArea=33))
+        for area in (0, 10, 25, 50, 75, 100):
+            downloads.download_video(dict(body, danmakuArea=area))
+            added = downloads.manager.add.call_args.args[0]
+            self.assertEqual(added.save_danmaku, area != 0)
+            self.assertEqual(added.danmaku_area, area or None)
 
     def test_shutdown_waits_for_final_callback_and_leaves_queue_paused(self):
         started, saving, release, closed = (threading.Event() for _ in range(4))

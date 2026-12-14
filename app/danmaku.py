@@ -7,7 +7,7 @@ import xml.etree.ElementTree as ET
 
 SCROLL_SECONDS = 8.0      # 滚动弹幕从右到左用时
 FIXED_SECONDS = 4.0       # 顶部/底部弹幕停留时间
-SCROLL_AREA = 0.75        # 滚动弹幕只占屏幕上方 3/4，留出字幕区域
+AREA = 75                 # 弹幕显示范围：画面高度的百分之几。默认 3/4，留出下面的字幕区域（设置里可以改）
 OPACITY = 0.82
 
 
@@ -53,7 +53,7 @@ def parse_xml(data):
     return items
 
 
-def to_ass(items, width=1920, height=1080, font='Microsoft YaHei', base_size=None):
+def to_ass(items, width=1920, height=1080, font='Microsoft YaHei', base_size=None, area=AREA):
     width, height = int(width or 1920), int(height or 1080)
     base = base_size or _base_size(width, height)
     alpha = f'{round((1 - OPACITY) * 255):02X}'
@@ -74,7 +74,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     row_h = base + 6
     lines = []
-    for t, kind, fs, color, raw, w, row in _place(items, width, height, base):
+    for t, kind, fs, color, raw, w, row in _place(items, width, height, base, area):
         text = _escape(raw)
         color_tag = '' if color == 0xFFFFFF else \
             f'\\c&H{color & 0xFF:02X}{(color >> 8) & 0xFF:02X}{(color >> 16) & 0xFF:02X}&'
@@ -101,15 +101,16 @@ def _base_size(width, height):
     return round(min(width, height) / 1080 * 46)
 
 
-def _place(items, width, height, base):
-    """给每条弹幕分配轨道（自动避让、满屏丢弃）。to_ass 和手机端的 layout 共用这套规则。
+def _place(items, width, height, base, area=AREA):
+    """给每条弹幕分配轨道（自动避让、放不下的丢弃）。to_ass 和手机端的 layout 共用这套规则。
 
+    area：显示范围（画面高度的百分之几）。滚动、顶部弹幕只在上面这么大的范围里；底部弹幕还从最下面往上排，行数和顶部的一样多。
+    默认的 3/4 只管滚动弹幕，顶部、底部的不限（一直是这样：它们很少能堆到那么高）；选得更小才一起限制。
     产出 (出现时间, 类型, 字号, 颜色, 原文, 估算宽度, 行号)；类型：scroll / rscroll(逆向) / top / bottom
     """
-    row_h = base + 6
-    scroll_rows = max(1, int(height * SCROLL_AREA // row_h))
-    fixed_rows = max(1, int(height // row_h))
-    scroll_lane = [None] * scroll_rows       # (开始时间, 宽度, 速度)
+    rows = max(1, int(height * area / 100 // (base + 6)))
+    fixed_rows = rows if area < AREA else max(1, int(height // (base + 6)))
+    scroll_lane = [None] * rows              # (开始时间, 宽度, 速度)
     top_lane = [0.0] * fixed_rows            # 占用到的时间
     bottom_lane = [0.0] * fixed_rows
     for t, mode, size, color, raw in items:
@@ -119,7 +120,7 @@ def _place(items, width, height, base):
             lane = top_lane if mode == 5 else bottom_lane
             row = next((i for i, busy in enumerate(lane) if busy <= t), None)
             if row is None:
-                continue                     # 满屏时丢弃，避免糊成一片
+                continue                     # 放不下的丢弃，避免糊成一片
             lane[row] = t + FIXED_SECONDS
             yield t, ('top' if mode == 5 else 'bottom'), fs, color, raw, w, row
             continue
@@ -141,7 +142,7 @@ def _place(items, width, height, base):
         yield t, ('rscroll' if mode == 6 else 'scroll'), fs, color, raw, w, row
 
 
-def layout(xml_data, video_width, video_height):
+def layout(xml_data, video_width, video_height, area=AREA):
     """手机端烧录弹幕用：排好位置的弹幕（坐标基于 canvas 画布，绘制时再按视频实际大小缩放）。
 
     items 每项：[出现时间, 类型(0 滚动 1 逆向 2 顶部 3 底部), 字号, 颜色, 估算宽度, 行号, 文本]
@@ -150,19 +151,19 @@ def layout(xml_data, video_width, video_height):
     base = _base_size(width, height)
     kinds = {'scroll': 0, 'rscroll': 1, 'top': 2, 'bottom': 3}
     placed = [[round(t, 3), kinds[k], fs, color, round(w, 1), row, raw]
-              for t, k, fs, color, raw, w, row in _place(parse_xml(xml_data), width, height, base)]
+              for t, k, fs, color, raw, w, row in _place(parse_xml(xml_data), width, height, base, area)]
     return {'canvas': [width, height], 'base': base, 'row_h': base + 6, 'scroll_seconds': SCROLL_SECONDS,
             'fixed_seconds': FIXED_SECONDS, 'opacity': OPACITY, 'items': placed}
 
 
-def convert_file(xml_path, ass_path, width=1920, height=1080, section=None):
+def convert_file(xml_path, ass_path, width=1920, height=1080, section=None, area=AREA):
     with open(xml_path, 'rb') as f:
         items = parse_xml(f.read())
     if section:   # 片段：只保留这段时间内的弹幕，并把时间平移到从 0 开始
         start, end = section
         items = [(t - start, *rest) for t, *rest in items if start <= t < end]
     with open(ass_path, 'w', encoding='utf-8-sig') as f:
-        f.write(to_ass(items, *canvas_size(width, height)))
+        f.write(to_ass(items, *canvas_size(width, height), area=area))
     return len(items)
 
 

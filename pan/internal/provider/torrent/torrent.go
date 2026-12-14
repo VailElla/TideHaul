@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -54,6 +55,21 @@ var extraTrackers = []string{
 	"udp://tracker.dler.org:6969/announce",
 	"udp://explodie.org:6969/announce",
 	"https://tracker.tamersunion.org:443/announce",
+}
+
+// 老版本会把自动追加的公开 Tracker 也放进磁力缓存；私有种子下载前剔除它们。
+func downloadTrackers(own metainfo.AnnounceList, info *metainfo.Info) metainfo.AnnounceList {
+	if info.Private == nil || !*info.Private {
+		return append(own, extraTrackers)
+	}
+	var filtered metainfo.AnnounceList
+	for _, tier := range own {
+		keep := slices.DeleteFunc(slices.Clone(tier), func(u string) bool { return slices.Contains(extraTrackers, u) })
+		if len(keep) > 0 {
+			filtered = append(filtered, keep)
+		}
+	}
+	return filtered
 }
 
 // Manager 持有 BT 客户端（第一次用到时才启动：监听端口、加入 DHT），电脑、手机共用。
@@ -205,7 +221,7 @@ func (m *Manager) magnetInfo(ctx context.Context, uri string) (*metainfo.MetaInf
 	if err != nil {
 		return nil, err
 	}
-	spec.Trackers = append(spec.Trackers, extraTrackers)
+	// 元数据到手前无法排除私有种子，只用磁力链接自身的 Tracker。
 	spec.DeferStorageOpen = true // 只要种子信息：不建文件、不下数据
 	spec.DisallowDataDownload = true
 	t, isNew, err := cl.AddTorrentSpec(spec)
@@ -479,7 +495,7 @@ func (m *Manager) fetch(ctx context.Context, mi *metainfo.MetaInfo, info *metain
 	if err != nil {
 		return engine.Permanent(fmt.Errorf("种子信息损坏：%w", err))
 	}
-	spec.Trackers = append(spec.Trackers, extraTrackers)
+	spec.Trackers = downloadTrackers(spec.Trackers, info)
 	spec.Storage = st
 	t, _, err := cl.AddTorrentSpec(spec)
 	if err != nil {
