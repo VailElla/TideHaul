@@ -261,6 +261,11 @@ function appearance() {
   const root = document.documentElement;
   root.classList.toggle('dark', settings.theme === 'dark' || (settings.theme === 'system' && dark.matches));
   root.classList.toggle('oled', settings.dark_oled);
+  const portrait = get('avatar');
+  portrait.hidden = !settings.avatar;
+  portrait.nextElementSibling.hidden = !!settings.avatar;
+  if (settings.avatar) portrait.src = settings.avatar;
+  else portrait.removeAttribute('src');
   root.classList.toggle('compact', !settings.show_tips);
   root.style.fontSize = settings.font_scale + '%';
   root.style.fontFamily = [settings.font_latin, settings.font_cjk, 'system-ui', 'sans-serif'].filter(Boolean).join(',');
@@ -293,6 +298,66 @@ async function preferences(data = {}) {
   }));
   return result;
 }
+function avatarSettings(changes) {
+  const box = disclosure('更换头像');
+  const upload = input('选择头像', '', 'file');
+  upload.accept = 'image/*';
+  const preview = element('canvas');
+  preview.width = preview.height = 240;
+  preview.className = 'avatar-editor';
+  const context = preview.getContext('2d');
+  const scale = input('头像缩放', 1, 'range');
+  Object.assign(scale,{min:1,max:5,step:.05,value:1});
+  const edit = element('div');
+  edit.hidden = true;
+  let image, angle = 0, x = 0, y = 0, previous;
+  function draw() {
+    const zoom = scale.value * 240 / Math.min(image.width, image.height);
+    const limit = size => Math.max(0, size*zoom/2-120);
+    const dx = limit(angle%2 ? image.height : image.width), dy = limit(angle%2 ? image.width : image.height);
+    x = Math.max(-dx,Math.min(dx,x));
+    y = Math.max(-dy,Math.min(dy,y));
+    context.clearRect(0,0,240,240);
+    context.save();
+    context.translate(120+x,120+y);
+    context.rotate(angle*Math.PI/2);
+    context.scale(zoom,zoom);
+    context.drawImage(image,-image.width/2,-image.height/2);
+    context.restore();
+    changes.values.avatar = preview.toDataURL('image/webp',.92);
+  }
+  upload.onchange = async () => {
+    if (!upload.files.length) return;
+    try {
+      const bitmap = await createImageBitmap(upload.files[0]);
+      image?.close();
+      image = bitmap;
+      x = y = angle = 0;
+      scale.value = 1;
+      draw();
+      edit.hidden = false;
+    } catch (error) { notify(error.message,true); }
+  };
+  scale.oninput = draw;
+  preview.onpointerdown = e => { previous = e; preview.setPointerCapture(e.pointerId); };
+  preview.onpointermove = e => {
+    if (!previous || !preview.hasPointerCapture(e.pointerId)) return;
+    const factor = 240 / preview.clientWidth;
+    x += (e.clientX-previous.clientX)*factor;
+    y += (e.clientY-previous.clientY)*factor;
+    previous = e;
+    draw();
+  };
+  preview.onlostpointercapture = () => { previous = null; };
+  edit.append(element('p','拖动图片调整裁剪位置，保存设置后生效。'),preview,
+    row(labeled('缩放',scale),action('旋转 90°',()=>{ angle++; x=y=0; draw(); })));
+  box.append(upload,edit,action('恢复默认头像',()=>{
+    changes.values.avatar = '';
+    edit.hidden = true;
+    upload.value = '';
+  }));
+  return box;
+}
 async function showSettings() {
   const {values, pan, keySet} = await preferences();
   const panel = get('preferences');
@@ -310,6 +375,7 @@ async function showSettings() {
       section.append(labeled(label, field));
     }
     if (!Object.keys(state).length) section.append(element('p',get('pan-status').textContent,'metadata'));
+    if (name === '外观与个人') section.append(avatarSettings(changes));
     panel.append(section);
   }
   const key = input(keySet ? '已配置，留空不改' : '可选', '', 'password');
@@ -372,7 +438,7 @@ function historyActions(card, item) {
     box.open = true;
     card.append(box);
   }));
-  if (!String(id).startsWith('pan:')) {
+  {
     controls.append(action('重命名', async () => {
       const title = prompt('在记录中显示的标题（留空恢复）', item.title);
       if (title !== null) await libraryAction('rename', {id, title});
@@ -388,14 +454,18 @@ function renderLibrary(result) {
   libraryData = result;
   const select = get('sections');
   const current = select.value;
-  const signature = JSON.stringify(result.sections);
+  const items = libraryMode() ? result.parses : result.history;
+  const counts = new Map();
+  for (const item of items) counts.set(item.section_id,(counts.get(item.section_id)||0)+1);
+  const signature = JSON.stringify([result.sections,[...counts]]);
   if (signature !== select.dataset.sections) {
     select.dataset.sections = signature;
-    select.replaceChildren(new Option('全部分区', ''), ...result.sections.map(s => new Option(`${s.name} (${s.count})`, s.id)));
-    select.value = current;
+    select.replaceChildren(new Option('全部分区', ''), ...result.sections.filter(s => !s.hidden).map(s =>
+      new Option(`${s.builtin || s.icon === 'folder' ? '' : s.icon+' '}${s.name} (${counts.get(s.id)||0})`, s.id)));
+    select.value = result.sections.some(s => !s.hidden && String(s.id) === current) ? current : '';
   }
   const q = get('search').value.trim().toLowerCase();
-  const rows = (libraryMode() ? result.parses : result.history).filter(item =>
+  const rows = items.filter(item =>
     (!select.value || item.section_id === Number(select.value)) && (!q || [item.title, item.orig_title, item.platform,
       item.uploader, item.url, item.quality].join(' ').toLowerCase().includes(q)));
   showHistory(rows.map(item => ({...item, parse: libraryMode(), sections: signature})));
@@ -408,6 +478,20 @@ get('library-tools').append(...['video','pan'].map(kind => action(kind === 'vide
   const section = Number(get('sections').value);
   const title = section && prompt('新名称');
   if (title) await libraryAction('rename-section', {section,title});
+}), action('分区图标', async () => {
+  const selected = libraryData.sections.find(s => s.id === Number(get('sections').value));
+  if (!selected || selected.builtin) throw new Error('请选择一个自建分区');
+  const icon = prompt('输入图标或表情，留空恢复默认', selected.icon === 'folder' ? '' : selected.icon);
+  if (icon !== null) await libraryAction('rename-section', {section:selected.id, icon:icon||'folder'});
+}), action('隐藏分区', async () => {
+  const section = Number(get('sections').value);
+  if (!section) throw new Error('请选择要隐藏的分区');
+  await libraryAction('visibility',{section,hidden:true});
+}), action('找回隐藏分区', async () => {
+  const hidden = libraryData.sections.filter(s => s.hidden);
+  if (!hidden.length) throw new Error('没有隐藏的分区');
+  const answer = prompt('输入要找回的分区编号：\n'+hidden.map(s => `${s.id} · ${s.name}`).join('\n'), hidden[0].id);
+  if (answer !== null && hidden.some(s => s.id === Number(answer))) await libraryAction('visibility',{section:Number(answer), hidden:false});
 }), action('删除分区', async () => {
   const section = Number(get('sections').value);
   if (!libraryData.sections.some(s => s.id === section && !s.builtin)) throw new Error('请选择一个自建分区');

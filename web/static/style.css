@@ -205,3 +205,6 @@ footer {
 #node-pair input { display: block; width: 100%; margin: 10px 0; }
 .burn-devices { flex-basis: 100%; min-width: 0; }
 .burn-devices select { max-width: 100%; }
+#avatar, .avatar-editor { border-radius: 50%; }
+.avatar-editor { display: block; max-width: 100%; height: auto; cursor: grab; touch-action: none; }
+.avatar-editor:active { cursor: grabbing; }

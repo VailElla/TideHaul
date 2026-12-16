@@ -214,7 +214,7 @@ class Downloads(Features, Shares):
                     tasks.append(view)
                     stored = saved.pop(item['id'], None)
                     if item['status'] == 'completed':
-                        row = self.pan_history_row(item)
+                        row = self.pan_history_row(item, stored)
                         if not stored and (row.get('download') or row.get('outputs')):
                             self.history.retain_pan_details(item)
                         if not stored or not stored['hidden']:

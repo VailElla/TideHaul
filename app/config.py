@@ -119,6 +119,7 @@ class Settings:
     font_serif: str = ''          # 标题用的衬线字体（空 = 自带的 VDSerif）
     dark_oled: bool = False       # 深色时用纯黑（OLED）
     theme: str = 'system'         # 外观：system 跟随系统 / light / dark
+    avatar: str = ''  # Web 头像：只保存裁剪后的缩略图
     nickname: str = ''            # 首页问候语里的称呼
     show_tips: bool = True        # 显示功能说明（解释每个功能是做什么的小字）；关掉后界面更干净，状态和错误不受影响
     library_view: str = 'list'    # 「已下载的视频」怎么显示：list 列表 / grid 大封面
