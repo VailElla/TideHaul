@@ -3,8 +3,10 @@
 import itertools
 import json
 import logging
+import os
 import subprocess
 import threading
+import time
 from concurrent.futures import Future, TimeoutError
 
 log = logging.getLogger(__name__)
@@ -20,6 +22,7 @@ class PanEngine:
         self.command = [str(binary), '-data', str(data_dir), '-download', str(download_dir),
                         '-app-version', version, '-non-interactive']
         self.process = None
+        self.readers = set()
         self.lock = threading.RLock()
         self.closed = False
         self.sequence = itertools.count(1)
@@ -33,11 +36,15 @@ class PanEngine:
         try:
             process = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                        text=True, encoding='utf-8', bufsize=1,
+                                       # Web handles terminal Ctrl+C and requests an orderly shutdown.
+                                       start_new_session=os.name == 'posix',
                                        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         except OSError as exc:
             raise PanError('网盘引擎尚未启动') from exc
         self.process = process
-        threading.Thread(target=self.read, args=(process,), daemon=True, name='pan-rpc').start()
+        reader = threading.Thread(target=self.read, args=(process,), daemon=True, name='pan-rpc')
+        self.readers.add(reader)
+        reader.start()
         return process
 
     def read(self, process):
@@ -71,6 +78,7 @@ class PanEngine:
                 for key in list(self.pending):
                     if key[0] is process:
                         self.pending.pop(key).set_exception(PanError(failure))
+                self.readers.discard(threading.current_thread())
 
     def call(self, method, *, timeout=45, **params):
         future = Future()
@@ -107,6 +115,7 @@ class PanEngine:
                 return
             self.closed = True
             process = self.process
+            readers = tuple(self.readers)
             if process is None:
                 return
             requested = False
@@ -130,3 +139,10 @@ class PanEngine:
             raise PanError('网盘引擎关闭超时，已强制终止') from exc
         finally:
             process.stdin.close()
+            # The last completion events can outlive the child. Do not release
+            # the state directory while a reader is still committing records.
+            deadline = time.monotonic() + 5
+            for reader in readers:
+                reader.join(max(0, deadline - time.monotonic()))
+                if reader.is_alive():
+                    raise PanError('等待网盘引擎末批事件超时')

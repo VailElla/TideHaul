@@ -18,6 +18,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -346,6 +347,32 @@ class StartupTest(unittest.TestCase):
             child.stdin.close.assert_called_once()
             if len(outcomes) > 1:
                 child.terminate.assert_called_once()
+
+    def test_engine_close_drains_last_completion(self):
+        entered, release, saved = (threading.Event() for _ in range(3))
+
+        def save(item):
+            entered.set()
+            if release.wait(8):
+                saved.set()
+
+        engine = PanEngine('unused', '.', '.', APP_VERSION, on_completed=save)
+        event = {'event': 'tasks', 'data': {'updated': [{'status': 'completed'}]}}
+        engine.command = [sys.executable, '-c',
+                          'import json, sys; assert json.loads(sys.stdin.readline())["method"] == "shutdown"; '
+                          f'print({json.dumps(event)!r}, flush=True)']
+        process = engine.start()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            closing = pool.submit(engine.close)
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertEqual(process.wait(timeout=5), 0)
+                self.assertFalse(closing.done())
+            finally:
+                release.set()
+            closing.result(timeout=5)
+        self.assertTrue(saved.is_set())
+        self.assertFalse(engine.readers)
 
     def test_timeout_without_output(self):
         with tempfile.TemporaryDirectory() as root:
