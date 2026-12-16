@@ -19,7 +19,7 @@ from . import details
 from .config import DATA
 
 DB_PATH = os.path.join(DATA, 'history.db')
-SCHEMA = 11
+SCHEMA = 12
 VIDEO, PAN = 'video', 'pan'
 
 # 内置分区：(平台键, 名称, 图标, 类别)；记录里的平台名 → 平台键
@@ -99,6 +99,13 @@ class History:
             if key not in have:
                 self.conn.execute('INSERT INTO sections (name, icon, platform, builtin, sort, ts, kind) VALUES (?,?,?,1,?,?,?)',
                                   (name, icon, key, i, time.time(), kind))
+        pan_cols = {r[1] for r in self.conn.execute('PRAGMA table_info(pan_downloads)')}
+        if 'custom_title' not in pan_cols:
+            self.conn.execute('ALTER TABLE pan_downloads ADD COLUMN custom_title TEXT')
+        if 'section_id' not in pan_cols:
+            self.conn.execute('ALTER TABLE pan_downloads ADD COLUMN section_id INTEGER')
+            self.conn.execute('UPDATE pan_downloads SET section_id=(SELECT id FROM sections '
+                              'WHERE builtin=1 AND platform=pan_downloads.provider)')
         if ver < 1:
             # 以前的记录按平台归入内置分区（只在升级时做一次，之后用户「移出分区」的不会被放回去）
             for plat, key in PLATFORM_KEYS.items():
@@ -205,9 +212,10 @@ class History:
         # A legacy artifact with no provider/name remains available in the queue.
         if item.get('provider') and item.get('name'):
             self.conn.execute('INSERT OR IGNORE INTO pan_downloads '
-                              '(task_id, name, provider, size, finished, verified, files) VALUES (?,?,?,?,?,?,?)',
+                              '(task_id, name, provider, size, finished, verified, files, section_id) '
+                              'VALUES (?,?,?,?,?,?,?,(SELECT id FROM sections WHERE builtin=1 AND platform=?))',
                               (item['id'], item['name'], item['provider'], item['size'], item['finishedAt'],
-                               item.get('verified'), item.get('files')))
+                               item.get('verified'), item.get('files'), item['provider']))
 
     def record_pan_artifact(self, item, mark, members=()):
         # Commit metadata and all members together. Replayed events must never
@@ -223,7 +231,7 @@ class History:
             return True
 
     def pan_downloads(self, task_id=None):
-        query = ('SELECT a.task_id, a.filepath, d.name, d.provider, d.size, d.finished, d.verified, d.files, d.hidden '
+        query = ('SELECT a.task_id, a.filepath, d.name, d.provider, d.size, d.finished, d.verified, d.files, d.hidden, d.custom_title, d.section_id '
                  'FROM pan_artifacts a JOIN pan_downloads d USING(task_id)')
         params = ()
         if task_id is not None:
@@ -231,7 +239,7 @@ class History:
             params = (task_id,)
         with self._lock:
             rows = self.conn.execute(query, params).fetchall()
-        keys = ('id', 'filePath', 'name', 'provider', 'size', 'finishedAt', 'verified', 'files', 'hidden')
+        keys = ('id', 'filePath', 'name', 'provider', 'size', 'finishedAt', 'verified', 'files', 'hidden', 'custom_title', 'section_id')
         return {row[0]: dict(zip(keys, row), status='completed') for row in rows}
 
     def retain_pan_details(self, item):
@@ -241,6 +249,15 @@ class History:
             if self.conn.execute('SELECT 1 FROM pan_artifacts WHERE task_id=? AND filepath=?',
                                  (item['id'], item['filePath'])).fetchone():
                 self._save_pan_details(item)
+
+    def rename_pan(self, task_id, title):
+        with self._lock, self.conn:
+            self.conn.execute('UPDATE pan_downloads SET custom_title=? WHERE task_id=?',
+                              (title.strip() or None, task_id))
+
+    def move_pan(self, task_id, section):
+        with self._lock, self.conn:
+            self.conn.execute('UPDATE pan_downloads SET section_id=? WHERE task_id=?', (section, task_id))
 
     def delete_pan(self, task_id):
         with self._lock, self.conn:
@@ -409,6 +426,8 @@ class History:
                 rows = self.conn.execute(f'SELECT id, platform FROM {table} WHERE section_id=?', (int(section_id),)).fetchall()
                 for rid, plat in rows:
                     self.conn.execute(f'UPDATE {table} SET section_id=? WHERE id=?', (self._platform_section(plat), rid))
+            self.conn.execute('UPDATE pan_downloads SET section_id=(SELECT id FROM sections WHERE builtin=1 '
+                              'AND platform=pan_downloads.provider) WHERE section_id=?', (int(section_id),))
             self.conn.execute('DELETE FROM sections WHERE id=?', (int(section_id),))
             self.conn.commit()
             return True

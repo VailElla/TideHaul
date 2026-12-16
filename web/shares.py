@@ -125,8 +125,11 @@ class Shares:
                                 'download': f"/api/files/pan/{item['id']}/{fid}"})
         return outputs
 
-    def pan_history_row(self, item):
-        row = {'id': 'pan:' + item['id'], 'title': item['name'], 'platform': item['provider'],
+    def pan_history_row(self, item, record=None):
+        record = record or item
+        row = {'id': 'pan:' + item['id'], 'title': record.get('custom_title') or item['name'],
+               'orig_title': item['name'], 'platform': item['provider'], 'kind': 'pan',
+               'section_id': record.get('section_id'),
                'quality': '网盘 / 种子', 'size': item['size'], 'ts': item['finishedAt'] / 1000,
                'filepath': item['filePath'], 'verified': item.get('verified'), 'files': item.get('files')}
         if self.pan_identity(item):

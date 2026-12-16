@@ -147,7 +147,13 @@ class ShareTest(unittest.TestCase):
 
         d.pan.call.side_effect = call
         self.start_http()
+        # Download history edits affect display only; media still uses the original path and identity.
+        collection = d.history.create_section('Series', kind='pan')
+        d.library({'action':'rename', 'id':'pan:'+task_id, 'title':'Renamed'})
+        d.library({'action':'move', 'id':'pan:'+task_id, 'section':collection})
         expected = json.loads(self.get('/api/overview')[0])['history']
+        changed = next(r for r in expected if r['id'] == 'pan:'+task_id)
+        self.assertEqual((changed['title'], changed['section_id']), ('Renamed', collection))
         for item in expected:
             conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
             try:

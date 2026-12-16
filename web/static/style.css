@@ -200,3 +200,7 @@ footer {
 .file-preview .item-heading { margin-bottom: 12px; overflow-wrap: anywhere; }
 .file-preview img, .file-preview video, .file-preview audio { display: block; width: 100%; max-height: 70dvh; object-fit: contain; }
 .file-preview pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+#avatar, .avatar-editor { border-radius: 50%; }
+.avatar-editor { display: block; max-width: 100%; height: auto; cursor: grab; touch-action: none; }
+.avatar-editor:active { cursor: grabbing; }

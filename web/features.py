@@ -14,7 +14,7 @@ from .updates import Updates
 PREFERENCES = '''max_concurrent fragment_threads connections filename_template codec_preference proxy
     save_cover embed_cover subfolder show_hdr douyin_live save_subs sub_langs embed_subs save_danmaku
     burn_danmaku danmaku_fps danmaku_area danmaku_4k_60 keep_original auto_parse_clipboard notify_done
-    notify_sound open_dir_when_done theme nickname show_tips dark_oled font_scale side_font_scale
+    notify_sound open_dir_when_done theme nickname avatar show_tips dark_oled font_scale side_font_scale
     font_latin font_cjk font_serif library_view preset hotkey'''.split()
 PAN_PREFS = ('maxConcurrent', 'connsPerTask', 'speedLimitKB', 'maxAutoRetries', 'proxy')
 
@@ -122,9 +122,14 @@ class Features(Updates):
         elif cmd == 'create':
             db.create_section(body['title'], kind=body['kind'])
         elif cmd == 'rename-section':
-            db.update_section(section, name=body['title'])
+            db.update_section(section, name=body.get('title'), icon=body.get('icon'))
         elif cmd == 'delete-section':
             db.delete_section(section)
+        elif cmd in ('rename','move') and not parse and str(row).startswith('pan:'):
+            if cmd == 'move':
+                db.move_pan(row[4:], section)
+            else:
+                db.rename_pan(row[4:], body['title'])
         elif cmd == 'rename':
             (db.rename_parse if parse else db.rename)(row, body['title'])
         elif cmd == 'move':
