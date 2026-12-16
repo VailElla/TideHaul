@@ -97,14 +97,15 @@ class Settings:
     tray_hint_shown: bool = False
     tour_shown: bool = False      # 第一次打开时的新手引导看过了（设置 → 新手帮助 里能再看）
     hotkey: str = 'Ctrl+Alt+D'    # 全局快捷键：解析剪贴板里的链接
-    check_core_update: bool = True
-    auto_core_update: bool = True   # 有新内核时在后台直接下载，重启后生效
+    # Web 服务默认不联机检查；在“版本与更新”按实例开启。
+    check_core_update: bool = False
+    auto_core_update: bool = False   # 有新内核时在后台直接下载，重启后生效
     core_channel: str = 'stable'    # 内核更新通道：stable 稳定版 / nightly 预览版
     show_hdr: bool = True           # 解析结果里列出 HDR / 杜比视界版本
     douyin_live: bool = True        # 抖音图文：在后台用浏览器打开帖子，找出实况图的动态部分（见 webpage.py）
     cloud_upload: bool = False      # 输入框下的「云盘」开关：下载完同时上传到谷歌云盘
     cloud_keep_local: bool = True   # 上传完保留本地文件（关掉则移到回收站）
-    check_app_update: bool = True   # 启动时检查软件新版本（GitHub 发布页）
+    check_app_update: bool = False   # 启动时检查软件新版本（GitHub 发布页）
     skip_app_version: str = ''      # 用户选了「跳过这个版本」的版本号
     save_subs: bool = True        # 字幕（B站 CC / YouTube 等）
     sub_langs: str = 'zh_orig'

@@ -6,9 +6,11 @@ import logging
 import os
 import re
 import signal
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
@@ -36,6 +38,7 @@ CONTENT = {
     '/accounts.js': ('accounts.js', 'text/javascript; charset=utf-8'),
     '/accounts.css': ('accounts.css', 'text/css; charset=utf-8'),
     '/features.js': ('features.js', 'text/javascript; charset=utf-8'),
+    '/updates.js': ('updates.js', 'text/javascript; charset=utf-8'),
     '/app.js': ('app.js', 'text/javascript; charset=utf-8'),
     '/style.css': ('style.css', 'text/css; charset=utf-8'),
 }
@@ -87,8 +90,9 @@ class InputError(ValueError):
 
 class Downloads(Features):
     def __init__(self, download_dir, pan_binary):
-        from app import core, task_store, core_update
+        from app import core_update
         core_update.install_override()
+        from app import core, task_store
         from app.config import DATA, Settings, ffmpeg_dir
         from app.history import History
 
@@ -126,6 +130,7 @@ class Downloads(Features):
         self.manager = core.DownloadManager(lambda: self.settings, self.task_changed, self.core_log)
         for task in task_store.load():
             self.manager.restore(task)
+        self.resume_core_retry()
 
     def account_action(self, body):
         return self.accounts.handle(body)
@@ -363,7 +368,8 @@ class Downloads(Features):
                                    len(collection.get('entries') or []))
 
         def on_error(_url, why, raw):
-            self.update(job_id, error=why.text, raw=raw, action=why.act, site=why.site,
+            self.update(job_id, error=why.text, raw=raw, outdated=self.core.looks_outdated(raw),
+                        action=why.act, site=why.site,
                         help=help_guide.find(why.help, 'pc') if why.help else '')
             if why.act == 'sniff' and not extra:
                 self.sniff({'url': source})
@@ -581,6 +587,8 @@ class Handler(BaseHTTPRequestHandler):
         '/api/accounts': 'account_action',
         '/api/thumbnail': 'thumbnail',
         '/api/preferences': 'preferences',
+        '/api/updates': 'app_action',
+        '/api/update-package': 'app_package',
         '/api/core': 'core_action',
         '/api/library': 'library',
         '/api/collection': 'collection',
@@ -701,6 +709,17 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(length))
             if not isinstance(body, dict):
                 raise InputError('请求格式无效')
+            if route == 'app_package':
+                with tempfile.TemporaryFile() as stream:
+                    asset = self.server.downloads.app_package(body, stream)
+                    self.response_headers(200, 'application/octet-stream', asset['size'])
+                    self.send_header('Content-Disposition', files.attachment(asset['name']))
+                    self.end_headers()
+                    try:
+                        shutil.copyfileobj(stream, self.wfile)
+                    except OSError:
+                        pass  # Browser disconnected during transfer.
+                return
             data = getattr(self.server.downloads, route)(body)
         except InputError as exc:
             self.respond(400, {'error': str(exc)})
