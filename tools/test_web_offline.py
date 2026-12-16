@@ -29,6 +29,7 @@ sys.path.insert(0, str(ROOT))
 _state = tempfile.TemporaryDirectory()
 unittest.addModuleCleanup(_state.cleanup)
 os.environ['TIDEHAUL_DATA_ROOT'] = _state.name
+os.environ["NO_PROXY"] = os.environ["no_proxy"] = "127.0.0.1,localhost,::1"
 
 from app import APP_VERSION, core, task_store
 from app.history import History
@@ -39,6 +40,31 @@ from web.server import Downloads
 
 
 class DownloadTest(unittest.TestCase):
+    def test_done_and_links_are_published_together(self):
+        from app.config import Settings
+        with tempfile.TemporaryDirectory() as folder:
+            d = Downloads.__new__(Downloads)
+            d.lock, d.folder, d.core = threading.RLock(), Path(folder), core
+            d.history, d.settings = History(str(d.folder / 'history.db')), Settings()
+            d.pan_version, d.pan_error, d.ffmpeg = '', '', False
+            d.jobs, d.records, d.originals, d.task_status = {}, {}, {}, {}
+            d.accounts, d.store = Mock(), Mock()
+            opt = core.QualityOption('Video', '720p', 'mp4', 'video')
+            task = core.DownloadTask(core.ParsedVideo('https://example.invalid/movie', {}, 'movie', 'Web', 5, '', [opt]), opt, folder)
+            d.manager = Mock(tasks=[task])
+            task.filepath = str(d.folder / 'movie.mp4')
+            Path(task.filepath).write_bytes(b'owned video')
+            task.status = core.RUNNING
+            d.task_changed(task)
+            core.DownloadManager._finish(task)
+            self.assertEqual(d.overview()['tasks'][0]['state'], core.RUNNING)
+            d.task_changed(task)
+            snapshot = d.overview()
+            self.assertEqual(snapshot['tasks'][0]['state'], core.DONE)
+            for key in ['tasks', 'history']:
+                record = d.artifact(snapshot[key][0]['download'])
+                self.assertEqual(Path(record[0]).read_bytes(), b'owned video')
+
     def test_paused_video_is_reused(self):
         from app.config import Settings
         option = core.QualityOption('720p', '720p', 'mp4', 'video', size=1024)
@@ -572,6 +598,7 @@ class WebTest(unittest.TestCase):
         added = self.request('/api/download-video', data=body, headers=headers)
         task = wait_for('tasks', json.loads(added)['task'], {'done', 'failed'})
         self.assertEqual(task['state'], 'done', task)
+        self.assertIn('download', task)
         if not shared:
             self.assertEqual((self.downloads / task['file']).read_bytes(), payload)
         for _ in range(50):
