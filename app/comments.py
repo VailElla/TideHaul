@@ -633,9 +633,12 @@ class Fetcher:
                              per_thread, '1' if o.sub_mode == 'none' else 'all'],
             'comment_sort': ['top' if o.sort == 'hot' else 'new']}}
         self._report(stage='start')
+
+        def fetch():
+            with core.new_ydl(dict(opts)) as ydl:
+                return ydl.extract_info(f'https://www.youtube.com/watch?v={vid}', download=False)
         try:
-            with core.new_ydl(opts) as ydl:
-                info = ydl.extract_info(f'https://www.youtube.com/watch?v={vid}', download=False)
+            info = core.past_bot_check(fetch, lambda _text: not self.cancel.is_set())
         except KeyboardInterrupt:
             raise CommentError('已停止') from None
         except Exception as e:  # noqa: BLE001

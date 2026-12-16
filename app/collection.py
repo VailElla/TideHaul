@@ -2,6 +2,9 @@
 
 返回格式：{'kind': '合集'|'分P'|'播放列表', 'title': 列表名, 'current': 当前视频在列表中的下标（-1 表示没有）,
           'entries': [{'url', 'title', 'duration', 'id'}]}
+抖音视频属于某个合集时先不读整个合集（'entries': None，点「选集」时才用 'lazy' 地址去读），卡片上用 'no' / 'episodes' 显示第几集。
+B站 合集里某一集自己有好几个分P时，这一集展开成每个分P一行：这些行带 'group'（这一集的标题）、'no'（第几集）、'p'（第几P），
+界面上按集分组显示（点组名整集勾选）；合集里每一行都带 'no'，列表带 'episodes'（一共几集）。
 """
 import re
 import urllib.parse
@@ -9,6 +12,7 @@ import urllib.parse
 from . import bilibili
 
 MAX_ENTRIES = 1000
+MAX_PAGES = 3000        # B站 合集里每集的分P都展开时，最多列这么多行
 
 
 def probe(info, url, flat_extract):
@@ -19,6 +23,8 @@ def probe(info, url, flat_extract):
             return _bilibili(info, url)
         if key == 'Youtube':
             return _youtube(info, url, flat_extract)
+        if key == 'DouyinShare':
+            return _douyin(info)
     except Exception:  # noqa: BLE001 - 识别失败只是不显示「选集」，不影响当前视频
         return None
     return None
@@ -31,24 +37,82 @@ def _bilibili(info, url):
     bvid = m.group(0)
     data = bilibili._session_with_cookies().get(
         'https://api.bilibili.com/x/web-interface/view', params={'bvid': bvid}, timeout=10).json().get('data') or {}
+    p = _page_of(url, info)
     season = data.get('ugc_season')
     if season:
         eps = [e for sec in season.get('sections') or [] for e in sec.get('episodes') or []]
         if len(eps) > 1:
-            entries = [{'url': f'https://www.bilibili.com/video/{e["bvid"]}/', 'id': e['bvid'],
-                        'title': e.get('title') or e['bvid'], 'duration': (e.get('arc') or {}).get('duration')}
-                       for e in eps if e.get('bvid')][:MAX_ENTRIES]
-            cur = next((i for i, e in enumerate(entries) if e['id'] == bvid), -1)
-            return {'kind': '合集', 'title': season.get('title') or '', 'current': cur, 'entries': entries}
+            entries = _season_entries(eps)
+            cur = next((i for i, e in enumerate(entries) if e['id'] in (bvid, f'{bvid}_p{p}')), -1)
+            return {'kind': '合集', 'title': season.get('title') or '', 'current': cur, 'entries': entries,
+                    'episodes': len(eps)}
     pages = data.get('pages') or []
     if len(pages) > 1:
-        p = urllib.parse.parse_qs(urllib.parse.urlparse(url).query).get('p', ['1'])[0]
         entries = [{'url': f'https://www.bilibili.com/video/{bvid}/?p={pg["page"]}', 'id': f'{bvid}_p{pg["page"]}',
                     'title': f'P{pg["page"]}  {pg.get("part") or ""}'.strip(), 'duration': pg.get('duration')}
                    for pg in pages][:MAX_ENTRIES]
         cur = next((i for i, pg in enumerate(pages) if str(pg.get('page')) == p), 0)
         return {'kind': '分P', 'title': data.get('title') or '', 'current': cur, 'entries': entries}
     return None
+
+
+def _page_of(url, info):
+    """当前是第几P：链接里的 ?p=；b23.tv 短链没有，就看解析出来的网址和 id（BV…_p4）"""
+    for u in (url, info.get('webpage_url') or ''):
+        p = urllib.parse.parse_qs(urllib.parse.urlparse(u).query).get('p', [''])[0]
+        if p.isdigit():
+            return p
+    m = re.search(r'_p(\d+)$', info.get('id') or '')
+    return m.group(1) if m else '1'
+
+
+def _season_entries(eps):
+    """B站 合集的各集。某一集自己有好几个分P时展开成每个分P一行（用户反馈：合集里的分P选不到）"""
+    entries = []
+    for no, e in enumerate(eps, 1):
+        if not e.get('bvid'):
+            continue
+        title = e.get('title') or e['bvid']
+        pages = e.get('pages') or []
+        if len(pages) > 1:
+            for pg in pages:
+                entries.append({'url': f'https://www.bilibili.com/video/{e["bvid"]}/?p={pg["page"]}',
+                                'id': f'{e["bvid"]}_p{pg["page"]}',
+                                'title': f'P{pg["page"]}  {pg.get("part") or ""}'.strip(), 'duration': pg.get('duration'),
+                                'group': title, 'no': no, 'p': pg['page']})
+        else:
+            entries.append({'url': f'https://www.bilibili.com/video/{e["bvid"]}/', 'id': e['bvid'], 'title': title,
+                            'duration': (e.get('arc') or {}).get('duration'), 'no': no})
+        if len(entries) >= MAX_PAGES:
+            break
+    return entries[:MAX_PAGES]
+
+
+def _douyin(info):
+    """抖音视频属于合集：先只记下合集 ID 和第几集，点「选集」时再读整个合集（合集接口一页只给 15 个，读完要好几秒）"""
+    mix = info.get('douyin_mix') or {}
+    if not mix.get('id') or (mix.get('total') or 0) == 1:
+        return None
+    return {'kind': '合集', 'title': mix.get('title') or '', 'current': -1, 'entries': None,
+            'lazy': f'https://www.iesdouyin.com/share/mix/detail/{mix["id"]}/', 'video_id': info.get('id'),
+            'no': mix.get('no'), 'episodes': mix.get('total')}
+
+
+def position(col):
+    """卡片上的位置：「5/51」，合集里有分P时「4/32 · P4」（第几集 / 一共几集）；没有当前视频时「51 个」。
+    还没读的列表（'entries' 为 None）：知道第几集就是「2/120」，不知道是空的"""
+    if col.get('entries') is None:
+        no, n = col.get('no'), col.get('episodes')
+        return f'{no}/{n}' if no and n else (f'{n} 个' if n else '')
+    entries = col.get('entries') or []
+    cur = col.get('current', -1)
+    n_eps = col.get('episodes')
+    if 0 <= cur < len(entries):
+        e = entries[cur]
+        if n_eps and e.get('no'):
+            return f'{e["no"]}/{n_eps}' + (f' · P{e["p"]}' if e.get('p') else '')
+        return f'{cur + 1}/{len(entries)}'
+    return f'{n_eps or len(entries)} 个'
 
 
 def _youtube(info, url, flat_extract):
@@ -99,8 +163,10 @@ def summary(col):
     return f'{n} 个视频' if n else ''
 
 
-def from_playlist(pl, kind='播放列表'):
-    """把 yt-dlp 平铺的播放列表 info 转成选集格式。"""
+def from_playlist(pl, kind=None):
+    """把 yt-dlp 平铺的播放列表 info 转成选集格式。类型默认用提取器给的 vd_kind（抖音的「合集」「短剧」），没有就是「播放列表」；
+    每一项带 episode_number 时记成 'no'（选集窗口里显示真正的集数）"""
+    kind = kind or (pl or {}).get('vd_kind') or '播放列表'
     entries = []
     for e in (pl or {}).get('entries') or []:
         if not e:
@@ -112,8 +178,13 @@ def from_playlist(pl, kind='播放列表'):
             u = f'https://www.youtube.com/watch?v={u}'
         entries.append({'url': u, 'id': e.get('id') or u, 'title': e.get('title') or e.get('id') or u,
                         'duration': e.get('duration')})
+        if e.get('episode_number'):
+            entries[-1]['no'] = e['episode_number']
         if len(entries) >= MAX_ENTRIES:
             break
     if len(entries) < 1:
         return None
-    return {'kind': kind, 'title': (pl or {}).get('title') or '', 'current': -1, 'entries': entries}
+    col = {'kind': kind, 'title': (pl or {}).get('title') or '', 'current': -1, 'entries': entries}
+    if (pl or {}).get('uploader'):
+        col['uploader'] = pl['uploader']
+    return col

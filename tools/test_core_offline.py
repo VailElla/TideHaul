@@ -366,7 +366,7 @@ class DanmakuFilesTest(unittest.TestCase):
         self.original.write_bytes(b'original')
         self.ass.write_bytes(b'old ASS')
         self.xml.write_text(DanmakuAreaTest.XML, encoding='utf-8')
-        self.settings = Settings(burn_danmaku=True, keep_original=False)
+        self.settings = Settings(save_danmaku=True, burn_danmaku=True, keep_original=False)
         option = core.QualityOption('Video', '720p', 'best', 'video')
         info = {'id': 'clip', 'title': 'clip', 'ext': 'mp4', 'url': 'https://example.invalid/clip.mp4',
                 'subtitles': {'zh-Hans': [{'ext': 'srt', 'data': 'caption'}],

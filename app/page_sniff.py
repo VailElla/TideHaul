@@ -2,10 +2,11 @@
 
 分两步：
 1. 读网页源码找：很多网站的播放器配置直接写在网页里（DPlayer 的 data-config、<video src>、
-   JSON 里的 "url": "…m3u8"），读一次网页就能找到，又快又不用浏览器，手机上也能用。
+   JSON 里的 "url": "…m3u8"），读一次网页就能找到，又快又不用浏览器。
    同一网站的播放页 iframe 也跟进去看一层。
-2. 源码里找不到（地址是播放器脚本运行后才去请求的）：电脑版再用后台无界面的浏览器打开网页、自动静音播放，
-   监听它的网络请求（见 sniffer.Sniffer(headless=True)）。
+2. 源码里找不到（地址是播放器脚本运行后才去请求的）、网站不让直接读：在后台打开网页、自动静音播放，监听它的网络请求。
+   电脑版用无界面的浏览器（sniff_dynamic，见 sniffer.Sniffer(headless=True)），手机版用系统的网页组件
+   （PageFetcher.kt 的 watch，看到的东西交给 from_browser）。
 
 找到的每个地址都带着这个网页的 Referer / User-Agent（很多视频站有防盗链）。只认视频、音频、播放列表；
 播放列表声明了 DRM 加密的标为「受版权保护」，不做任何绕过。
@@ -15,6 +16,7 @@ import json
 import re
 from urllib.parse import urljoin, urlparse
 
+from .login_check import main_domain
 from .sniffer import SMALL, Resource, _ext, parse_m3u8, parse_mpd
 
 UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) '
@@ -152,21 +154,9 @@ def _init_info(data):
     return codec, height
 
 
-# 两段式后缀：a.sina.com.cn 的主域名是 sina.com.cn，不是 com.cn（和 site_login.main_domain 一致；手机版没有 site_login.py）
-_SUFFIX2 = {'co.uk', 'org.uk', 'ac.uk', 'com.cn', 'net.cn', 'org.cn', 'gov.cn', 'edu.cn', 'com.hk', 'com.tw', 'co.jp',
-            'ne.jp', 'or.jp', 'co.kr', 'com.au', 'com.br', 'com.sg', 'co.in', 'com.mx', 'com.tr', 'com.ru'}
-
-
-def _main_domain(host):
-    parts = (host or '').lower().strip('.').split('.')
-    if len(parts) >= 3 and '.'.join(parts[-2:]) in _SUFFIX2:
-        return '.'.join(parts[-3:])
-    return '.'.join(parts[-2:]) if len(parts) >= 2 else (host or '').lower()
-
-
 def _same_site(a, b):
     ha, hb = urlparse(a).hostname or '', urlparse(b).hostname or ''
-    return bool(ha and hb) and _main_domain(ha) == _main_domain(hb)
+    return bool(ha and hb) and main_domain(ha) == main_domain(hb)
 
 
 def _path_match(req_path, cookie_path):
@@ -264,7 +254,12 @@ def _probe(session, res, timeout=12):
     try:
         if res.kind == 'file':
             r = session.head(res.url, headers=res.headers, timeout=timeout, allow_redirects=True)
-            n = r.headers.get('Content-Length') or ''
+            if r.status_code >= 400:    # 有的服务器不理 HEAD、签名只给 GET 用：回的是错误页，别当成「不是视频」。只要第一个字节再问一次
+                r = session.get(res.url, headers=dict(res.headers, Range='bytes=0-0'), timeout=timeout, stream=True)
+                r.close()
+                if r.status_code >= 400:
+                    return True
+            n = (r.headers.get('Content-Range') or '').rpartition('/')[2] or r.headers.get('Content-Length') or ''
             if n.isdigit():
                 res.size = int(n)
                 res.small = 0 < res.size < SMALL
@@ -350,19 +345,42 @@ def sniff_static(url, cookies=None, log=None, timeout=20):
                     fr.close()
             except Exception:  # noqa: BLE001
                 continue
-    origin = f'{urlparse(page).scheme}://{urlparse(page).netloc}'
+    out = _resources(session, found, page, title)
+    if log:
+        log('info', f'网页嗅探（读网页源码）：{page} → 找到 {len(out)} 个视频地址')
+    return title, out
+
+
+def _resources(session, found, page, title, ua=UA, referer=None):
+    """[(地址, 种类, 标签, 字段名)] → [Resource]：去掉广告，读一下播放列表 / 文件大小。referer：{地址: 网页请求它时的 Referer}"""
     out = []
     for u, kind, label, hint in found[:20]:
         if _AD.search(urlparse(u).path):
             continue
-        res = Resource(f'{kind}:{urlparse(u).hostname}{urlparse(u).path}', kind, u, label, page_url=page,
-                       page_title=title, headers={'Referer': page, 'Origin': origin, 'User-Agent': UA},
+        ref = (referer or {}).get(u) or page
+        res = Resource(f'{kind}:{urlparse(u).hostname}{urlparse(u).path}', kind, u, label, page_url=page, page_title=title,
+                       headers={'Referer': ref, 'Origin': f'{urlparse(ref).scheme}://{urlparse(ref).netloc}', 'User-Agent': ua},
                        codec=_codec_of_hint(hint))
         if _probe(session, res):
             out.append(res)
+    return out
+
+
+def from_browser(data, url, log=None):
+    """手机版：系统的网页组件在后台打开网页看到的（PageFetcher.watch）→ (标题, [Resource], 是不是加了密)。
+    先是播放器真的去请求过的地址，再是网页最后的样子里写着的。"""
+    page, title = data.get('url') or url, re.sub(r'\s+', ' ', data.get('title') or '').strip()[:200]
+    hits = [h for h in data.get('hits') or [] if h.get('url')]
+    found = [(h['url'], *(_MEDIA_EXT.get(_ext(h['url'])) or ('file', '视频')), '') for h in hits]
+    seen = {urlparse(h['url'])[1:3] for h in hits}
+    found += [f for f in find_in_html(data.get('html') or '', page) if urlparse(f[0])[1:3] not in seen]
+    out = _resources(_session()[0], found, page, title, data.get('ua') or UA, {h['url']: h.get('referer') for h in hits})
+    drm = bool(data.get('drm'))
+    for r in out:
+        r.protected = r.protected or drm and r.kind != 'file'
     if log:
-        log('info', f'网页嗅探（读网页源码）：{page} → 找到 {len(out)} 个视频地址')
-    return title, out
+        log('info', f'网页嗅探（后台打开网页）：{page} → 播放器请求了 {len(hits)} 个，一共找到 {len(out)} 个视频地址')
+    return title, out, drm
 
 
 def ordered(resources):
