@@ -64,6 +64,8 @@ def main():
         '--distpath', str(staging), '--workpath', str(build / 'freeze'),
         '--add-data', f'{ROOT / "web/static"}:web/static', '--add-data', f'{ROOT / "LICENSE"}:.',
         '--add-binary', f'{build / engine}:build', '--collect-submodules', 'yt_dlp.extractor',
+        *[flag for dist in ('yt-dlp', 'curl-cffi', 'websockets', 'requests', 'urllib3', 'certifi',
+                            'brotli', 'mutagen', 'pycryptodomex') for flag in ('--copy-metadata', dist)],
         str(ROOT / 'tools/launcher.py')], cwd=ROOT, check=True)
     for doc in ('LICENSE', 'README.md', 'RELEASING.md'):
         shutil.copyfile(ROOT / doc, bundle / doc)

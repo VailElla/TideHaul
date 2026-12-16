@@ -13,6 +13,7 @@ from urllib.request import ProxyHandler, build_opener
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+ENGINE = Path(os.environ.get('TIDEHAUL_TEST_ENGINE', ROOT / 'build' / ('pan-engine.exe' if os.name == 'nt' else 'pan-engine')))
 _temp = tempfile.TemporaryDirectory()
 STATE = Path(_temp.name).resolve()
 os.environ['TIDEHAUL_DATA_ROOT'] = str(STATE)
@@ -243,7 +244,7 @@ class TestAccounts(unittest.TestCase):
             upload.assert_not_called()
 
     def test_real_engine_isolated_status_and_detection(self):
-        binary = ROOT / 'build' / ('pan-engine.exe' if os.name == 'nt' else 'pan-engine')
+        binary = ENGINE
         if not binary.is_file():
             self.skipTest('Build the engine first')
         self.accounts.pan = self.accounts.telegram.pan = engine = PanEngine(binary, STATE / 'engine', self.d.folder, 'test', key=self.key)

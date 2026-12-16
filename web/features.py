@@ -8,17 +8,18 @@ import threading
 from pathlib import Path
 
 from . import files
+from .updates import Updates
 
 
 PREFERENCES = '''max_concurrent fragment_threads connections filename_template codec_preference proxy
     save_cover embed_cover subfolder show_hdr douyin_live save_subs sub_langs embed_subs save_danmaku
     burn_danmaku danmaku_fps danmaku_area danmaku_4k_60 keep_original auto_parse_clipboard notify_done
     notify_sound open_dir_when_done theme nickname show_tips dark_oled font_scale side_font_scale
-    font_latin font_cjk font_serif library_view preset core_channel hotkey'''.split()
+    font_latin font_cjk font_serif library_view preset hotkey'''.split()
 PAN_PREFS = ('maxConcurrent', 'connsPerTask', 'speedLimitKB', 'maxAutoRetries', 'proxy')
 
 
-class Features:
+class Features(Updates):
     def set_live_photos(self):
         from app import webpage
         self.core.page_fetch = webpage.fetch if self.settings.douyin_live else None
@@ -95,18 +96,6 @@ class Features:
         return {'values': values, 'choices': choices, 'pan': {k: pan[k] for k in PAN_PREFS if k in pan},
                 'keySet': bool(self.settings.yt_api_key), 'current': core_update.current_version(),
                 'pending': core_update.pending_version()}
-
-    def core_action(self, body):
-        from app import core_update
-        with self.update_lock:
-            channel = self.settings.core_channel
-            if body['action'] == 'reset':
-                core_update.reset_frozen()
-                return {'message': '重启服务后恢复内置版本'}
-            if body['action'] == 'update':
-                old, new, restart = core_update.update_frozen(channel=channel)
-                return {'message': f'{old} → {new}' + ('，重启服务后生效' if restart else '')}
-            return {'message': '最新解析内核：' + core_update.latest_version(channel=channel)[0]}
 
     def library(self, body):
         from app import details, help_guide
