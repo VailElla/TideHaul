@@ -16,6 +16,7 @@ from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+ENGINE = Path(os.environ.get('TIDEHAUL_TEST_ENGINE', ROOT / 'build' / ('pan-engine.exe' if os.name == 'nt' else 'pan-engine')))
 _state = tempfile.TemporaryDirectory()
 unittest.addModuleCleanup(_state.cleanup)
 os.environ['TIDEHAUL_DATA_ROOT'] = _state.name
@@ -170,13 +171,13 @@ class ShareTest(unittest.TestCase):
         self.assertEqual(d.jobs[job]['view']['note'], '')
         d.pan.call.assert_called_with('resumeMany', ids=['1'])
 
-    @unittest.skipUnless((ROOT / 'build' / 'pan-engine').is_file(), 'build pan-engine for torrent import test')
+    @unittest.skipUnless(ENGINE.is_file(), 'build pan-engine for torrent import test')
     def test_engine_import_and_reopen(self):
         # A local torrent with two entries, never added to the download queue.
         data = (b'd4:infod5:filesld6:lengthi4e4:pathl4:rooteed6:lengthi6e4:pathl3:sub4:songeee'
                 b'4:name4:test12:piece lengthi16384e6:pieces20:' + hashlib.sha1(b'rootabcdef').digest() + b'ee')
         d = self.d
-        d.pan = PanEngine(ROOT / 'build' / 'pan-engine', self.root / 'engine', d.folder, 'test', key='cd' * 32)
+        d.pan = PanEngine(ENGINE, self.root / 'engine', d.folder, 'test', key='cd' * 32)
         self.addCleanup(d.pan.close)
         d.workers = Mock()
         d.workers.submit.side_effect = lambda fn, *args: fn(*args)
