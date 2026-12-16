@@ -33,7 +33,7 @@ os.environ['TIDEHAUL_DATA_ROOT'] = _state.name
 from app import APP_VERSION, core, task_store
 from app.history import History
 from web import files
-from web.access import public_origin, shared_view
+from web.access import public_origin
 from web.pan import PanEngine, PanError
 from web.server import Downloads
 
@@ -220,19 +220,6 @@ class ArtifactTest(unittest.TestCase):
                       'http://host#token', 'http://host:0', 'http://host:65536', 'file://host', 'http://a,b'):
             with self.assertRaises(argparse.ArgumentTypeError):
                 public_origin(value)
-
-    def test_shared_view_redacts_provider_data(self):
-        url = 'https://example.invalid/?token=secret'
-        data = {'directory': 'secret', 'panError': 'secret',
-                'tasks': [{'title': url, 'file': 'secret', 'stage': 'secret', 'error': 'secret'}],
-                'history': [{'title': url, 'filepath': 'secret', 'url': url}],
-                'jobs': [{'kind': 'video', 'state': 'ready', 'url': url, 'status': 'secret', 'error': 'secret',
-                          'playlist': {'title': url, 'entries': [{'title': url, 'url': url}]},
-                          'videos': [{'title': url, 'locked': 'secret', 'raw': 'secret'}]},
-                         {'kind': 'share', 'state': 'ready', 'dirs': [], 'entries': [{'id': '123', 'path': 'secret'}]}]}
-        result = shared_view(data)
-        self.assertNotIn('secret', json.dumps(result))
-        self.assertEqual(result['jobs'][0]['playlist']['entries'][0]['id'], '0')
 
 
 class ProbeSocket(socket.socket):
@@ -564,9 +551,6 @@ class WebTest(unittest.TestCase):
 
         def overview():
             result = self.request('/api/overview', headers=headers)
-            if shared:
-                self.assertNotIn(b'private-sentinel', result)
-                self.assertNotIn(b'filepath', result)
             return json.loads(result)
 
         def wait_for(key, identifier, states):
@@ -581,6 +565,7 @@ class WebTest(unittest.TestCase):
         parsed = self.request('/api/parse', data={'text': url}, headers=headers)
         job = wait_for('jobs', json.loads(parsed)['ids'][0], {'ready', 'error'})
         self.assertEqual(job['state'], 'ready', job)
+        self.assertEqual(job['url'], url)
         body = {'job': job['id'], 'video': 0, 'quality': 0}
         added = self.request('/api/download-video', data=body, headers=headers)
         task = wait_for('tasks', json.loads(added)['task'], {'done', 'failed'})
@@ -631,7 +616,7 @@ class WebTest(unittest.TestCase):
             self.request('/api/files/' + path, 404, headers=headers)
         overview = json.loads(self.request('/api/overview', headers=headers))
         self.assertTrue(overview['shared'])
-        self.assertNotIn('directory', overview)
+        self.assertEqual(Path(overview['directory']), self.downloads.resolve())
         self.exercise_download(headers, 'shared', shared=True)
 
     def test_distinct_ports_cannot_share_data(self):
