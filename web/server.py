@@ -139,7 +139,10 @@ class Downloads(Features):
     def task_changed(self, task):
         with self.lock:
             if task.status == self.core.MERGING and task.original_ready and task.id not in self.originals:
-                mark = files.identity(self.folder, task.filepath)
+                try:
+                    mark = files.fingerprint(files.inspect_file(self.folder, task.filepath))
+                except (OSError, ValueError):
+                    mark = None
                 if mark:
                     self.originals[task.id] = (task.filepath, mark)
             if task.status != self.core.MERGING:
@@ -502,7 +505,8 @@ class Downloads(Features):
             keep = bool(body.get('keep', self.settings.keep_original) or option.pinned_codec)
             pick = tuple(sorted(set(body['pick']))) if body.get('pick') else None
             duplicate = next((task for task in self.manager.tasks if task.status in self.store.UNFINISHED
-                              and (task.danmaku_area, task.burn_danmaku, task.danmaku_fps) == (area or None, burn, fps)
+                              and (task.danmaku_area or 0) == area
+                              and (not area or (task.burn_danmaku, task.danmaku_fps) == (burn, fps))
                               and task.section == section and task.precise == precise and task.pick == pick
                               and task.video.url == video.url and task.video.title == video.title
                               and task.option.format == option.format and task.option.tag == option.tag), None)

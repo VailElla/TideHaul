@@ -2482,7 +2482,8 @@ class DownloadManager:
             self._burn_danmaku(task, base, s, ass)
         final_base = os.path.splitext(task.filepath)[0]
         task.danmaku_xml = self._stash_danmaku_xml(xml, final_base, task.section, task.overwrite)
-        if not task.burned_path or s.keep_original:
+        keep = s.keep_original if task.keep_original is None else task.keep_original
+        if not task.burned_path or keep or task.option.pinned_codec:
             if not self._publish_extra(ass, base + '.danmaku.ass', task.overwrite):
                 self.log('warning', f'[任务{task.id}] 保留已有同名弹幕文件')
                 return
