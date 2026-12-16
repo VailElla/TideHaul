@@ -46,18 +46,23 @@
     page.href = release?.page || 'https://github.com/VailElla/TideHaul/releases/latest';
     page.target = '_blank';
     page.rel = 'noopener noreferrer';
-    app.append(element('h2', `TideHaul ${data.version}`),
+    app.append(element('h2', `TideHaul ${data.version} · ${data.portable ? '便携版' : '源码版'}${data.supervised ? ' · 进程托管' : ''}`),
       row(action('检查应用更新', () => run('updates', 'check')), page));
     if (release?.newer) {
-      app.append(element('p', `发现正式版 ${release.version}`, 'metadata'));
-      for (const line of release.notes.split('\n').filter(Boolean)) app.append(element('p', line, 'metadata'));
+      app.append(element('p', `发现正式版 ${release.version} ${release.published}`, 'metadata'));
+      for (const group of release.sections) {
+        if (group.title) app.append(element('strong', group.title));
+        for (const line of group.items) app.append(element('p', line, 'metadata'));
+      }
       if (!release.assets.length) app.append(element('p', '没有可校验的适用发布包，请查看发布页。', 'metadata'));
       for (const asset of release.assets) {
         app.append(element('p', `${asset.name} · SHA-256 ${asset.sha256}`, 'metadata'),
           row(action(`校验并下载${asset.name.endsWith('-source.zip') ? '源码' : '便携包'} · ${bytes(asset.size)}`,
             () => download(asset), true)));
       }
-      app.append(element('p', '按服务主机平台选包，浏览器保存到当前设备。在主机停止服务，另解压到新目录，源码版按说明重建环境和引擎。用原数据目录和启动参数运行新版，刷新核实版本；启动失败可改回旧目录。', 'metadata'),
+      const install = data.portable ? '完整解压到新目录并保留 _internal。' : '源码包请另解压并按说明重建环境和引擎。';
+      const owner = data.supervised ? '请管理员通过托管程序停机和切换启动目录。' : '请在主机停止服务；如有托管程序，请通过管理员切换启动目录。';
+      app.append(element('p', `下载仅保存在当前设备，不会自动安装。待队列空闲，${owner}备份状态目录。${install}用原数据目录和启动参数运行新版，刷新核实版本；失败可恢复旧目录及备份。`, 'metadata'),
         row(action('跳过此版本', () => run('updates', 'skip', {version: release.version}))));
     } else if (release) {
       app.append(element('p', `当前版本不低于最新正式版 ${release.version}`, 'metadata'));
@@ -95,7 +100,7 @@
 
   async function run(path, cmd, options = {}) {
     const seq = ++sequence;
-    const silent = cmd === 'automatic';
+    const silent = cmd === 'status' && !panel.open;
     if (!silent) status.textContent = cmd === 'update' ? '正在检查并下载内核…' : '正在处理…';
     try {
       const result = await request('/api/' + path, {action: cmd, ...options});
@@ -115,6 +120,11 @@
   panel.addEventListener('toggle', () => {
     if (panel.open && !status.textContent) run('updates', 'status');
   });
-  run('updates', 'status').then(() => { if (sequence === 1) run('updates', 'automatic'); });
-  setInterval(() => { if (!panel.open) run('updates', 'automatic'); }, 12 * 3600 * 1000);
+  function refreshHint() {
+    if (!panel.open && !document.hidden) run('updates', 'status');
+  }
+  run('updates', 'status');
+  setTimeout(refreshHint, 12000);
+  setInterval(refreshHint, 60000);
+  document.addEventListener('visibilitychange', refreshHint);
 })();
