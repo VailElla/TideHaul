@@ -32,6 +32,13 @@ _FILE_EXT = {'.mp4': 'MP4', '.flv': 'FLV', '.webm': 'WebM', '.mov': 'MOV', '.m4v
 _DRM_URL = re.compile(r'widevine|playready|fairplay|/license|licen[cs]e[_-]?server|/drm[/?]|getlicense', re.I)
 _DRM_KEY = re.compile(r'com\.widevine|com\.microsoft\.playready|com\.apple\.streamingkeydelivery|urn:uuid:edef8ba9|'
                       r'urn:uuid:9a04f079|METHOD=SAMPLE-AES', re.I)
+
+
+def _browser_for(url):
+    from . import site_login            # 手机版没有这个模块（它不开浏览器，走不到这里）
+    return site_login.browser_for(url)
+
+
 SMALL = 1_500_000           # 小于 1.5 MB 的单个文件：多半是广告、预览，折叠起来
 
 
@@ -117,7 +124,7 @@ def parse_mpd(text):
 
 
 # 自动播放：网页里的 <video> 静音后播放；再点一下常见播放器的「播放」按钮（不点会跳到别的网页的链接）
-_AUTOPLAY_JS = r"""(() => {
+AUTOPLAY_JS = r"""(() => {
   let n = 0;
   document.querySelectorAll('video,audio').forEach(v => {
     try { v.muted = true; v.volume = 0; const p = v.play(); if (p && p.catch) p.catch(() => {}); n++; } catch (e) {}
@@ -169,11 +176,11 @@ class Sniffer:
     def start(self):
         """打开浏览器并开始监听（要等浏览器启动，放在后台线程里调用）。失败抛 BrowserError。"""
         if self.headless:
-            b = self._own = browser.Browser(headless=True)
+            b = self._own = browser.Browser(headless=True, name=_browser_for(self.url))
             pages = b.pages()
             tid = pages[0]['targetId'] if pages else b.cdp.call('Target.createTarget', {'url': 'about:blank'})['targetId']
         else:
-            b, tid = browser.window('about:blank')
+            b, tid = browser.window('about:blank', _browser_for(self.url))
         self._b = b
         cdp = b.cdp
         for name, fn in (('Target.attachedToTarget', self._on_attached), ('Target.targetInfoChanged', self._on_info),
@@ -239,7 +246,7 @@ class Sniffer:
         n = 0
         for session in sessions:
             try:
-                r = b.cdp.call('Runtime.evaluate', {'expression': _AUTOPLAY_JS, 'returnByValue': True},
+                r = b.cdp.call('Runtime.evaluate', {'expression': AUTOPLAY_JS, 'returnByValue': True},
                                session=session, timeout=5)
                 n += int(((r.get('result') or {}).get('value')) or 0)
             except (browser.BrowserError, ValueError, TypeError):
@@ -351,6 +358,7 @@ class Sniffer:
                            page_title=self.title,
                            headers=dict(req.get('headers') or {}), mime=mime, size=size if kind == 'file' else 0,
                            small=kind == 'file' and 0 < size < SMALL, ts=time.time(),
+                           live=label == 'FLV' and not size,          # 服务器不说有多大的 FLV：正在播的直播
                            protected=self.drm and kind != 'file')
             if kind in ('hls', 'dash'):
                 master = self._variant_of.get(_addr(url))
@@ -431,7 +439,7 @@ class Sniffer:
             pass
         host = (urlparse(url).hostname or '').lower()
         try:
-            return [c for c in browser.read_cookies()
+            return [c for c in browser.read_cookies(_browser_for(self.url))
                     if host == (c.get('domain') or '').lstrip('.') or host.endswith('.' + (c.get('domain') or '').lstrip('.'))]
         except browser.BrowserError:
             return []

@@ -50,7 +50,7 @@ def slim_info(info, option):
 def _snapshot(tasks):
     items = []
     for t in tasks:
-        if t.status not in UNFINISHED:
+        if t.status not in UNFINISHED or t.live:        # 直播不能接着录：录到的部分已经是能放的文件了
             continue
         v = t.video
         slim = getattr(t, '_slim_info', None)
@@ -61,8 +61,11 @@ def _snapshot(tasks):
                       'duration': v.duration, 'uploader': v.uploader, 'locked': v.locked},
             'option': asdict(t.option),
             'out_dir': t.out_dir, 'save_cover': t.save_cover, 'save_subs': t.save_subs,
-            'danmaku_area': t.danmaku_area, 'save_danmaku': t.save_danmaku, 'overwrite': t.overwrite, 'section': t.section, 'precise': t.precise,
+            'danmaku_area': t.danmaku_area,
+            'save_danmaku': t.save_danmaku, 'overwrite': t.overwrite, 'section': t.section, 'precise': t.precise,
+            'pick': list(t.pick) if t.pick else None,
             'progress': t.progress, 'downloaded': t.downloaded, 'total': t.total,
+            'skipped': t._frag.dump(),              # 跳过了哪几片：下完以后要告诉用户缺了多少
         })
     return items
 
@@ -163,11 +166,13 @@ def load():
             t.overwrite = it.get('overwrite', False)
             t.section = tuple(it['section']) if it.get('section') else None
             t.precise = it.get('precise', False)
+            t.pick = tuple(it['pick']) if it.get('pick') else None
             t.progress = it.get('progress', 0.0)
             t.downloaded = it.get('downloaded', 0)
             t.total = it.get('total', 0)
+            t._frag.load(it.get('skipped'))
             t.status = core.PAUSED
             tasks.append(t)
-        except (KeyError, TypeError):
+        except (KeyError, TypeError, ValueError):
             continue
     return tasks

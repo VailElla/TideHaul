@@ -18,13 +18,12 @@ from pathlib import Path
 
 from app import APP_NAME, APP_VERSION
 from . import files
-from .access import public_origin, shared_view
+from .access import public_origin
 from .pan import PanEngine, PanError
 
 
 ROOT = Path(__file__).resolve().parent.parent
 STATIC = Path(__file__).with_name('static')
-MAX_LINKS = 20
 BARE_PAN_HOSTS = r'(?:pan|yun)\.baidu\.com|pan\.quark\.cn|mega\.(?:nz|co\.nz|io)'
 LINK_TEXT = re.compile(
     rf'''(?:https?://|magnet:\?|\b(?:{BARE_PAN_HOSTS})/)[^\s"'<>，。；！？、（）【】《》「」]+''', re.I)
@@ -212,14 +211,12 @@ class Downloads:
                 job = self.get_job(body, 'video', ready=True)
                 entries = job['view'].get('playlist', {}).get('entries', [])
                 picked = body['playlist']
-                if (not isinstance(picked, list) or not 0 < len(picked) <= MAX_LINKS or
+                if (not isinstance(picked, list) or not picked or
                         not all(type(i) is int and 0 <= i < len(entries) for i in picked)):
                     raise InputError('请勾选播放列表中的视频')
                 text = '\n'.join(entries[i]['url'] for i in picked)
         if not isinstance(text, str) or not text.strip():
             raise InputError('请粘贴要解析的链接')
-        if len(text) > 25000:
-            raise InputError('分享文字过长，请分批解析')
         shares, unknown = [], []
         candidates = [match.group().rstrip('.,;:!?)]}>') for match in LINK_TEXT.finditer(text)]
         pan_urls = list(dict.fromkeys(url for url in candidates if PAN_LINK.match(url)))
@@ -243,11 +240,7 @@ class Downloads:
                 urls = detected['direct']
         if not (urls or shares or unknown):
             raise InputError('没有找到可识别的链接')
-        if len(urls) + len(shares) + len(unknown) > MAX_LINKS:
-            raise InputError(f'每次最多解析 {MAX_LINKS} 个链接')
         with self.lock:
-            if sum(job['view']['state'] == 'pending' for job in self.jobs.values()) >= MAX_LINKS:
-                raise InputError('已有一批链接正在解析，请稍候')
             ids = []
             for url in urls:
                 job_id = self.new_job('video', url)
@@ -267,12 +260,6 @@ class Downloads:
         job_id = str(next(self.sequence))
         self.jobs[job_id] = {'view': {'id': job_id, 'kind': kind, 'url': url, 'state': 'pending'},
                              'videos': [], **data}
-        while len(self.jobs) > 100:
-            oldest = next((key for key, job in self.jobs.items()
-                           if job['view']['state'] != 'pending'), None)
-            if oldest is None:
-                break
-            del self.jobs[oldest]
         return job_id
 
     def update(self, job_id, **fields):
@@ -307,7 +294,7 @@ class Downloads:
                 result = self.jobs[job_id]['view']
                 if future.exception():
                     log.error('Unexpected error outside video parser callbacks')
-                    self.update(job_id, state='error', error='解析过程异常，请重试')
+                    self.update(job_id, state='error', error=str(future.exception()))
                 elif result.get('videos') or result.get('playlist'):
                     self.update(job_id, state='ready')
                 else:
@@ -329,8 +316,6 @@ class Downloads:
                 with self.lock:
                     self.jobs[job_id].update(session=result['sessionId'], entries={'': result['entries'] or []})
                     note = result['downloadNote']
-                    if note and link['provider'] in ('baidu', 'quark', 'pan123'):
-                        note = '此分享需要网盘账号，TideHaul 不支持登录。'
                     self.update(job_id, state='ready', title=result['title'], platform=result['providerName'],
                                 dirs=[], entries=result['entries'] or [], note=note, error='')
         except PanError as exc:
@@ -338,7 +323,7 @@ class Downloads:
 
     def share_password(self, body):
         password = body.get('password')
-        if not isinstance(password, str) or not password.strip() or len(password) > 512:
+        if not isinstance(password, str) or not password.strip():
             raise InputError('请输入有效的提取码或解密密钥')
         with self.lock:
             job = self.get_job(body, 'share')
@@ -555,7 +540,8 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(200, (STATIC / filename).read_bytes(), content_type)
         elif self.path == '/api/overview':
             result = self.server.downloads.overview()
-            self.respond(200, shared_view(result) if self.server.shared else result)
+            result['shared'] = self.server.shared
+            self.respond(200, result)
         elif self.path.startswith('/api/files/'):
             self.send_artifact()
         elif self.path == '/health':
@@ -576,21 +562,19 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             length = int(self.headers.get('Content-Length', '0'))
-            if not 0 < length <= 150000:
-                raise InputError('请求为空或过大')
+            if length <= 0:
+                raise InputError('请求为空')
             body = json.loads(self.rfile.read(length))
             if not isinstance(body, dict):
                 raise InputError('请求格式无效')
             data = getattr(self.server.downloads, route)(body)
-            if self.server.shared and route == 'download_share' and data['errors']:
-                data['errors'] = ['部分文件未能添加']
         except InputError as exc:
             self.respond(400, {'error': str(exc)})
         except (PanError, ValueError, RecursionError) as exc:
-            self.respond(400, {'error': '请求无效或网盘引擎不可用' if self.server.shared else str(exc)})
-        except (OSError, subprocess.SubprocessError):
+            self.respond(400, {'error': str(exc)})
+        except (OSError, subprocess.SubprocessError) as exc:
             log.exception('Local operation failed')
-            self.respond(500, {'error': '本机操作失败，请检查下载目录权限'})
+            self.respond(500, {'error': str(exc)})
         else:
             self.respond(200, data)
 

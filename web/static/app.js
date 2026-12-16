@@ -85,8 +85,9 @@ function renderVideo(video, job, index) {
   const seconds = Math.floor(video.duration % 60);
   const metadata = [video.uploader, video.duration && minutes + ':' + String(seconds).padStart(2, '0')].filter(Boolean);
   if (metadata.length) variant.append(element('p', metadata.join(' · '), 'metadata'));
+  if (video.locked) variant.append(element('p', video.locked, 'metadata'));
   if (!video.options.length) {
-    variant.append(element('p', video.locked || '没有可下载的格式', 'metadata'));
+    if (!video.locked) variant.append(element('p', '没有可下载的格式', 'metadata'));
     return variant;
   }
   const row = element('div', '', 'quality');
@@ -189,7 +190,7 @@ function renderShare(job, card) {
     buttons.append(action('下载所选', async () => {
       const result = await request('/api/download-share', {job: job.id, entries: selected(list)});
       if (result.added) selectTab('tasks', true);
-      notify('已添加 ' + result.added + ' 个任务' + (result.errors.length ? ' · ' + result.errors[0] : ''),
+      notify('已添加 ' + result.added + ' 个任务' + (result.errors.length ? ' · ' + result.errors.join('\n') : ''),
         result.errors.length > 0);
       await refresh();
     }, true));
@@ -344,10 +345,10 @@ async function refresh() {
 async function poll() {
   try {
     await refresh();
-  } catch {
+  } catch (error) {
     get('service').classList.remove('online');
     get('service').textContent = '与服务断开';
-    get('pan-status').textContent = '与服务断开';
+    get('pan-status').textContent = error.message;
   } finally {
     setTimeout(poll, document.hidden ? 4000 : 1200);
   }
@@ -391,8 +392,7 @@ get('paste').addEventListener('click', async () => {
   const source = get('source');
   try {
     const content = await navigator.clipboard.readText();
-    source.setRangeText(content.slice(0, source.maxLength - source.value.length
-      + source.selectionEnd - source.selectionStart), source.selectionStart, source.selectionEnd, 'end');
+    source.setRangeText(content, source.selectionStart, source.selectionEnd, 'end');
   } catch {
     notify('请长按输入框粘贴，或使用 Ctrl+V（macOS 用 ⌘V）', true);
   }
