@@ -2,12 +2,13 @@
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -18,6 +19,18 @@ from app import config, core, task_store
 from app.history import History
 from web import files
 from web.server import Downloads
+
+
+def require_burn(test):
+    if not shutil.which('ffmpeg') or not shutil.which('ffprobe'):
+        message = 'FFmpeg/FFprobe not installed'
+    elif ' ass ' not in subprocess.check_output(['ffmpeg', '-hide_banner', '-filters'], text=True):
+        message = 'FFmpeg without libass'
+    else:
+        return
+    if os.environ.get('TIDEHAUL_REQUIRE_BURN') == '1':
+        test.fail(message)
+    test.skipTest(message)
 
 
 class LanFeatures(unittest.TestCase):
@@ -65,6 +78,66 @@ class LanFeatures(unittest.TestCase):
         self.assertEqual(missing['tasks'][0]['state'], core.DONE)
         self.assertNotIn('download', missing['tasks'][0])
         self.assertNotIn('download', missing['history'][0])
+
+    def test_history_exception_retry_does_not_download_again(self):
+        d = self.d
+        d.pan_version, d.pan_error, d.ffmpeg = '', '', False
+        d.accounts = Mock()
+        for stage in ('add', 'add_output'):
+            d.download_video(dict(self.request, danmakuArea=0))
+            task = d.manager.tasks[-1]
+            task.status = core.RUNNING
+            d.task_changed(task)
+            base = d.folder / f'{stage}.mp4'
+            base.write_bytes(b'video')
+            side = base.with_suffix('.ass')
+            side.write_bytes(b'danmaku')
+            task.filepath = str(base)
+            task.sidecars = [str(side)]
+            core.DownloadManager._finish(task)
+            with patch.object(d.history, stage, side_effect=sqlite3.OperationalError('database is locked')):
+                d.task_changed(task)
+            failed = d.overview()['tasks'][0]
+            self.assertEqual(failed['state'], core.FAILED)
+            self.assertEqual(failed['error'], 'database is locked')
+            self.assertTrue(failed['registration'])
+            self.assertNotIn(task.id, d.records)
+            if stage == 'add':
+                d.task_changed(task)
+            else:
+                d.task_action(dict(task=failed['id'], action='resume'))
+            d.manager.resume.assert_not_called()
+            done = d.overview()['tasks'][0]
+            self.assertEqual(done['state'], core.DONE)
+            self.assertIn('download', done)
+            self.assertEqual(len(done['outputs']), 1)
+        self.assertEqual(len(d.history.recent()), 2)
+
+    def test_gallery_cancel_preserves_replaced_slide(self):
+        d = self.d
+        manager = core.DownloadManager(lambda:d.settings, d.task_changed, Mock())
+        self.addCleanup(manager.shutdown)
+        manager.gallery_completed = d.gallery_completed
+        manager.GALLERY_WORKERS = 1
+        self.video.info['vd_gallery'] = [{'url':f'https://example.org/{i}.png', 'ext':'png'} for i in range(3)]
+        self.video.options = core.gallery_options(self.video.info)
+        d.download_video(dict(self.request, danmakuArea=0))
+        task, = d.manager.tasks
+        created = []
+        def fetch(_ydl, urls, headers, path, progress, stopped):
+            if len(created) == 2:
+                created[0].unlink()
+                created[0].write_bytes(b'other')
+                task._stop = 'cancel'
+                raise core._Stopped()
+            created.append(Path(path))
+            created[-1].write_bytes(b'image')
+            return 5, path
+        with patch.object(core, 'fetch_file', fetch):
+            manager._download_gallery(task)
+        self.assertEqual(task.status, core.CANCELED)
+        self.assertEqual(created[0].read_bytes(), b'other')
+        self.assertFalse(created[1].exists())
 
     def test_lazy_lists_and_prior_entries(self):
         d = self.d
@@ -159,10 +232,8 @@ class LanFeatures(unittest.TestCase):
         d.task_changed(t)
         self.assertFalse(d.originals)
 
-    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg not installed')
     def test_ass_and_source_cadence(self):
-        if ' ass ' not in subprocess.check_output(['ffmpeg','-hide_banner','-filters'], text=True):
-            self.skipTest('FFmpeg without libass')
+        require_burn(self)
         d = self.d
         d.accounts = Mock()
         manager = core.DownloadManager(lambda:d.settings, d.task_changed, Mock())

@@ -116,7 +116,7 @@ def run(args):
                 time.sleep(2)
                 continue
             try:
-                process(client, job, args.ffmpeg, state.parent, speeds)
+                process(client, job, args.ffmpeg, args.work_dir or state.parent, speeds)
             except Exception:
                 client.call('failed', job=job['job'])
                 raise
@@ -135,6 +135,7 @@ def main():
     parser.add_argument('--server', required=True, type=public_origin)
     parser.add_argument('--name')
     parser.add_argument('--state', type=Path, default=Path.home() / '.tidehaul-node' / 'pair.json')
+    parser.add_argument('--work-dir', type=Path, help='已有的私有工作目录，默认使用配对文件所在目录')
     parser.add_argument('--ffmpeg', default=shutil.which('ffmpeg'))
     parser.add_argument('--pair-only', action='store_true')
     parser.add_argument('--once', action='store_true')
@@ -150,6 +151,10 @@ def main():
         parser.error('需要带 libass 的 FFmpeg 和同目录 ffprobe')
     if not args.pair_only:
         args.ffmpeg = str(Path(args.ffmpeg).absolute())
+    if args.work_dir:
+        args.work_dir = args.work_dir.expanduser().resolve()
+        if not args.work_dir.is_dir():
+            parser.error('--work-dir 需要已存在的目录')
     os.umask(0o077)
     run(args)
 

@@ -93,6 +93,18 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8787:127.0.0.1:8787 user@linux-h
        deny all;
        auth_basic "TideHaul";
        auth_basic_user_file /etc/nginx/media.htpasswd;
+       # 仅使用配对节点时添加。继承上面的来源限制与 TLS，绝不能扩大到 / 或 /api/。
+       location = /node/v1 {
+           auth_basic off;  # 节点没有浏览器凭据，此精确路径使用独立 AES-GCM 认证
+           if ($request_method != POST) { return 405; }
+           client_max_body_size 1m;
+           proxy_pass http://127.0.0.1:18787/node/v1;
+           proxy_set_header Host $http_host;
+           proxy_set_header Authorization "";
+           proxy_set_header Cookie "";
+           proxy_set_header X-Node $http_x_node;
+           proxy_set_header Content-Type $content_type;
+       }
        location / {
            proxy_pass http://127.0.0.1:18787;
            proxy_set_header Host $http_host;
@@ -177,13 +189,17 @@ def retrieve(task_id, target):
 
 只有下载主机运行 Web。其他可信 Windows、macOS 或 Linux 设备不监听端口，只向同一 Web 地址发起请求。给主机配置可从局域网访问的受保护反向代理（推荐 HTTPS），不要把队列开放到公网。每个可以控制共享队列的用户也能配对设备、派发视频或解除配对。节点不能处理登录或下载，不需要网站 Cookie、网盘引擎、挂载目录或外部下载链接。
 
-1. 在处理设备上使用相同版本源码、Python 3.13 和 `pycryptodomex`（见 `web/requirements.txt`）。把支持 `ass` 滤镜的 FFmpeg 和配套 FFprobe 放在同一个目录，准备好中文字体。将该目录加入 `PATH` 或指定 `--ffmpeg` 可执行文件路径。
+1. 主机与节点用同版本源码，按上面的 Python 3.13 环境安装 `web/requirements.txt`（含 `pycryptodomex`），执行命令前激活该环境。两端都要有同目录的 FFmpeg、FFprobe；加入 `PATH`，节点也可用 `--ffmpeg` 指定程序。每台实际烧录设备需 FFmpeg 6 或更新版本、`ass` 滤镜、中文字体及所选编码器，软件编码需 `libx264`。运行 `ffmpeg -hide_banner -filters` 确认有 `ass`；macOS 默认安装不一定包含。硬编还需相应驱动和权限（如 Linux VAAPI/QSV 需要可读写 `/dev/dri/renderD*`）。仅远程派发的主机仍要用 FFprobe 验收。
 2. Web 页点「弹幕处理设备 → 生成配对码」。在处理设备源码根目录执行以下命令，替换 Web 地址和设备名。按提示粘贴配对码（3 分钟内一次有效，生成新码后旧码失效），不要放进启动参数或日志。
 
    ```sh
-   python -m web.node --server https://downloads.example.org --name 工作站 --pair
+   python -m web.node --server https://media.example --name 工作站 --pair
    ```
 
-3. 下次启动省略 `--pair`。凭据默认写入用户目录的 `.tidehaul-node.json`，也可用 `--state` 指定私有文件。一个状态文件只运行一个实例。`--pair-only` 只配对，`--once` 接一单后退出，`--work-dir` 指定已有临时工作目录。反向代理应保留原 Host、`X-Node`、`Content-Type` 和请求体，允许同站 `POST /node/v1`（单次不超过 1 MiB），不注入 Origin，不记录请求体。节点请求走独立 AES-GCM 认证，不能用节点凭据操作 Web。解除配对后旧凭据失效。
-4. 解析支持弹幕的视频，逐项选择「生成弹幕版」。默认本机，不会因配对而自动外发。选具体设备时不跨设备回退；选自动允许在在线设备间选择。最快交付参考 720p ASS 试编、上一次实际表现与双向传输估算；「低 CPU」只用试编通过的硬件编码器，并不保证全流程零 CPU。估计不含排队；帧率、网络、字幕复杂度和驱动都影响实际用时。
-5. 主机只发送本次选定的媒体文件（含其内嵌轨道及元数据）、生成的 ASS 和必要的处理参数。回传文件校验后才发布到队列和历史；只应配对可信设备。处理期间可在队列取消。断连或取消会作废当前传输，原片和 ASS 留在主机，重试会校验原文件并从头处理弹幕，不重复下载。异常强制结束时请检查临时目录，不再使用时解除配对并删除节点凭据。
+3. 下次启动省略 `--pair`。凭据默认写入 `~/.tidehaul-node/pair.json`，也可用 `--state` 指定私有文件。一个状态文件只运行一个实例。`--pair-only` 只配对，`--once` 接一单后退出。默认在凭据所在目录下建立逐单临时目录；`--work-dir` 可改为已有私有目录，须容纳原片、ASS 与弹幕版。异常强制结束后检查并清理残留，不再使用时解除配对并删除节点凭据。
+4. `--server` 必须与 `--public-origin` 一致，不加路径或账号。节点不发送 Basic Auth 或浏览器登录信息。使用上文反代的精确 `POST /node/v1` 路由，保留 Web 全站认证和内网限制；只由该路径使用独立 AES-GCM 配对认证。保留 Host（含非标准端口）、`X-Node`、`Content-Type` 和请求体，不注入 Origin，不记录请求体。双端校时（误差小于 5 分钟），证书须获节点 Python 信任。单包不超过 1 MiB，节点请求超时 10 秒，租约 20 秒。
+5. 解析支持弹幕的视频，逐项选择「生成弹幕版」。默认本机，不会因配对而自动外发。选具体设备时不跨设备回退；选自动允许每次派发或重试在在线设备间重新选择。最快交付参考 720p ASS 试编、上一次实际表现与双向传输估算；「低 CPU」只用试编通过的硬件编码器，并不保证全流程零 CPU。估计不含排队；帧率、网络、字幕复杂度和驱动都影响实际用时。
+6. 主机只发送当前原片（含内嵌轨道及元数据）、本次生成的 ASS 和处理参数。主机检查回传的视频编码、尺寸、时长、帧率和原有普通字幕轨，校验失败不发布、不删除原片。不同设备或编码器不能同时写同一输出。未选择覆盖时，已有同名 ASS 会保留并为本次弹幕另取名；已有同名弹幕版则报冲突，不当作本次成功。
+7. 已进入烧录阶段的非直播任务取消或失败后，原片和 ASS 留在主机；当前传输作废，重试会核对原文件并从头烧录，不重复下载。已保存输入标记的任务在正常重启后恢复为暂停，不会自动运行；下载阶段取消不属于这一范围。移出队列会撤销临时原片链接、结束该重试入口，不删除文件或已登记历史。已解除配对的设备即使同名重新配对也有新 ID，普通重试仍锁旧 ID，不会自行换机。要重新派发，点「更换处理设备」后明确选择新设备，保留原编码器选择。
+
+**离线真烧录验收**：准备上述软件、字体、`libx264`，在源码根目录设置环境变量 `TIDEHAUL_REQUIRE_BURN=1`，运行 `python tools/test_danmaku_nodes.py -v` 和 `python tools/test_lan_features.py -v`。前者包含本机与回环节点转码、可见弹幕像素、普通字幕内容、取消重启、旧链接失效和缺轨拒收；缺少必要工具时不得把跳过算作通过。回环测试不替代跨设备、反向代理和真实硬件驱动验收。

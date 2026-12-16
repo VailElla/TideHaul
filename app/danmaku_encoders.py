@@ -67,3 +67,28 @@ def media(ffmpeg, video):
     stream = data['streams'][0]
     return (stream['width'], stream['height'], float(Fraction(stream['avg_frame_rate'])),
             float(data['format']['duration']), stream['codec_name'], data['format']['format_name'])
+
+
+def subtitles(ffmpeg, video):
+    """Inspect actual in-file tracks, including on resumed jobs without in-memory embed flags."""
+    ffprobe = Path(ffmpeg).with_name('ffprobe.exe' if os.name == 'nt' else 'ffprobe')
+    cmd = [str(ffprobe), '-v', 'error', '-protocol_whitelist', 'file', '-select_streams', 's',
+           '-show_entries', 'stream=codec_name,nb_frames:stream_tags=language', '-of', 'json', str(video)]
+    return json.loads(subprocess.run(cmd, check=True, capture_output=True, timeout=20,
+                                     creationflags=danmaku._NO_WINDOW).stdout)['streams']
+
+
+def verify_subtitles(ffmpeg, source, output):
+    original = subtitles(ffmpeg, source)
+    if not original:
+        return
+    rendered = subtitles(ffmpeg, output)
+    if len(rendered) != len(original):
+        raise RuntimeError('弹幕版字幕轨数量不符，已保留原片')
+    for before, after in zip(original, rendered):
+        language = before.get('tags', {}).get('language', 'und')
+        if (after['codec_name'] != 'mov_text'
+                or language not in ('und', after.get('tags', {}).get('language'))
+                or (before['codec_name'] == 'mov_text' and int(before.get('nb_frames', 0))
+                    > int(after.get('nb_frames', 0)))):
+            raise RuntimeError('弹幕版字幕轨校验失败，已保留原片')

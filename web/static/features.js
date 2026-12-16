@@ -610,11 +610,14 @@ for (const [title, states, command] of [
 ]) {
   get('task-tools').append(action(title,async () => {
     const errors=[];
+    let skipped = 0;
     for (const t of libraryData.tasks.filter(t => states.includes(t.state))) {
+      if (command === 'pause' && t.live) { skipped++; continue; }
       try { await request('/api/task-action',{task:t.id,action:command}); }
       catch (e) { errors.push(t.title + '：' + e.message); }
     }
     await refresh();
+    if (skipped) notify(`直播无法暂停，已跳过 ${skipped} 项。请单独选择「结束并保存」。`);
     if (errors.length) throw new Error(errors.join('\n'));
   }));
 }

@@ -8,6 +8,7 @@ import re
 import signal
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -162,6 +163,9 @@ class Downloads(Features, Shares):
 
     def task_changed(self, task):
         with self.lock:
+            if task.status == self.core.PAUSED and task.burn_pending and task.burn_pending.get('marks'):
+                # Restoring a saved retry must not confer access to a replacement file.
+                self.originals[task.id] = (task.burn_pending['video'], task.burn_pending['marks'][0])
             if task.status == self.core.MERGING and task.original_ready and task.id not in self.originals:
                 try:
                     mark = files.fingerprint(files.inspect_file(self.folder, task.filepath))
@@ -176,34 +180,56 @@ class Downloads(Features, Shares):
                 self.originals.pop(task.id, None)
             if self.task_status.get(task.id) == task.status:
                 return
-            self.task_status[task.id] = task.status
             if task.status in (self.core.DONE, self.core.EXISTS) and task.filepath:
-                gallery = task.option.kind == 'gallery'
-                marks = {p:(m,n) for p,(m,n) in task.gallery_marks.items()
-                         if m == files.identity(self.folder, p, n)}
-                mark = (marks.get(task.filepath, (None,))[0] if gallery
-                        else files.identity(self.folder, task.filepath, task.total))
-                existing = task.status == self.core.EXISTS and not marks
-                row = self.records[task.id] = self.history.add(task, artifact=mark, existing=existing)
-                if not existing and (marks or not gallery):
-                    if gallery:
-                        paths = list(marks)
-                        for path, (stamp, size) in marks.items():
-                            if path != task.filepath:
-                                self.history.add_output(f'video:{row}', path, stamp, size)
-                        if not mark:
-                            self.history.gallery_size(row, sum(f['size'] for f in self.outputs(f'video:{row}')))
-                    else:
-                        paths = [*task.sidecars, task.danmaku_xml, task.burned_path]
-                        if task.save_cover and task._covers is not None:
-                            paths.extend(self.manager._cover_files(task) - task._covers)
-                        self.record_outputs(f'video:{row}', (p for p in paths if p != task.filepath))
-                    try:
-                        self.accounts.cloud.completed(f'video:{self.records[task.id]}', task.filepath,
-                                                      task.video.title, task.video.platform, getattr(task, 'cloud', False), paths)
-                    except (ValueError, OSError):
-                        log.error('Cannot register completed video for backup')
+                try:
+                    self.register_video(task)
+                except (sqlite3.Error, OSError, ValueError) as exc:
+                    # Retry publication, not the download. Do not advance the committed status.
+                    task.registration_error = str(exc)
+                    return
+                task.registration_error = ''
+            self.task_status[task.id] = task.status
             self.store.save_async(list(self.manager.tasks))
+
+    def register_video(self, task):
+        gallery = task.option.kind == 'gallery'
+        if not getattr(task, 'registration_error', ''):
+            # Pin every artifact before writing history. A later retry cannot adopt a replacement.
+            marks = {p: (m, n) for p, (m, n) in task.gallery_marks.items()
+                     if m == files.identity(self.folder, p, n)}
+            if not gallery:
+                paths = [task.filepath, *task.sidecars, task.danmaku_xml, task.burned_path]
+                if task.save_cover and task._covers is not None:
+                    paths.extend(self.manager._cover_files(task) - task._covers)
+                for path in set(filter(None, paths)):
+                    try:
+                        info = files.inspect_file(self.folder, path)
+                    except (OSError, ValueError):
+                        continue
+                    if path != task.filepath or info.st_size == task.total:
+                        marks[path] = files.fingerprint(info), info.st_size
+            task.registration_marks = marks
+        marks = task.registration_marks
+        if getattr(task, 'registration_error', '') and any(
+                m != files.identity(self.folder, p, n) for p, (m, n) in marks.items()):
+            raise ValueError('成品已变更，不能重新登记')
+        mark = marks.get(task.filepath, (None,))[0]
+        existing = task.status == self.core.EXISTS and (not gallery or not marks)
+        row = self.history.add(task, artifact=mark, existing=existing)
+        if not existing and (marks or not gallery):
+            paths = [p for p in marks if p != task.filepath]
+            for path in paths:
+                stamp, size = marks[path]
+                self.history.add_output(f'video:{row}', path, stamp, size)
+            if gallery and not mark:
+                self.history.gallery_size(row, sum(f['size'] for f in self.outputs(f'video:{row}')))
+            try:
+                self.accounts.cloud.completed(f'video:{row}', task.filepath, task.video.title,
+                                              task.video.platform, getattr(task, 'cloud', False), paths)
+            except (ValueError, OSError, sqlite3.Error):
+                log.error('Cannot register completed video for backup')
+        self.records[task.id] = row
+        del task.registration_marks
 
     def overview(self):
         with self.lock:
@@ -227,7 +253,9 @@ class Downloads(Features, Shares):
                 if view['state'] in (self.core.DONE, self.core.EXISTS):
                     # _finish sets status before task_changed publishes history under this lock.
                     # Delay the Web completion signal, not the worker or the next poll.
-                    if self.task_status.get(task.id) != view['state']:
+                    if getattr(task, 'registration_error', ''):
+                        view.update(state=self.core.FAILED, registration=True, error=task.registration_error)
+                    elif self.task_status.get(task.id) != view['state']:
                         view.update(state=self.core.MERGING, stage='正在登记成品')
                     elif row_id in links:
                         view['download'] = links[row_id]
@@ -628,14 +656,17 @@ class Downloads(Features, Shares):
                 raise InputError('设备或编码器不可用')
             keep = bool(body.get('keep', self.settings.keep_original) or option.pinned_codec)
             pick = tuple(sorted(set(body['pick']))) if body.get('pick') else None
-            duplicate = next((task for task in self.manager.tasks if task.status in self.store.UNFINISHED
-                              and (task.burn_device, task.burn_encoder) == (device, encoder)
+            duplicate = next((task for task in self.manager.tasks if (task.status in self.store.UNFINISHED or task.burn_pending)
                               and (task.danmaku_area or 0) == area
                               and (not area or (task.burn_danmaku, task.danmaku_fps) == (burn, fps))
                               and task.section == section and task.precise == precise and task.pick == pick
                               and task.video.url == video.url and task.video.title == video.title
                               and task.option.format == option.format and task.option.tag == option.tag), None)
             if duplicate:
+                if burn and (duplicate.burn_device, duplicate.burn_encoder) != (device, encoder):
+                    raise InputError('同名弹幕版已选择其他设备或编码器，请先完成或移出原任务')
+                if duplicate.burn_pending and duplicate.status not in self.store.UNFINISHED:
+                    raise InputError('同名弹幕版已保留原片，请在队列中重试或移出原任务')
                 if burn and keep and not duplicate.keep_original:
                     if duplicate.status not in (self.core.QUEUED, self.core.PAUSED):
                         raise InputError('同一弹幕版正在处理且未选择保留原片，请取消后重新添加')
@@ -671,13 +702,28 @@ class Downloads(Features, Shares):
             else:
                 self.pan.call(action, id=task_id)
         else:
-            task = next((task for task in self.manager.tasks if str(task.id) == task_id), None)
-            if kind != 'video' or task is None:
-                raise InputError('下载任务不存在')
             with self.lock:
-                getattr(self.manager, action)(task)
+                task = next((task for task in self.manager.tasks if str(task.id) == task_id), None)
+                if kind != 'video' or task is None:
+                    raise InputError('下载任务不存在')
+                if action == 'resume' and getattr(task, 'registration_error', ''):
+                    self.task_changed(task)
+                    return self.video_task(task) if not task.registration_error else {
+                        'state': self.core.FAILED, 'error': task.registration_error}
+                if action == 'resume' and 'device' in body:
+                    target = body['device']
+                    if not task.burn_pending or task.active or not isinstance(target, str) or (
+                            target != 'local' and target not in self.nodes.devices):
+                        raise InputError('请为待重试的弹幕版选择有效设备')
+                    task.burn_device = target
                 if action == 'remove':
+                    if not self.manager.remove(task):
+                        raise InputError('任务仍在运行，请先取消')
+                    self.originals.pop(task.id, None)
+                    self.task_status.pop(task.id, None)
                     self.store.save_async(list(self.manager.tasks))
+                else:
+                    getattr(self.manager, action)(task)
         return {}
 
     def open_folder(self, _body):

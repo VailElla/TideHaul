@@ -271,7 +271,11 @@ def burn(ffmpeg, video, ass_file, out_path, fps=0, duration=None, on_progress=No
         # 弹幕只画到主画面上；原视频里嵌的封面（attached_pic）原样带过去，资源管理器里照样显示封面
         maps = ['-map', '0:v:0', '-map', '0:a?'] + (
             ['-map', '0:v:1', '-c:v:1', 'copy', '-disposition:v:1', 'attached_pic'] if has_cover else [])
-        from .danmaku_encoders import filters, media
+        from .danmaku_encoders import filters, media, subtitles
+        # 弹幕是滤镜输入。普通字幕仍可在播放器里开关，MP4 原有 mov_text 不重新编码。
+        maps += ['-map', '0:s?']
+        for index, stream in enumerate(subtitles(ffmpeg, video)):
+            maps += [f'-c:s:{index}', 'copy' if stream['codec_name'] == 'mov_text' else 'mov_text']
         if encoder == 'auto':
             encoder = 'libx264'
         if on_encoder:

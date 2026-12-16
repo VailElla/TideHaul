@@ -227,6 +227,8 @@ class Nodes:
         while not stop():
             with self.lock:
                 nodes = self.list()
+                if target not in ('local', 'auto') and target not in self.devices:
+                    raise RuntimeError('所选节点已解除配对，未切换设备，请重新选择处理设备后重试')
                 scores = ranking(nodes, target, encoder, frames, size)
                 if not scores:
                     raise RuntimeError('所选节点离线或编码器不可用，未切换设备')
@@ -256,6 +258,7 @@ class Nodes:
             if ((width, height) != (w, h) or 'mp4' not in fmt or codec != 'h264' or not math.isfinite(length)
                     or abs(length - duration) > max(1, duration * .01) or abs(r - (fps or rate)) > max(1, (fps or rate) * .02)):
                 raise RuntimeError('弹幕版格式、帧率或时长校验失败')
+            danmaku_encoders.verify_subtitles(self.ffmpeg, video, out)
             if stop():
                 raise InterruptedError()
             if marks != [files.fingerprint(files.inspect_file(self.root, p)) for p in (video, ass)]:

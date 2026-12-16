@@ -9,6 +9,24 @@ permissions:
   contents: read
 
 jobs:
+  burn:
+    name: Verify rendered media over node RPC
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      TIDEHAUL_REQUIRE_BURN: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-noto-cjk
+      - run: python -m pip install -r web/requirements.txt
+      - run: python tools/test_danmaku_nodes.py -v
+      - run: python tools/test_lan_features.py -v
+
   verify:
     name: Test and build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

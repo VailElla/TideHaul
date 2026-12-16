@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 _state = tempfile.TemporaryDirectory()
 unittest.addModuleCleanup(_state.cleanup)
 os.environ['TIDEHAUL_DATA_ROOT'] = _state.name
-from app import core
+from app import core, task_store
 from app.config import Settings
 
 
@@ -157,6 +157,50 @@ class YouTubeStagingTest(unittest.TestCase):
         self.assertFalse(self.sub.exists())
         self.assertFalse(list(self.folder.glob('.extras-*')))
 
+    def test_cancel_ownership_survives_pause_restart_and_replacement(self):
+        self.info['formats'] = [dict(format_id='137', ext='mp4'), dict(format_id='140', ext='m4a')]
+        self.settings.save_subs = False
+        prior, part = self.folder / 'clip.f140.m4a', self.folder / 'clip.f137.mp4.part'
+        prior.write_bytes(b'library')
+        self.addCleanup(task_store.save, [])
+        with mock.patch.object(core, 'new_ydl') as new:
+            ydl = new.return_value.__enter__.return_value
+            ydl.prepare_filename.return_value = str(self.target)
+            for restart, resume, replace in [(True, True, False), (True, False, False), (False, False, True),
+                                              (True, False, True), (True, True, True)]:
+                with self.subTest(restart=restart, resume=resume, replace=replace):
+                    part.unlink(missing_ok=True)
+                    t = core.DownloadTask(self.task.video, self.task.option, str(self.folder))
+                    def paused(*args, **kwargs):
+                        part.write_bytes(b'partial')
+                        t.downloaded = 7
+                        t._stop = 'pause'
+                        raise core.yt().DownloadCancelled()
+                    ydl.process_ie_result.side_effect = paused
+                    self.manager._download(t)
+                    self.assertEqual(t.status, core.PAUSED, t.error)
+                    if restart:
+                        task_store.save([t])
+                        t, = task_store.load()
+                    if replace:
+                        part.unlink()
+                        part.write_bytes(b'another')
+                    if resume:
+                        def cancel(*args, **kwargs):
+                            t._stop = 'cancel'
+                            raise core.yt().DownloadCancelled()
+                        ydl.process_ie_result.side_effect = cancel
+                        t.status, t._stop = core.RUNNING, None
+                        self.manager._download(t)
+                    else:
+                        self.manager.cancel(t)
+                    self.assertEqual(t.status, core.CANCELED, t.error)
+                    self.assertEqual(prior.read_bytes(), b'library')
+                    if replace:
+                        self.assertEqual(part.read_bytes(), b'another')
+                    else:
+                        self.assertFalse(part.exists())
+
     def test_only_exact_selected_stream_partials_removed(self):
         self.info['formats'] = [dict(format_id='137',ext='mp4'), dict(format_id='140',ext='m4a')]
         keep = ['clip.fr.srt','clip.mp4','clip2.mp4.part','clip.f138.mp4','clip.f137.srt',
@@ -164,7 +208,8 @@ class YouTubeStagingTest(unittest.TestCase):
         drop = ['clip.f137.mp4','clip.mp4.part','clip.f140.m4a.part-Frag2','clip.mp4.part.vdstate.tmp']
         for x in keep + drop:
             (self.folder/x).write_bytes(b'x')
-        self.task._prior_files = {str(self.folder / 'clip.f140.m4a')}
+        self.task._owned_partials = {str(self.folder / name): self.manager._file_mark(self.task, self.folder / name)
+                                     for name in drop}
         self.manager._cleanup_partial(self.task)
         self.assertCountEqual([x.name for x in self.folder.iterdir()],keep)
 

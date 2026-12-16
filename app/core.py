@@ -7,6 +7,7 @@ import html
 import os
 import re
 import shutil
+import stat
 import sys
 import tempfile
 import threading
@@ -16,7 +17,8 @@ import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
-
+from itertools import count
+from pathlib import Path
 
 from . import bilibili, clip, collection, core_update, danmaku, explain, fastdl, fragfix, login_check, runtime_update, secure_store
 from .config import DATA, FILENAME_TEMPLATES, ROOT, ffmpeg_dir
@@ -1663,6 +1665,7 @@ class DownloadTask:
         self._stop = None          # None / 'pause' / 'cancel' / 'finish'（录直播时点了「结束录制」，录到的要存好）
         self._stream_progress = {}
         self._expected_name = ''
+        self._owned_partials = {}
         self.save_cover = save_cover and bool(video.info.get('thumbnail'))
         self.pick = None           # 图文：只下其中几张（第几张，从 1 起，排好序的元组）；None = 全部
         self.overwrite = False     # 用户确认「重新下载」时覆盖已有文件
@@ -1866,7 +1869,11 @@ def fetch_file(ydl, urls, headers, dest, on_bytes=None, should_stop=None, chunk=
     扩展名和文件真实格式不符时按真实格式改名。on_bytes(增加的字节数)：失败时会把这个地址已经报过的字节数减回去。
     返回 (文件大小, 最终路径)。"""
     from yt_dlp.networking import Request
-    tmp = dest + '.part'
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(dest), prefix='.gallery-') as work:
+        return _fetch_image(ydl, urls, headers, dest, on_bytes, should_stop, chunk, os.path.join(work, 'slide.part'))
+
+
+def _fetch_image(ydl, urls, headers, dest, on_bytes, should_stop, chunk, tmp):
     clean = {k: v for k, v in (headers or {}).items() if k.lower() not in ('cookie', 'range')}
     last = None
     for url in urls:
@@ -1905,10 +1912,6 @@ def fetch_file(ydl, urls, headers, dest, on_bytes=None, should_stop=None, chunk=
             last = e
             if n and on_bytes:
                 on_bytes(-n)
-    try:
-        os.remove(tmp)
-    except OSError:
-        pass
     raise last or OSError('没有下载地址')
 
 
@@ -2103,6 +2106,19 @@ class DownloadManager:
                              + re.escape(fastdl.PAGE_TEXT) + '|' + re.escape(fragfix.CHANGED), re.I)
     _LOCKED_RE = re.compile(r'WinError 32|being used by another process|另一个程序正在使用此文件', re.I)
 
+    def _reserve_burn_output(self, task, path):
+        """Different URLs and formats can still resolve to the same video/ASS/output stem."""
+        def stem(name):
+            return os.path.normcase(os.path.splitext(os.path.abspath(name))[0])
+        with self._lock:
+            for other in self.tasks:
+                if other is task or not other.burn_danmaku:
+                    continue
+                source = (other.burn_pending or {}).get('video') or other._expected_name
+                if source and (other.active or other.status == PAUSED or other.burn_pending) and stem(source) == stem(path):
+                    raise RuntimeError('同名弹幕版任务尚未结束，请先完成或移出原任务')
+            task._expected_name = path
+
     def _download(self, task):
         task.stage, task.error, task.error_raw, task._stream_progress = '', '', '', {}
         task.speed, task.eta = 0, None
@@ -2143,12 +2159,11 @@ class DownloadManager:
             try:
                 check_source(task.option, info)
                 with new_ydl(self._build_opts(task, logger)) as ydl:
-                    task._expected_name = ydl.prepare_filename(info)
-                    if not first_name and not resumed:
-                        candidates = self._partial_paths(task, task._expected_name)
-                        if task.live:
-                            candidates.add(task._expected_name)
-                        task._prior_files = {p for p in candidates if os.path.exists(p)}
+                    expected_name = ydl.prepare_filename(info)
+                    if self.renderer and task.burn_danmaku:
+                        self._reserve_burn_output(task, expected_name)
+                    else:
+                        task._expected_name = expected_name
                     first_name = first_name or task._expected_name
                     ext = _final_ext(task)
                     expected = os.path.splitext(task._expected_name)[0] + '.' + ext if ext else task._expected_name
@@ -2163,7 +2178,15 @@ class DownloadManager:
                         self.log('info', f'[任务{task.id}] 已选用较快的下载节点 {host}')
                     if prefetch and not task._stop:
                         pending = self._prefetch_subtitles(task, info, ydl)
-                    result = ydl.process_ie_result(job, download=True)
+                    # Re-snapshot on every attempt, including after restart and reparse. Never adopt
+                    # a pre-existing stream or a partial replaced while the task was paused.
+                    before = self._scratch_marks(task)
+                    try:
+                        result = ydl.process_ie_result(job, download=True)
+                    finally:
+                        for path, mark in self._scratch_marks(task).items():
+                            if path not in before or before[path] == task._owned_partials.get(path):
+                                task._owned_partials[path] = mark
                 path = (result.get('requested_downloads') or [{}])[0].get('filepath') or result.get('filepath')
                 if path:
                     task.filepath = path
@@ -2192,6 +2215,8 @@ class DownloadManager:
                 if task.burn_pending and self.renderer:
                     self._render_pending(task)
                     return
+                if self.renderer and task.burn_danmaku and task.option.kind == 'video':
+                    raise RuntimeError('未取得可用弹幕，未生成弹幕版，已保留原片')
                 self._finish(task, logger.already_downloaded and not (resumed or locked or reparsed))
                 return
             except y.DownloadCancelled:
@@ -2290,7 +2315,7 @@ class DownloadManager:
         site_cookies_fresh(info.get('webpage_url') or task.video.url, self.log)
         lock = threading.Lock()
         got = {'bytes': 0, 'done': 0, 'new': 0, 'last': 0.0}
-        created, errors, pending = [], [], []
+        created, errors, pending = {}, [], []
         t0 = time.monotonic()
         try:
             with new_ydl(base_options(s, logger)) as ydl:
@@ -2329,7 +2354,7 @@ class DownloadManager:
                     _n, final = fetch_file(ydl, urls, headers, path, on_bytes, lambda: bool(task._stop))
                     with lock:
                         got['done'] += 1
-                        created.append(final)
+                        created[final] = self._file_mark(task, final)
                         task.sidecars.append(final)
                         if self.gallery_completed:
                             self.gallery_completed(task, final)
@@ -2350,13 +2375,10 @@ class DownloadManager:
             errors.append(e)
         task.speed, task.eta = 0, None
         if task._stop:
-            for _job, p in pending:         # 下了一半的那几张（图片小，下次从头下）
-                try:
-                    os.remove(p + '.part')
-                except OSError:
-                    pass
             if task._stop == 'cancel':
-                for p in created:           # 取消：这次下的删掉，文件夹空了也删掉
+                for p, mark in created.items():
+                    if not mark or self._file_mark(task, p) != mark:
+                        continue
                     try:
                         os.remove(p)
                     except OSError:
@@ -2379,7 +2401,7 @@ class DownloadManager:
             return
         task.filepath = task._expected_name
         if len(jobs) == 1 and paths[0] == task.filepath:  # 只有一个文件：扩展名可能按真实格式改过
-            task.filepath = (created[0] if created else existing_variant(task.filepath, video=jobs[0][4])) \
+            task.filepath = (next(iter(created)) if created else existing_variant(task.filepath, video=jobs[0][4])) \
                 or task.filepath
         task.progress, task.stage = 1.0, ''
         task.downloaded = task.total = got['bytes']
@@ -2567,14 +2589,21 @@ class DownloadManager:
         task.danmaku_xml = self._stash_danmaku_xml(xml, final_base, task.section, task.overwrite)
         keep = s.keep_original if task.keep_original is None else task.keep_original
         if not task.burned_path or keep or task.option.pinned_codec:
-            if not self._publish_extra(ass, base + '.danmaku.ass', task.overwrite):
+            target = base + '.danmaku.ass'
+            if not self._publish_extra(ass, target, task.overwrite):
                 self.log('warning', f'[任务{task.id}] 保留已有同名弹幕文件')
-                return
-            task.sidecars.append(base + '.danmaku.ass')
+                if not deferred:
+                    return
+                # Keep this job's newly generated input through cancellation/restart, never adopt an old ASS.
+                for number in count(2):
+                    target = f'{base}.danmaku ({number}).ass'
+                    if self._publish_extra(ass, target, False):
+                        break
+            task.sidecars.append(target)
             task.extras.append('danmaku')
             if deferred:
                 task.burn_pending = {'video': task.filepath, 'ass': task.sidecars[-1]}
-            self.log('info', f'[任务{task.id}] 已保存弹幕 {n} 条 → {os.path.basename(base)}.danmaku.ass')
+            self.log('info', f'[任务{task.id}] 已保存弹幕 {n} 条 → {os.path.basename(target)}')
 
     # MKV 不嵌：它的封面是附件，重新封装后会变成一条普通的画面轨道（合并出来的都是 MP4，MKV 只有个别网站直接给）
     _SUB_CODEC = {'.mp4': 'mov_text', '.m4v': 'mov_text', '.mov': 'mov_text', '.webm': 'webvtt'}
@@ -2661,6 +2690,7 @@ class DownloadManager:
         ass = task.burn_pending['ass']
         base = os.path.splitext(task.filepath)[0]
         try:
+            self._reserve_burn_output(task, task.filepath)
             self.renderer.check_inputs(task)
             task.original_ready = True
             self.on_update(task)
@@ -2681,6 +2711,8 @@ class DownloadManager:
         out = f'{base} [弹幕版].mp4'
         if not task.overwrite and os.path.lexists(out):
             self.log('warning', f'[任务{task.id}] 保留已有弹幕版视频')
+            if self.renderer:
+                raise FileExistsError('已有同名弹幕版，未覆盖。请移走同名成品后重试')
             return
         ff = os.path.join(ffmpeg_dir() or '', 'ffmpeg.exe' if os.name == 'nt' else 'ffmpeg')
         if not os.path.isfile(ff):
@@ -2876,25 +2908,53 @@ class DownloadManager:
                     scratch.add(frag)
         return scratch
 
-    def _cleanup_partial(self, task):
+    @staticmethod
+    def _file_mark(task, path):
+        root = Path(task.out_dir).absolute()
+        try:
+            parts = Path(path).absolute().relative_to(root).parts
+            if not parts or '..' in parts:
+                return None
+            current = root
+            for part in ('', *parts):
+                current /= part
+                info = current.lstat()
+                if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    return None
+            if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+        except (OSError, ValueError):
+            pass
+        return None
+
+    def _scratch_paths(self, task):
         paths = self._partial_paths(task, task._expected_name)
         if task._covers is not None:
             paths.update(self._cover_files(task) - task._covers)
         if task.live and task._expected_name:
             paths.add(task._expected_name)
-        self._remove_partials(task, paths)
+        return paths
+
+    def _scratch_marks(self, task):
+        return {p: mark for p in self._scratch_paths(task) if (mark := self._file_mark(task, p))}
+
+    def _cleanup_partial(self, task):
+        self._remove_partials(task, self._scratch_paths(task))
 
     def _remove_partials(self, task, paths):
         protected = set(task.sidecars) | {task.filepath}
-        protected.update(getattr(task, '_prior_files', ()))
         for other in self.tasks:
             if other is not task and other._expected_name:
                 protected.update(self._partial_paths(other, other._expected_name))
                 protected.add(other._expected_name)
         removed = 0
         for p in paths - protected:
+            mark = task._owned_partials.get(p)
+            if not mark or self._file_mark(task, p) != mark:
+                continue
             try:
                 os.remove(p)
+                task._owned_partials.pop(p, None)
                 removed += 1
             except OSError:
                 pass

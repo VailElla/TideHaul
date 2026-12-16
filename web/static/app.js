@@ -247,7 +247,7 @@ function renderTask(task) {
     queued: [['暂停', 'pause'], ['取消', 'cancel']],
     running: [[task.live ? '结束并保存' : '暂停', 'pause'], ['取消', 'cancel']],
     paused: [['继续', 'resume'], ['取消', 'cancel']],
-    failed: [['重试', 'resume']],
+    failed: [[task.registration ? '重试登记' : '重试', 'resume']],
     done: [], completed: [], exists: [], canceled: [['重试', 'resume']]
   };
   for (const [label, command] of controls[task.state] || []) {
@@ -255,6 +255,20 @@ function renderTask(task) {
       await request('/api/task-action', {task: task.id, action: command});
       await refresh();
     }));
+  }
+  if (task.rendering && ['paused', 'failed', 'canceled'].includes(task.state)) {
+    const choices = element('div', '', 'row-actions');
+    buttons.append(action('更换处理设备', async () => {
+      const {nodes} = await nodeList(true);
+      choices.replaceChildren(element('span', '保留原编码器选择，用以下设备重试：'));
+      for (const n of nodes.filter(item => item.online)) {
+        choices.append(action(nodeLabel(n), async () => {
+          if (n.id !== 'local' && !confirm(`发送原片和弹幕到 ${n.name} 并重新烧录？`)) return;
+          await request('/api/task-action', {task: task.id, action: 'resume', device: n.id});
+          await refresh();
+        }));
+      }
+    }), choices);
   }
   if (!['queued', 'running', 'merging'].includes(task.state)) buttons.append(action('移出队列', () => call('task-action', {task: task.id, action: 'remove'})));
   if (task.url) buttons.append(action('重新解析', () => parseText(task.url)));

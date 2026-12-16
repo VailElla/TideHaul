@@ -1,4 +1,5 @@
 """Exercise the real node RPC over loopback; no remote sites or accounts."""
+import http.client
 import shutil
 import subprocess
 import sys
@@ -12,8 +13,10 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools import test_lan_features as fixture
-from app import core, task_store, details
+from app import core, task_store, details, danmaku_encoders
 from web import node, nodes, node_wire, server
+
+unittest.addModuleCleanup(fixture._state.cleanup)
 
 
 class NodesTest(unittest.TestCase):
@@ -140,10 +143,168 @@ class NodesTest(unittest.TestCase):
             self.assertIn('已更改', resumed.error)
             self.assertFalse(self.d.history.recent())
 
-    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg not installed')
+    def http_status(self, url):
+        conn = http.client.HTTPConnection(self.client.origin.netloc, timeout=3)
+        try:
+            conn.request('GET', url)
+            response = conn.getresponse()
+            response.read()
+            return response.status
+        finally:
+            conn.close()
+
+    def test_burn_conflicts_before_enqueue_and_after_path_resolution(self):
+        d = self.d
+        request = dict(self.request, burn=True, device=self.client.node, encoder='libx264')
+        d.download_video(request)
+        for choice in [dict(device='local'), dict(encoder='auto')]:
+            with self.assertRaisesRegex(server.InputError, '其他设备或编码器'):
+                d.download_video(dict(request, **choice))
+        t, = d.manager.tasks
+        manager = core.DownloadManager(lambda:d.settings, Mock(), Mock())
+        self.addCleanup(manager.shutdown)
+        contender = core.DownloadTask(t.video, t.option, t.out_dir)
+        contender.burn_danmaku = True
+        manager.tasks = [t, contender]
+        name = str(d.folder / 'same')
+        manager._reserve_burn_output(t, name + '.mp4')
+        with self.assertRaisesRegex(RuntimeError, '同名'):
+            manager._reserve_burn_output(contender, name + '.webm')
+        manager.remove(t)
+        manager._reserve_burn_output(contender, name + '.webm')
+
+    def test_cancel_restart_remove_revokes_only_original(self):
+        t = self.prepare()
+        d = self.d
+        Path(t.filepath).write_bytes(b'video')
+        d.nodes.check_inputs(t)
+        t.original_ready = True
+        d.task_changed(t)
+        link = f'/api/files/original/{t.id}'
+        with self.assertRaises(server.InputError):
+            d.task_action(dict(action='remove', task=f'video:{t.id}'))
+        self.assertEqual(self.http_status(link), 200)
+        t.status = core.CANCELED
+        d.task_changed(t)
+        self.assertEqual(self.http_status(link), 200)
+        self.addCleanup(task_store.save, [])
+        task_store.save([t])
+        saved, = task_store.load()
+        self.assertEqual(saved.status, core.PAUSED)
+        d.manager.tasks.clear()
+        d.originals.clear()
+        d.manager.restore(saved)
+        link = f'/api/files/original/{saved.id}'
+        self.assertEqual(self.http_status(link), 200)
+        d.task_action(dict(action='cancel', task=f'video:{saved.id}'))
+        d.task_action(dict(action='remove', task=f'video:{saved.id}'))
+        self.assertEqual(self.http_status(link), 404)
+        self.assertNotIn(saved.id, d.originals)
+        self.assertTrue(Path(t.filepath).exists())
+        self.assertTrue(Path(t.burn_pending['ass']).exists())
+        task_store.save(d.manager.tasks)
+        self.assertFalse(task_store.load())
+
+    def test_revoke_requires_explicit_reassignment(self):
+        t = self.prepare()
+        d = self.d
+        Path(t.filepath).write_bytes(b'video')
+        d.nodes.local = self.poll['speeds']
+        with patch('app.core.ffmpeg_dir', return_value='/unused'), patch('app.core.os.path.isfile', return_value=True), \
+                patch('app.danmaku_encoders.media', return_value=(320,240,30,1,'h264','mp4')), \
+                patch('app.danmaku.burn', side_effect=RuntimeError('local requested')) as local:
+            self.claim(t)
+            d.node_action({'action':'revoke', 'id':self.client.node})
+            self.finished(t, core.FAILED)
+            action = dict(task=f'video:{t.id}', action='resume')
+            d.task_action(action)
+            self.finished(t, core.FAILED)
+            self.assertIn('解除配对', t.error)
+            self.assertEqual(t.burn_device, self.client.node)
+            local.assert_not_called()
+            d.task_action(dict(action, device='local'))
+            self.finished(t, core.FAILED)
+            local.assert_called_once()
+            self.assertEqual(t.error, 'local requested')
+        self.assertEqual(self.http_status(f'/api/files/original/{t.id}'), 200)
+        d.task_action(dict(action, action='remove'))
+        self.assertEqual(self.http_status(f'/api/files/original/{t.id}'), 404)
+
+    def subtitled(self):
+        fixture.require_burn(self)
+        t = self.prepare()
+        t.keep_original = False
+        subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'color=black:s=320x240:r=30',
+                        '-t', '1', '-c:v', 'libx264', t.filepath], check=True)
+        tracks = []
+        for lang in ('zh', 'en'):
+            path = self.d.folder / f'sub.{lang}.srt'
+            path.write_text(f'1\n00:00:00,100 --> 00:00:00,900\ncaption-{lang}\n', encoding='utf-8')
+            tracks.append((lang, str(path)))
+        self.d.manager._embed_subs(t, tracks, set())
+        self.assertTrue(t.subs_embedded)
+        self.assertFalse(any(Path(p).exists() for _, p in tracks))
+        return t
+
+    def verify_render(self, t):
+        self.finished(t, core.DONE)
+        self.assertEqual(t.filepath, t.burned_path)
+        self.assertFalse((self.d.folder / 'private-title.mp4').exists())
+        streams = danmaku_encoders.subtitles(shutil.which('ffmpeg'), t.filepath)
+        self.assertEqual([s['tags']['language'] for s in streams], ['chi', 'eng'])
+        for i, lang in enumerate(('zh', 'en')):
+            text = subprocess.check_output(['ffmpeg', '-v', 'error', '-i', t.filepath, '-map', f'0:s:{i}',
+                                            '-f', 'srt', '-'], text=True)
+            self.assertIn(f'caption-{lang}', text)
+        # Input is solid black. Soft subtitles are not rendered by a plain decode.
+        frame = subprocess.check_output(['ffmpeg', '-v', 'error', '-ss', '0.5', '-i', t.filepath, '-frames:v', '1',
+                                         '-pix_fmt', 'gray', '-f', 'rawvideo', '-'])
+        self.assertGreater(max(frame), 90)
+        row = self.d.records[t.id]
+        self.d.task_action(dict(action='remove', task=f'video:{t.id}'))
+        self.assertEqual(self.http_status(f'/api/files/video/{row}'), 200)
+
+    def test_real_local_burn_preserves_soft_subtitles_and_existing_ass(self):
+        old = self.d.folder / 'private-title.danmaku.ass'
+        old.write_bytes(b'existing file')
+        t = self.subtitled()
+        self.assertNotEqual(t.burn_pending['ass'], str(old))
+        t.status, t.burn_device = core.PAUSED, 'local'
+        self.d.nodes.local = self.poll['speeds']
+        self.d.manager.resume(t)
+        self.verify_render(t)
+        self.assertEqual(old.read_bytes(), b'existing file')
+
+    def test_real_remote_burn_preserves_soft_subtitles_cli_work_dir(self):
+        t = self.subtitled()
+        state, job_dir = self.work / 'state.json', self.work / 'jobs'
+        job_dir.mkdir()
+        node_wire.store(state, dict(origin=self.origin, id=self.client.node, key=self.client.key))
+        t.status = core.PAUSED
+        self.d.manager.resume(t)
+        # Launch the CLI (real outbound RPC and FFmpeg); use a bounded wait for worker startup.
+        subprocess.run([sys.executable, '-m', 'web.node', '--server', self.origin, '--once', '--state',
+                        str(state), '--work-dir', str(job_dir)], timeout=40, check=True,
+                       cwd=fixture.ROOT)
+        self.verify_render(t)
+        self.assertFalse(list(job_dir.iterdir()))
+
+    def test_reject_real_video_missing_subtitle_tracks(self):
+        t = self.subtitled()
+        t.status, t.burn_device = core.PAUSED, 'local'
+        self.d.nodes.local = self.poll['speeds']
+        def strip(ffmpeg, video, ass, out, **_):
+            subprocess.run([ffmpeg, '-v', 'error', '-i', video, '-c', 'copy', '-sn', out], check=True)
+        with patch('app.danmaku.burn', strip):
+            self.d.manager.resume(t)
+            self.finished(t, core.FAILED)
+        self.assertIn('字幕轨', t.error)
+        self.assertFalse(t.burned_path)
+        self.assertTrue(Path(t.filepath).exists())
+        self.assertFalse(self.d.history.recent())
+
     def test_real_encode_return_queue_history(self):
-        if ' ass ' not in subprocess.check_output(['ffmpeg','-hide_banner','-filters'], text=True):
-            self.skipTest('FFmpeg without libass')
+        fixture.require_burn(self)
         t = self.prepare()
         subprocess.run(['ffmpeg','-v','error','-f','lavfi','-i','testsrc2=s=320x240:r=30',
                         '-t','1','-c:v','libx264',t.filepath],check=True)
