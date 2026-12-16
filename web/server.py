@@ -221,8 +221,13 @@ class Downloads(Features, Shares):
                 view['outputs'] = outputs.get(row_id, [])
                 if task.id in self.originals:
                     view['original'] = f'/api/files/original/{task.id}'
-                if task.status in (self.core.DONE, self.core.EXISTS) and row_id in links:
-                    view['download'] = links[row_id]
+                if view['state'] in (self.core.DONE, self.core.EXISTS):
+                    # _finish sets status before task_changed publishes history under this lock.
+                    # Delay the Web completion signal, not the worker or the next poll.
+                    if self.task_status.get(task.id) != view['state']:
+                        view.update(state=self.core.MERGING, stage='正在登记成品')
+                    elif row_id in links:
+                        view['download'] = links[row_id]
                 tasks.append(view)
         saved = self.history.pan_downloads()
         if self.pan_version:

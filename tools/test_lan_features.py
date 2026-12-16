@@ -38,6 +38,34 @@ class LanFeatures(unittest.TestCase):
         d.jobs = {'1': {'view':{'id':'1','kind':'video','state':'ready'},'videos':[self.video]}}
         self.request = {'job':'1','video':0,'quality':0,'danmakuArea':50}
 
+    def test_queue_completion_waits_for_history_publication(self):
+        d = self.d
+        d.pan_version, d.pan_error, d.ffmpeg = '', '', False
+        d.download_video(dict(self.request, danmakuArea=0))
+        task = d.manager.tasks[0]
+        task.status = core.RUNNING
+        d.task_changed(task)
+        target = d.folder / 'fixture.mp4'
+        target.write_bytes(b'fixture')
+        task.filepath = str(target)
+        d.accounts = Mock()
+        # Reproduce a poll between DownloadManager._finish and its final callback.
+        core.DownloadManager._finish(task)
+        before = d.overview()
+        self.assertEqual(task.status, core.DONE)
+        self.assertEqual(before['tasks'][0]['state'], core.MERGING)
+        self.assertNotIn('download', before['tasks'][0])
+        self.assertFalse(before['history'])
+        d.task_changed(task)
+        after = d.overview()
+        self.assertEqual(after['tasks'][0]['state'], core.DONE)
+        self.assertEqual(after['tasks'][0]['download'], after['history'][0]['download'])
+        target.unlink()
+        missing = d.overview()
+        self.assertEqual(missing['tasks'][0]['state'], core.DONE)
+        self.assertNotIn('download', missing['tasks'][0])
+        self.assertNotIn('download', missing['history'][0])
+
     def test_lazy_lists_and_prior_entries(self):
         d = self.d
         d.collection_view('1', {'entries':None, 'lazy':'youtube'})
