@@ -19,20 +19,23 @@ from . import details
 from .config import DATA
 
 DB_PATH = os.path.join(DATA, 'history.db')
-SCHEMA = 8
+SCHEMA = 10
 VIDEO, PAN = 'video', 'pan'
 
 # 内置分区：(平台键, 名称, 图标, 类别)；记录里的平台名 → 平台键
 BUILTIN_SECTIONS = [('bilibili', 'B站', 'brand_bilibili', VIDEO), ('x', 'X', 'brand_x', VIDEO),
                     ('youtube', 'YouTube', 'brand_youtube', VIDEO), ('douyin', '抖音', 'brand_douyin', VIDEO),
                     ('kuaishou', '快手', 'brand_kuaishou', VIDEO),
+                    ('channels', '视频号', 'brand_channels', VIDEO),         # 9：微信视频号（2.8.0）
                     ('baidu', '百度网盘', 'brand_baidupan', PAN), ('quark', '夸克网盘', 'brand_quark', PAN),
                     ('pan123', '123云盘', 'brand_123pan', PAN), ('mega', 'Mega', 'brand_mega', PAN),
                     ('telegram', 'Telegram', 'brand_telegram', PAN),       # 5：Telegram 频道（2.6.0）
-                    ('torrent', 'BT 种子', 'magnet', PAN)]                    # 6：磁力链接 / BT 种子（2.7.0）
+                    ('torrent', 'BT 种子', 'magnet', PAN),                    # 6：磁力链接 / BT 种子（2.7.0）
+                    ('pikpak', 'PikPak', 'brand_pikpak', PAN)]               # 7：PikPak 分享（2.8.0）
 PLATFORM_KEYS = {'B站': 'bilibili', 'B站番剧': 'bilibili', 'X': 'x', 'YouTube': 'youtube', '抖音': 'douyin', '快手': 'kuaishou',
+                 '视频号': 'channels',
                  '百度网盘': 'baidu', '夸克网盘': 'quark', '123云盘': 'pan123', 'Mega': 'mega', 'Telegram': 'telegram',
-                 'BT 种子': 'torrent'}
+                 'BT 种子': 'torrent', 'PikPak': 'pikpak'}
 
 _COLS = ('id', 'title', 'platform', 'uploader', 'url', 'quality', 'filepath', 'size', 'ts', 'section_id', 'orig_title',
          'kind', 'count', 'artifact')
@@ -147,10 +150,16 @@ class History:
                 section, custom = prev
             else:
                 section, custom = self._platform_section(platform), None
-            # 同一视频同一清晰度只留最新一条
-            self.conn.execute("DELETE FROM outputs WHERE owner IN (SELECT 'video:'||id FROM downloads "
-                              'WHERE vkey=? AND quality=?)', (vkey, quality))
-            self.conn.execute('DELETE FROM downloads WHERE vkey=? AND quality=?', (vkey, quality))
+            # A gallery can be completed in several selections. Preserve already verified items,
+            # never grant access to other files a user happened to put in its directory.
+            row = self.conn.execute('SELECT id FROM downloads WHERE vkey=? AND quality=? AND filepath=?',
+                                    (vkey, quality, filepath)).fetchone()
+            if row:
+                if not existing:
+                    self.conn.execute('UPDATE downloads SET title=?,size=?,ts=?,count=?,artifact=?,meta=? WHERE id=?',
+                                      (title, size, time.time(), count, artifact, details.dumps(meta), row[0]))
+                    self.conn.commit()
+                return row[0]
             cur = self.conn.execute(
                 'INSERT INTO downloads (vkey, title, platform, uploader, url, quality, filepath, size, ts, section_id, '
                 'custom_title, kind, count, artifact, meta) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',

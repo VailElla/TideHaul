@@ -19,6 +19,25 @@ PAN_PREFS = ('maxConcurrent', 'connsPerTask', 'speedLimitKB', 'maxAutoRetries', 
 
 
 class Features:
+    def set_live_photos(self):
+        from app import webpage
+        self.core.page_fetch = webpage.fetch if self.settings.douyin_live else None
+
+    def thumbnail(self, body):
+        from app import core
+        job = self.get_job(body, 'video', ready=True)
+        info = job['videos'][body['video']].info
+        if body.get('picture'):
+            item = core.gallery_items(info)[body['picture'] - 1]
+            headers, url = item['headers'], item['thumb']
+        else:
+            headers, url = info.get('http_headers', {}), info['thumbnail']
+        with core.new_ydl(core.base_options(self.settings, core._Logger())) as ydl:
+            from yt_dlp.networking import Request
+            with ydl.urlopen(Request(url, headers=headers)) as response:
+                mime = response.headers.get('content-type', 'image/jpeg').split(';')[0]
+                return {'image': f'data:{mime};base64,' + base64.b64encode(response.read()).decode()}
+
     def video_options(self, video):
         from app import details
         s = self.settings
@@ -29,7 +48,7 @@ class Features:
         video.options = auto + native
         codecs = {f.get('format_id'): details.codec_name(f.get('vcodec')) for f in info.get('formats') or [info]}
         human, translated = self.core.pick_subtitles(info, s.sub_langs)
-        return {'options': [{'label': o.label, 'size': o.size, 'kind': o.kind, 'res': o.res, 'convert': o.convert,
+        return {'options': [{'label': o.label, 'size': o.size, 'kind': o.kind, 'res': o.res, 'convert': o.convert, 'tag': o.tag,
                              'codec': codecs.get(o.streams[0][0], '') if o.streams and o.kind == 'video' else '',
                              'pinned': o.pinned_codec, 'format': o.format} for o in video.options],
                 'subtitles': [self.core.sub_name(k, k in translated) for k in human + translated]}
@@ -46,6 +65,9 @@ class Features:
         with self.lock:
             fields = body.get('values', {})
             for name in PREFERENCES:
+                if name in fields and type(fields[name]) is not type(getattr(self.settings, name)):
+                    raise ValueError(f'设置值类型不正确：{name}')
+            for name in PREFERENCES:
                 if name in fields:
                     setattr(self.settings, name, fields[name])
             if 'yt_api_key' in fields:
@@ -53,10 +75,13 @@ class Features:
             if fields:
                 self.settings.save()
                 vars(self.settings).update(vars(config.Settings.load()))
+                self.set_live_photos()
                 self.manager._schedule()
                 if any(key in fields for key in ('codec_preference', 'show_hdr', 'sub_langs')):
                     self.refresh_options()
             values = {k: getattr(self.settings, k) for k in PREFERENCES}
+        if 'proxy' in fields:
+            self.accounts.proxy_changed()
         pan = {}
         if self.pan_version:
             pan = self.pan.call('getSettings')
@@ -90,7 +115,9 @@ class Features:
         row, section = body.get('id'), body.get('section')
         if cmd == 'help':
             return {'groups': help_guide.groups('pc')}
-        if cmd == 'create':
+        if cmd == 'visibility':
+            db.set_section_hidden(section, body['hidden'])
+        elif cmd == 'create':
             db.create_section(body['title'], kind=body['kind'])
         elif cmd == 'rename-section':
             db.update_section(section, name=body['title'])
@@ -129,8 +156,9 @@ class Features:
             self.update(job_id, playlist={
                 'title': col.get('title') or col.get('kind') or '播放列表', 'lazy': bool(col.get('lazy') and not col.get('entries')),
                 'sources': [{'key': s['key'], 'label': s.get('label') or s['title']} for s in col.get('sources', [])],
-                'source': col.get('source'), 'entries': [
-                    {'url': e['url'], 'title': e.get('title') or e['url']} for e in col.get('entries', [])]})
+                'source': col.get('source'), 'current': col.get('current', -1), 'episodes': col.get('episodes'),
+                'entries': [{k: e.get(k) for k in ('url','title','no','group','p','id','invalid','duration')}
+                            for e in (col.get('entries') or [])]})
 
     def collection(self, body):
         from app import bili_lists, collection
@@ -199,9 +227,17 @@ class Features:
         if 'resource' in body:
             job = self.get_job(body, 'sniff', ready=True)
             res, cookies = job['resources'][body['resource']]
+            from app.site_login import _to_cookie
+            if res.protected:
+                raise ValueError('这个视频受版权保护（DRM），无法下载')
+            extra = page_sniff.extra_for(res, [_to_cookie(c) for c in cookies])
+            extra.update(codec=res.codec, height=res.heights[0] if len(res.heights) == 1 else 0)
+            extra['title'] = (res.page_title or job['view']['title'] or res.host)
+            if body['resource']:
+                extra['title'] += f" ({body['resource'] + 1})"
             with self.lock:
                 new_id = self.new_job('video', res.url)
-                self.submit_video(new_id, res.url, extra=page_sniff.extra_for(res, cookies))
+                self.submit_video(new_id, res.url, extra=extra)
             return {'job': new_id}
         url = body['url']
 
@@ -209,7 +245,11 @@ class Features:
             cookies, resources, errors, title = {}, [], [], ''
             if not body.get('dynamic'):
                 try:
-                    title, resources = page_sniff.sniff_static(url, log=self.core_log)
+                    from app import secure_store, site_login
+                    site = site_login.for_url(url)
+                    saved = (secure_store.load_cookies(site_login.path_of(site.key))
+                             if site and site_login.logged_in(site.key) else None)
+                    title, resources = page_sniff.sniff_static(url, cookies=saved, log=self.core_log)
                 except page_sniff.SniffError as exc:
                     errors.append(str(exc))
             if not resources and not stop.is_set():

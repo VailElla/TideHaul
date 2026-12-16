@@ -99,6 +99,7 @@ class Downloads(Features):
         self.core = core
         self.store = task_store
         self.settings = Settings.load()
+        self.set_live_photos()
         self.settings.download_dir = str(download_dir)
         self.folder = download_dir
         self.ffmpeg = bool(ffmpeg_dir())
@@ -117,6 +118,7 @@ class Downloads(Features):
         self.jobs = {}
         self.task_status = {}
         self.records = {}
+        self.originals = {}
         self.workers = ThreadPoolExecutor(max_workers=3, thread_name_prefix='share')
         self.parser = core.Parser(lambda: self.settings, self.core_log, workers=3)
         self.manager = core.DownloadManager(lambda: self.settings, self.task_changed, self.core_log)
@@ -135,6 +137,12 @@ class Downloads(Features):
 
     def task_changed(self, task):
         with self.lock:
+            if task.status == self.core.MERGING and task.original_ready and task.id not in self.originals:
+                mark = files.identity(self.folder, task.filepath)
+                if mark:
+                    self.originals[task.id] = (task.filepath, mark)
+            if task.status != self.core.MERGING:
+                self.originals.pop(task.id, None)
             if self.task_status.get(task.id) == task.status:
                 return
             self.task_status[task.id] = task.status
@@ -170,6 +178,8 @@ class Downloads(Features):
                 view = self.video_task(task)
                 row_id = self.records.get(task.id)
                 view['outputs'] = outputs.get(row_id, [])
+                if task.id in self.originals:
+                    view['original'] = f'/api/files/original/{task.id}'
                 if task.status in (self.core.DONE, self.core.EXISTS) and row_id in links:
                     view['download'] = links[row_id]
                 tasks.append(view)
@@ -191,6 +201,7 @@ class Downloads(Features):
                 self.pan_error = ''
         history.sort(key=lambda item: item['ts'], reverse=True)
         return {'version': APP_VERSION, 'jobs': jobs, 'tasks': tasks, 'history': history,
+                'display': {k: getattr(self.settings, k) for k in ('preset','save_danmaku','danmaku_area','burn_danmaku','danmaku_fps','keep_original')},
                 'parses': self.history.parses(limit=-1), 'sections': self.history.sections(), 'directory': str(self.folder),
                 'ffmpeg': self.ffmpeg, 'pan': self.pan_version, 'panError': self.pan_error}
 
@@ -212,6 +223,9 @@ class Downloads(Features):
         return None
 
     def artifact(self, path):
+        original = re.fullmatch(r'/api/files/original/([0-9]+)', path)
+        if original:
+            return self.originals.get(int(original[1]))
         output = re.fullmatch(r'/api/files/output/([0-9]+)', path)
         if output:
             return self.history.output(output[1])
@@ -470,8 +484,14 @@ class Downloads(Features):
             precise = bool(body.get('precise') and section)
             if option.pinned_codec and precise:
                 raise InputError('精确剪切需要重新编码。保留原编码请选择快速剪切')
+            burn = bool(area and body.get('burn', self.settings.burn_danmaku))
+            fps = body.get('fps', self.settings.danmaku_fps) if burn else 0
+            if fps not in (0, 60, 120):
+                raise InputError('请选择原帧率、60 帧或 120 帧')
+            keep = bool(body.get('keep', self.settings.keep_original) or option.pinned_codec)
             pick = tuple(sorted(set(body['pick']))) if body.get('pick') else None
             duplicate = next((task for task in self.manager.tasks if task.status in self.store.UNFINISHED
+                              and (task.danmaku_area, task.burn_danmaku, task.danmaku_fps) == (area or None, burn, fps)
                               and task.section == section and task.precise == precise and task.pick == pick
                               and task.video.url == video.url and task.video.title == video.title
                               and task.option.format == option.format and task.option.tag == option.tag), None)
@@ -484,6 +504,7 @@ class Downloads(Features):
             task.overwrite = bool(body.get('overwrite'))
             task.save_danmaku = area != 0
             task.danmaku_area = area or None
+            task.burn_danmaku, task.danmaku_fps, task.keep_original = burn, fps, keep
             task.cloud = self.accounts.cloud.wanted() if hasattr(self, 'accounts') else False
             self.manager.add(task)
             return {'task': f'video:{task.id}'}
@@ -536,6 +557,8 @@ class Downloads(Features):
             self.manager.shutdown()
             self.parser.pool.shutdown(cancel_futures=True)
             self.parser.slow.shutdown(cancel_futures=True)
+            from app import webpage
+            webpage.shutdown()
             self.store.save(list(self.manager.tasks))
             self.accounts.close()
 
@@ -545,6 +568,7 @@ class Handler(BaseHTTPRequestHandler):
     timeout = 5  # Bound idle sockets while the server waits for request handlers to exit.
     post_routes = {
         '/api/accounts': 'account_action',
+        '/api/thumbnail': 'thumbnail',
         '/api/preferences': 'preferences',
         '/api/core': 'core_action',
         '/api/library': 'library',
@@ -672,7 +696,7 @@ class Handler(BaseHTTPRequestHandler):
         except (PanError, ValueError, RecursionError, KeyError, TypeError, IndexError) as exc:
             self.respond(400, {'error': str(exc)})
         except Exception as exc:
-            log.exception('Local operation failed')
+            log.error('Local operation failed (%s)', type(exc).__name__)
             self.respond(500, {'error': str(exc)})
         else:
             self.respond(200, data)
