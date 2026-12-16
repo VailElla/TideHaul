@@ -155,14 +155,14 @@ class Cloud:
                     self.batches.add(key)
             secure_store.write_json(self.flags, sorted(self.batches))
 
-    def upload(self, key):
+    def upload(self, key, items=None):
         if not self.drive.auth.logged_in:
             raise ValueError('请先连接谷歌账号')
         if key not in self.records:
             raise ValueError('没有可上传的成品')
         record = self.records[key]
         added = 0
-        for path, mark, folder in record['files']:
+        for path, mark, folder in (items if items is not None else record['files']):
             if self.drive.identity(path) != mark:
                 raise ValueError('成品已变化，请重新下载')
             if self.uploader.add(path, folder, record['title'], key, self.settings.cloud_keep_local, identity=mark):
@@ -194,11 +194,22 @@ class Cloud:
         if not items:
             return
         with self.lock:
-            self.records[key] = {'title': title, 'files': items}
+            # Adding more slides reuses the gallery history row. Retain earlier
+            # verified outputs for manual upload, but auto-upload this batch only.
+            combined = {}
+            if not pan and path.is_dir():
+                for entry in self.records.get(key, {}).get('files', ()):
+                    try:
+                        if self.drive.identity(entry[0]) == entry[1]:
+                            combined[entry[0]] = entry
+                    except (ValueError, OSError):
+                        continue
+            combined.update((item[0], item) for item in items)
+            self.records[key] = {'title': title, 'files': list(combined.values())}
             secure_store.write_json(self.index, self.records)
             if key in self.batches:
                 self.batches.remove(key)
                 secure_store.write_json(self.flags, sorted(self.batches))
                 automatic = self.owner
             if automatic == self.owner and self.drive.auth.logged_in:
-                self.upload(key)
+                self.upload(key, items)

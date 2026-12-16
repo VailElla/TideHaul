@@ -247,12 +247,14 @@ class Auth:
             timeout = 5
 
             def do_GET(self):
+                query = urllib.parse.urlparse(self.path).query
+                q = urllib.parse.parse_qs(query)
                 if 'code' not in q and 'error' not in q:
                     self.send_response(204)
                     self.end_headers()
                     return
-                ok = accept(urllib.parse.urlparse(self.path).query)
-                body = ('<h2>已连接谷歌云盘</h2><p>可以关闭这个页面，回到TideHaul。</p>' if ok else
+                ok = accept(query)
+                body = ('<h2>已收到授权，请回到 TideHaul 查看连接结果</h2><p>可以关闭这个页面，回到TideHaul。</p>' if ok else
                         '<h2>没有完成授权</h2><p>可以关闭这个页面，回到软件里重试。</p>')
                 page = (f'<!doctype html><meta charset="utf-8"><title>TideHaul</title>'
                         f'<body style="font-family:sans-serif;text-align:center;padding-top:80px;color:#333">{body}')

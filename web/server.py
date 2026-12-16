@@ -281,6 +281,11 @@ class Downloads(Features):
                 split = self.pan.call('tgSplit', text=text)
                 telegram = [link['url'] for link in split['links'] or ()]
                 text = split['rest']
+                # A standalone BT hash can follow a channel in a single pasted
+                # line. Reuse upstream's exact hash/base32 validation per token.
+                if telegram:
+                    text = re.sub(r'(?<!\S)[A-Za-z0-9]{32,40}(?!\S)',
+                                  lambda m: self.core.unwrap_links(m.group()), text)
             except PanError as exc:
                 telegram_error = str(exc)
         shares, unknown = [], []
