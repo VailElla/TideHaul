@@ -36,6 +36,7 @@ CONTENT = {
     '/': ('index.html', 'text/html; charset=utf-8'),
     '/accounts.js': ('accounts.js', 'text/javascript; charset=utf-8'),
     '/accounts.css': ('accounts.css', 'text/css; charset=utf-8'),
+    '/nodes.js': ('nodes.js', 'text/javascript; charset=utf-8'),
     '/features.js': ('features.js', 'text/javascript; charset=utf-8'),
     '/shares.js': ('shares.js', 'text/javascript; charset=utf-8'),
     '/app.js': ('app.js', 'text/javascript; charset=utf-8'),
@@ -109,6 +110,9 @@ class Downloads(Features, Shares):
         self.pan = PanEngine(pan_binary, Path(DATA) / 'pan', self.folder / '网盘', APP_VERSION,
                              on_completed=self.pan_completed, key=key)
         self.pan_error = ''
+        from .nodes import Nodes
+        binary = 'ffmpeg.exe' if os.name == 'nt' else 'ffmpeg'
+        self.nodes = Nodes(DATA, self.folder, os.path.join(ffmpeg_dir(), binary) if self.ffmpeg else None)
         self.accounts = Accounts(self)
         try:
             self.pan_version = self.pan.call('ping', timeout=4)
@@ -126,8 +130,12 @@ class Downloads(Features, Shares):
         self.workers = ThreadPoolExecutor(max_workers=3, thread_name_prefix='share')
         self.parser = core.Parser(lambda: self.settings, self.core_log, workers=3)
         self.manager = core.DownloadManager(lambda: self.settings, self.task_changed, self.core_log)
+        self.manager.renderer = self.nodes
         for task in task_store.load():
             self.manager.restore(task)
+
+    def node_action(self, body):
+        return self.nodes.manage(body)
 
     def account_action(self, body):
         return self.accounts.handle(body)
@@ -147,7 +155,7 @@ class Downloads(Features, Shares):
                     mark = None
                 if mark:
                     self.originals[task.id] = (task.filepath, mark)
-            if task.status != self.core.MERGING:
+            if task.status != self.core.MERGING and not task.burn_pending:
                 self.originals.pop(task.id, None)
             if self.task_status.get(task.id) == task.status:
                 return
@@ -541,9 +549,17 @@ class Downloads(Features, Shares):
             fps = body.get('fps', self.settings.danmaku_fps) if burn else 0
             if fps not in (0, 60, 120):
                 raise InputError('请选择原帧率、60 帧或 120 帧')
+            device = body.get('device', 'local') if burn else 'local'
+            encoder = body.get('encoder', 'auto') if burn else 'auto'
+            from .nodes import ENCODERS
+            if (not isinstance(device, str) or not isinstance(encoder, str)
+                    or encoder not in ENCODERS | {'auto'}
+                    or (device not in ('auto', 'local') and device not in self.nodes.devices)):
+                raise InputError('设备或编码器不可用')
             keep = bool(body.get('keep', self.settings.keep_original) or option.pinned_codec)
             pick = tuple(sorted(set(body['pick']))) if body.get('pick') else None
             duplicate = next((task for task in self.manager.tasks if task.status in self.store.UNFINISHED
+                              and (task.burn_device, task.burn_encoder) == (device, encoder)
                               and (task.danmaku_area or 0) == area
                               and (not area or (task.burn_danmaku, task.danmaku_fps) == (burn, fps))
                               and task.section == section and task.precise == precise and task.pick == pick
@@ -556,6 +572,7 @@ class Downloads(Features, Shares):
             task.section, task.precise, task.pick = section, precise, pick
             task.save_subs = self.settings.save_subs
             task.overwrite = bool(body.get('overwrite'))
+            task.burn_device, task.burn_encoder = device, encoder
             task.save_danmaku = area != 0
             task.danmaku_area = area or None
             task.burn_danmaku, task.danmaku_fps, task.keep_original = burn, fps, keep
@@ -610,6 +627,7 @@ class Downloads(Features, Shares):
                 if 'stop' in job:
                     job['stop'].set()
             self.workers.shutdown(cancel_futures=True)
+            self.nodes.closed = True
             self.manager.shutdown()
             self.parser.pool.shutdown(cancel_futures=True)
             self.parser.slow.shutdown(cancel_futures=True)
@@ -623,6 +641,7 @@ class Handler(BaseHTTPRequestHandler):
     server_version = f'{APP_NAME}/{APP_VERSION}'
     timeout = 5  # Bound idle sockets while the server waits for request handlers to exit.
     post_routes = {
+        '/api/nodes': 'node_action',
         '/api/accounts': 'account_action',
         '/api/thumbnail': 'thumbnail',
         '/api/preferences': 'preferences',
@@ -750,7 +769,28 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.respond(404, {'error': '页面不存在'})
 
+    def node_rpc(self):
+        from .node_wire import LIMIT
+        try:
+            lengths = self.headers.get_all('Content-Length', [])
+            keys = self.headers.get_all('X-Node', [])
+            if (not self.authorized() or 'Origin' in self.headers or 'Transfer-Encoding' in self.headers
+                    or len(lengths) != 1 or len(keys) != 1 or not 32 < int(lengths[0]) <= LIMIT
+                    or self.headers.get_all('Content-Type') != ['application/octet-stream']):
+                raise ValueError()
+            packet = self.rfile.read(int(lengths[0]))
+            if len(packet) != int(lengths[0]):
+                raise ValueError()
+            result = self.server.downloads.nodes.packet(keys[0], packet)
+        except (AttributeError, ValueError, TypeError, KeyError, IndexError, RecursionError, OSError):
+            self.respond(403, {'error': '节点请求无效'})
+            return
+        self.respond(200, result, 'application/octet-stream')
+
     def do_POST(self):
+        if self.path == '/node/v1':
+            self.node_rpc()
+            return
         if not self.authorized(mutation=True):
             self.respond(403, {'error': '仅接受同源 Web 界面的请求'})
             return

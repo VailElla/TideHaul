@@ -1,0 +1,268 @@
+"""Server-side danmaku dispatcher. A pair key grants only a single leased job at a time."""
+import json
+import math
+import platform
+import secrets
+import threading
+import time
+from contextlib import ExitStack
+from pathlib import Path
+
+from app import danmaku, danmaku_encoders
+from . import files
+from .node_wire import CHUNK, seal, unseal, store
+
+LEASE = 20
+ENCODERS = {'libx264', 'h264_vaapi', 'h264_qsv', 'h264_nvenc', 'h264_amf', 'h264_videotoolbox'}
+
+
+def ranking(nodes, target, encoder, frames, size):
+    """Estimate seconds from comparable 720p frames and both directions of network IO."""
+    scores = []
+    for node in nodes:
+        if not node['online'] or target not in ('auto', node['id']):
+            continue
+        for name, speed in node['speeds'].items():
+            if encoder not in ('auto', name):
+                continue
+            last = node.get('last', {}).get(name, {})
+            encode = frames / last.get('speed', speed)
+            transfer = 0
+            if node['id'] != 'local':
+                rate = last.get('rate', node['rate'])
+                transfer = size * (1 + last.get('ratio', 1)) / rate
+            scores.append((encode + transfer, node['id'], name, transfer))
+    return sorted(scores)
+
+
+class Nodes:
+    def __init__(self, data, root, ffmpeg):
+        self.file = Path(data) / 'nodes.json'
+        self.root, self.ffmpeg = root, ffmpeg
+        self.lock = threading.RLock()
+        self.devices = json.loads(self.file.read_text(encoding='utf-8')) if self.file.exists() else {}
+        self.code, self.expires = '', 0
+        self.seen, self.active, self.replays = {}, {}, {}
+        self.local = None
+        self.probing = threading.Lock()
+        self.closed = False
+
+    def probe(self):
+        with self.probing:
+            if self.local is None:
+                self.local = danmaku_encoders.probe(self.ffmpeg) if self.ffmpeg else {}
+
+    def list(self):
+        with self.lock:
+            result = []
+            for key, entry in [('local', {'name': '本机 · Web 主机', 'system': platform.system()}), *self.devices.items()]:
+                seen = self.seen.get(key, {})
+                local = key == 'local'
+                result.append(dict(id=key, name=entry['name'], system=entry['system'], busy=key in self.active,
+                                   online=local or time.monotonic() - seen.get('time', -LEASE) < LEASE,
+                                   speeds=(self.local or {}) if local else seen.get('speeds', {}),
+                                   rate=seen.get('rate', 0), last=seen.get('last', {})))
+            return result
+
+    def manage(self, body):
+        action = body.get('action')
+        if action == 'list':
+            if self.local is None and not self.probing.locked():
+                threading.Thread(target=self.probe, daemon=True).start()
+            return {'nodes': self.list(), 'probing': self.local is None}
+        with self.lock:
+            if action == 'pair':
+                self.code, self.expires = secrets.token_urlsafe(24), time.monotonic() + 180
+                return {'code': self.code}
+            if action == 'revoke' and body['id'] in self.devices:
+                key = body['id']
+                updated = dict(self.devices)
+                del updated[key]
+                store(self.file, updated)
+                self.devices = updated
+                self.seen.pop(key, None)
+                if key in self.active:
+                    self.active[key]['failure'] = '节点已解除配对'
+                return {}
+        raise ValueError('无效的节点操作')
+
+    def packet(self, key, packet):
+        with self.lock:
+            secret = self.code if key == 'pair' else self.devices[key]['key']
+            if not secret or (key == 'pair' and time.monotonic() >= self.expires):
+                raise ValueError('expired')
+            meta, data = unseal(secret, b'request:' + key.encode('ascii'), packet)
+            now = time.time()
+            if type(meta['ts']) is not int or abs(now - meta['ts']) > 300:
+                raise ValueError('clock')
+            nonce = packet[:16]
+            if nonce in self.replays:
+                raise ValueError('replay')
+            self.replays[nonce] = now
+            while self.replays and now - next(iter(self.replays.values())) > 601:
+                del self.replays[next(iter(self.replays))]
+            reply, output = self._request(key, meta, data)
+            return seal(secret, b'reply:' + nonce, reply, output)
+
+    def _request(self, key, meta, data):
+        action = meta['action']
+        if key == 'pair':
+            name = meta['name'].strip()
+            if action != 'pair' or not name.isprintable() or not 1 <= len(name) <= 40:
+                raise ValueError('invalid name')
+            node, secret = secrets.token_hex(12), secrets.token_urlsafe(32)
+            system = meta['system'] if meta['system'] in ('Darwin', 'Linux', 'Windows') else 'Other'
+            updated = {**self.devices, node: dict(name=name, system=system, key=secret)}
+            store(self.file, updated)
+            self.devices = updated
+            self.code = ''
+            return {'id': node, 'key': secret}, b''
+        if action == 'ping':
+            return {}, data
+        seen = self.seen.setdefault(key, {})
+        job = self.active.get(key)
+        if action == 'poll':
+            speeds = {k: v for k, v in meta['speeds'].items() if k in ENCODERS and 0 < v < 100000}
+            if not 0 < meta['rate'] < 10**12:
+                raise ValueError('invalid rate')
+            seen.update(time=time.monotonic(), speeds=speeds, rate=meta['rate'])
+            if job and job['ready'] and not job['claimed']:
+                job['claimed'] = True
+                job['start'] = time.monotonic()
+                return job['spec'], b''
+            return {}, b''
+        if not job or not job['ready'] or not job['claimed'] or job['spec']['job'] != meta['job'] or job['done'] or job.get('failure'):
+            return {'stop': True}, b''
+        seen['time'] = job['heartbeat'] = now = time.monotonic()
+        if action == 'failed':
+            job['failure'] = '节点执行失败，请检查编码器或重试'
+        elif action == 'get':
+            index = meta['index']
+            if index not in (0, 1) or job['index'] != index:
+                raise ValueError('invalid stream')
+            source, size = job['inputs'][index]
+            if source.tell() != meta['offset']:
+                raise ValueError('invalid offset')
+            payload = source.read(min(CHUNK, size - source.tell()))
+            if not payload:
+                raise ValueError('short read')
+            job['stage'] = f'发送{("原片", "弹幕")[index]} {source.tell()/size:.0%}'
+            if source.tell() == size:
+                job['index'] += 1
+                if index == 1:
+                    job['sent'] = now
+            return {}, payload
+        elif action == 'progress' and job['index'] == 2:
+            job['stage'] = f"烧录 {max(0, min(meta['progress'], 1)):.0%}"
+        elif action == 'put' and job['index'] == 2:
+            out = job['output']
+            size = job.setdefault('size', meta['size'])
+            if (not data or out.tell() != meta['offset'] or not out.tell() + len(data) <= size <= job['limit']
+                    or size != meta['size']):
+                raise ValueError('invalid result')
+            job.setdefault('encoded', now)
+            out.write(data)
+            job['stage'] = f'回传 {out.tell()/size:.0%}'
+        elif action == 'done' and job.get('size') == job['output'].tell():
+            job['done'] = True
+            job['returned'] = now
+        else:
+            raise ValueError('invalid action')
+        return {}, b''
+
+    def _remote(self, key, job, video, ass, out, marks, progress, stop):
+        with ExitStack() as stack:
+            job['inputs'] = [stack.enter_context(files.open_file(self.root, path, mark))
+                             for path, mark in zip((video, ass), marks)]
+            job['output'] = stack.enter_context(open(out, 'xb'))
+            job['spec']['sizes'] = [n for _, n in job['inputs']]
+            with self.lock:
+                job['heartbeat'] = time.monotonic()
+                job['ready'] = True
+            try:
+                while True:
+                    if stop() or self.closed:
+                        raise InterruptedError()
+                    with self.lock:
+                        if job.get('failure'):
+                            raise RuntimeError(job['failure'])
+                        if job['done']:
+                            break
+                        if time.monotonic() - job['heartbeat'] > LEASE:
+                            raise RuntimeError('节点已断开，原片已保留，请在节点恢复后重试')
+                        stage = job['stage']
+                    progress(stage)
+                    time.sleep(.2)
+            finally:
+                with self.lock:
+                    job['ready'] = False
+        return job['sent'] - job['start'] + job['returned'] - job['encoded']
+
+    def check_inputs(self, task):
+        pending = task.burn_pending
+        marks = [files.fingerprint(files.inspect_file(self.root, pending[name])) for name in ('video', 'ass')]
+        if pending.setdefault('marks', marks) != marks:
+            raise ValueError('原片或弹幕已更改，不能继续处理')
+
+    def render(self, task, ass, out, fps, update):
+        target, encoder = task.burn_device, task.burn_encoder
+        video = task.filepath
+        self.check_inputs(task)
+        marks = task.burn_pending['marks']
+        width, height, rate, duration, _, _ = danmaku_encoders.media(self.ffmpeg, video)
+        if not math.isfinite(duration) or duration <= 0 or not 0 < rate < 1000:
+            raise ValueError('原片时长或帧率不可用')
+        size = Path(video).stat().st_size
+        frames = duration * (fps or rate) * width * height / (1280 * 720)
+        if target in ('auto', 'local'):
+            self.probe()
+        job = dict(index=0, done=False, ready=False, claimed=False, stage='等待节点接收',
+                   limit=int(32_000_000 + size + duration * 4_000_000))
+        def stop():
+            return self.closed or bool(task._stop)
+        while not stop():
+            with self.lock:
+                nodes = self.list()
+                scores = ranking(nodes, target, encoder, frames, size)
+                if not scores:
+                    raise RuntimeError('所选节点离线或编码器不可用，未切换设备')
+                free = next((item for item in scores if item[1] not in self.active), None)
+                if free:
+                    estimate, key, actual, transfer = free
+                    self.active[key] = job
+                    break
+            update('等待所选设备空闲')
+            time.sleep(.3)
+        else:
+            raise InterruptedError()
+        try:
+            label = next(n['name'] for n in nodes if n['id'] == key) + ' · ' + actual
+            def progress(text):
+                update(f'{label} · {text} · 预计共 {estimate:.1f}s（传输 {transfer:.1f}s）')
+            start = time.monotonic()
+            if key == 'local':
+                progress('开始烧录')
+                danmaku.burn(self.ffmpeg, video, ass, out, fps=fps, duration=duration, encoder=actual,
+                             on_progress=lambda f: progress(f'烧录 {f:.0%}'), should_stop=stop)
+                io = 0
+            else:
+                job['spec'] = dict(job=secrets.token_hex(16), duration=duration, fps=fps, encoder=actual)
+                io = self._remote(key, job, video, ass, out, marks, progress, stop)
+            w, h, r, length, codec, fmt = danmaku_encoders.media(self.ffmpeg, out)
+            if ((width, height) != (w, h) or 'mp4' not in fmt or codec != 'h264' or not math.isfinite(length)
+                    or abs(length - duration) > max(1, duration * .01) or (fps and abs(r - fps) > 1)):
+                raise RuntimeError('弹幕版格式、帧率或时长校验失败')
+            if stop():
+                raise InterruptedError()
+            if marks != [files.fingerprint(files.inspect_file(self.root, p)) for p in (video, ass)]:
+                raise ValueError('原片或弹幕已更改')
+            total = time.monotonic() - start
+            result = Path(out).stat().st_size
+            record = dict(total=round(total, 2), transfer=round(io, 2), ratio=result/size,
+                          speed=frames/max(.001, total-io), rate=(size+result)/max(.001, io))
+            with self.lock:
+                self.seen.setdefault(key, {}).setdefault('last', {})[actual] = record
+            task.note = f'{label} · 总用时 {total:.1f}s（含双向传输 {io:.1f}s）'
+        finally:
+            with self.lock:
+                self.active.pop(key, None)
