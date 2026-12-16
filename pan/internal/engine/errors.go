@@ -12,7 +12,11 @@ var (
 	// ErrNoRange 表示服务器不支持分段下载，引擎会自动降级为单连接。
 	ErrNoRange      = errors.New("服务器不支持分段下载")
 	errStall        = errors.New("连接长时间收不到数据")
+	errTaken        = errors.New("剩下的部分已经交给别的连接")
 	errPrematureEOF = errors.New("连接提前断开")
+	// errSlowCut：这条连接先快后慢（被服务器限速了），主动断开重连；errSlowRenew：重连后也快不起来，换个下载地址再连
+	errSlowCut   = errors.New("连接被限速，重新连接")
+	errSlowRenew = errors.New("重新连接后仍被限速，换下载地址")
 )
 
 // HTTPError 表示服务器返回了非预期的状态码。
@@ -82,16 +86,24 @@ func IsPermanent(err error) bool {
 type errKind int
 
 const (
-	kindRetry    errKind = iota // 网络抖动等，稍后重试
-	kindThrottle                // 服务器限流/繁忙，等久一点再试
-	kindRefresh                 // 下载地址失效，需要重新获取
-	kindNoRange                 // 服务器不支持分段
-	kindFatal                   // 直接失败
+	kindRetry     errKind = iota // 网络抖动等，稍后重试
+	kindThrottle                 // 服务器限流/繁忙，等久一点再试
+	kindRefresh                  // 下载地址失效，需要重新获取
+	kindNoRange                  // 服务器不支持分段
+	kindFatal                    // 直接失败
+	kindSlowCut                  // 先快后慢：马上重连（不算失败）
+	kindSlowRenew                // 重连也没用：换个下载地址再连
 )
 
 func classify(err error) errKind {
 	if errors.Is(err, ErrNoRange) {
 		return kindNoRange
+	}
+	if errors.Is(err, errSlowCut) {
+		return kindSlowCut
+	}
+	if errors.Is(err, errSlowRenew) {
+		return kindSlowRenew
 	}
 	if IsPermanent(err) || errors.Is(err, context.Canceled) {
 		return kindFatal

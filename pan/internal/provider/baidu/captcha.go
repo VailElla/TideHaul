@@ -37,7 +37,9 @@ func verifyPassword(ctx context.Context, c *http.Client, do jsonRequest, surl, p
 			return "", err
 		}
 		switch v.Errno {
-		case -12, -62, -63:
+		case -12: // 提取码格式不对（例如位数不对）；4 位但不对是 -9。以前当成要验证码，会一直弹验证码、怎么填都不过
+			return "", &share.PasswordError{Label: "提取码", Wrong: true}
+		case -62, -63:
 			if attempt >= 3 {
 				return "", engine.Permanent(errors.New("百度验证码连续验证失败，请重新解析或重试任务"))
 			}
@@ -61,10 +63,18 @@ func verifyPassword(ctx context.Context, c *http.Client, do jsonRequest, surl, p
 	}
 }
 
+// requestCaptcha 取一张验证码图让用户填；用户说看不清就换一张，不算答错。
 func requestCaptcha(ctx context.Context, c *http.Client, do jsonRequest, product, referer string, attempt int) (string, string, error) {
-	if err := engine.RequireCaptchaHandler(ctx); err != nil {
-		return "", "", err
+	for range 20 {
+		code, token, err := askCaptcha(ctx, c, do, product, referer, attempt)
+		if !errors.Is(err, engine.ErrCaptchaRefresh) {
+			return code, token, err
+		}
 	}
+	return "", "", engine.Permanent(errors.New("验证码换得太多了，请过一会儿再试"))
+}
+
+func askCaptcha(ctx context.Context, c *http.Client, do jsonRequest, product, referer string, attempt int) (string, string, error) {
 	var v struct {
 		Errno int    `json:"errno"`
 		Token string `json:"vcode_str"`

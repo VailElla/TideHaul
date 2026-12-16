@@ -10,7 +10,9 @@ NAME = 'Telegram'
 KINDS = ('video', 'audio', 'voice', 'round', 'file')
 KIND_NAMES = {'post': '这条消息', 'video': '视频', 'audio': '音频', 'voice': '语音', 'round': '视频消息', 'file': '文件'}
 KIND_ICONS = {'video': 'film', 'audio': 'music', 'voice': 'mic', 'round': 'film', 'file': 'file_text'}
-PEER_KINDS = {'channel': '频道', 'group': '群组', 'chat': '群组'}
+PEER_KINDS = {'channel': '频道', 'group': '群组', 'chat': '群组', 'bot': '机器人', 'saved': 'Saved Messages'}
+PRIVATE_KINDS = ('bot', 'saved')       # 和机器人的私聊、自己的收藏夹：里面的消息没有链接
+SAVED_URL = 'tg://saved'               # 收藏夹（本软件自己定的写法，Telegram 没有收藏夹的链接）
 SCAN_BATCH = 100
 
 # t.me 链接（和 pan/internal/provider/telegram/link.go 一致）：这些链接交给 Telegram 部分，不交给视频解析
@@ -18,13 +20,14 @@ _HOST = r'(?:https?://)?(?:www\.)?(?:t|telegram)\.(?:me|dog)/'
 _RESERVED = ('addstickers|addemoji|addtheme|addlist|share|proxy|socks|login|iv|setlanguage|bg|confirmphone|invoice|m|'
              'boost|giftcode|contact|nft|auth|web|k|a|z|dl|apps|blog|faq|privacy|tos|api|addstickerset|stickers|emoji')
 _TG_URL_RE = re.compile(rf'^{_HOST}(?!(?:{_RESERVED})(?:[/?#]|$))[A-Za-z0-9_+]', re.I)
-_TG_TEXT_RE = re.compile(rf'{_HOST}[A-Za-z0-9_+]|tg://(?:resolve|privatepost|join)\?', re.I)
+_TG_TEXT_RE = re.compile(rf'{_HOST}[A-Za-z0-9_+]|tg://(?:resolve|privatepost|join)\?|{SAVED_URL}\b', re.I)
 
 MY_TELEGRAM = 'https://my.telegram.org/apps'
 
 
 def is_tg_url(url):
-    return bool(_TG_URL_RE.match((url or '').strip()))
+    url = (url or '').strip()
+    return url == SAVED_URL or bool(_TG_URL_RE.match(url))
 
 
 def has_tg_link(text):
@@ -33,13 +36,21 @@ def has_tg_link(text):
 
 def link_key(link):
     """同一个频道里同一条消息（或整个频道）只开一张卡片。"""
-    if link.get('username'):
+    if link.get('saved') or link.get('url') == SAVED_URL:
+        base = 'saved'
+    elif link.get('username'):
         base = 'u:' + link['username'].lower()
     elif link.get('channel'):
         base = f'c:{link["channel"]}'
     else:
         base = 'i:' + (link.get('invite') or link.get('url', ''))
     return f'{base}/{link.get("post") or 0}'
+
+
+def peer_label(kind, username=''):
+    """对话的类型：「频道」「私有群组」「机器人」……没有用户名的频道、群组是私有的。"""
+    name = PEER_KINDS.get(kind, '频道')
+    return name if username or kind in PRIVATE_KINDS else '私有' + name
 
 
 def system_proxy():

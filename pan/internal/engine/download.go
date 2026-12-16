@@ -27,7 +27,7 @@ type Options struct {
 	Limiter      *RateLimiter  // 全局限速，可为 nil
 	Counter      *atomic.Int64 // 收到的字节数（测速用），可为 nil
 	MaxRetries   int           // 单条连接连续失败多少次后放弃，默认 8
-	StallTimeout time.Duration // 多久收不到数据算卡死，默认 30 秒
+	StallTimeout time.Duration // 多久收不到数据算卡死，默认 30 秒（正在下着突然没动静的等得更短，见 stallAfter）
 }
 
 const unknownEnd = math.MaxInt64
@@ -61,23 +61,139 @@ type Download struct {
 
 	runStart           time.Time // 本次 Run 开始时间（判断慢连接用）
 	runStartDownloaded int64
+
+	stallWait atomic.Int64 // 正在下着突然没动静时等多久（Duration）：重连有用就越来越短，见 stallAfter
+
+	slowCutAt atomic.Int64 // 上次因为「先快后慢」断开重连的时间（UnixNano）：整个下载两次重连至少隔 slowCutGap
+	renewAt   atomic.Int64 // 上次因为重连没用而换下载地址的时间（UnixNano）
+}
+
+// 「先快后慢」检测（Source.ReconnectSlow）。测试里会改小。
+var (
+	slowWindow     = time.Second      // 每隔多久算一次这条连接的速度
+	slowMinPeak    = float64(1 << 20) // 峰值到过 1 MB/s 才算「先快」
+	slowMaxRate    = float64(1 << 20) // 掉到 1 MB/s 以下、
+	slowRatio      = 0.25             // 而且不到峰值的 1/4，
+	slowSpan       = 2                // 连续 2 次（约 2 秒）才算被限速
+	slowCutGap     = time.Second      // 整个下载两次断开重连至少隔这么久
+	slowRenewAfter = 3 * time.Second  // 重连后这么久还没快起来：换下载地址
+	slowRenewGap   = time.Minute      // 换下载地址至少隔这么久
+)
+
+// slowWatch 看一条连接是不是「先快后慢」。afterCut：这条连接是刚因为限速断开后重连的
+type slowWatch struct {
+	d        *Download
+	start    time.Time
+	winStart time.Time
+	winBytes int64
+	peak     float64
+	slow     int
+	afterCut bool
+}
+
+func (d *Download) newSlowWatch(src *Source, afterCut bool) *slowWatch {
+	if !src.ReconnectSlow || (d.opts.Limiter != nil && d.opts.Limiter.Rate() > 0) {
+		return nil // 用户自己限了速：慢是正常的
+	}
+	now := time.Now()
+	return &slowWatch{d: d, start: now, winStart: now, afterCut: afterCut}
+}
+
+// add 记下收到的 n 字节，返回要不要断开（errSlowCut / errSlowRenew），不用断开时返回 nil
+func (w *slowWatch) add(n int) error {
+	now := time.Now()
+	w.winBytes += int64(n)
+	el := now.Sub(w.winStart)
+	if el < slowWindow {
+		return nil
+	}
+	rate := float64(w.winBytes) / el.Seconds()
+	w.winBytes, w.winStart = 0, now
+	if rate > w.peak {
+		w.peak = rate
+	}
+	if w.peak >= slowMinPeak && rate < slowMaxRate && rate < w.peak*slowRatio {
+		w.slow++
+	} else {
+		w.slow = 0
+	}
+	if w.slow >= slowSpan {
+		last := w.d.slowCutAt.Load()
+		if now.UnixNano()-last >= int64(slowCutGap) && w.d.slowCutAt.CompareAndSwap(last, now.UnixNano()) {
+			return errSlowCut
+		}
+		return nil
+	}
+	// 刚重连过，过了一会儿还是没快起来：可能是按下载地址限速的，换个地址（隔一阵才换一次）
+	if w.afterCut && w.peak < slowMinPeak && now.Sub(w.start) >= slowRenewAfter {
+		w.afterCut = false
+		last := w.d.renewAt.Load()
+		if now.UnixNano()-last >= int64(slowRenewGap) && w.d.renewAt.CompareAndSwap(last, now.UnixNano()) {
+			return errSlowRenew
+		}
+	}
+	return nil
+}
+
+// 跨国线路、手机网络上常见：每条连接放一点数据就再也不动了，重新连又能放一点。死等 StallTimeout 的话大部分时间都在干等。
+// 测试里会改小。
+var (
+	stallFirst = 15 * time.Second // 正在下着突然没动静：第一次等这么久就重连
+	stallMin   = 4 * time.Second  // 重连以后又有数据了，说明重连有用：下次等一半，最短这么久
+)
+
+// stallAfter 返回一条已经收到过数据的连接，多久没动静算卡死。
+// 一整块一整块交数据的来源（Open，如 Telegram）自己排队、自己管超时，两块之间隔多久都正常，这里只兜底。
+func (d *Download) stallAfter(src *Source) time.Duration {
+	if src.Open != nil {
+		return 10 * d.opts.StallTimeout
+	}
+	if w := time.Duration(d.stallWait.Load()); w > 0 {
+		return w
+	}
+	return min(stallFirst, d.opts.StallTimeout)
+}
+
+// stalled 在一条连接卡死以后调整下次等多久。got：这条连接卡住之前收到过数据。
+func (d *Download) stalled(src *Source, got bool) {
+	if src.Open != nil {
+		return
+	}
+	w := d.stallAfter(src)
+	if got {
+		w = max(min(stallMin, d.opts.StallTimeout), w/2)
+	} else {
+		w = min(d.opts.StallTimeout, w*2) // 连上了但一点数据都没有：不是线路掐断，别急着重连
+	}
+	d.stallWait.Store(int64(w))
 }
 
 // 收尾接管：一条连接下载超过 stealMinAge 后，如果明显比平均慢（或一段时间没数据），
-// 空闲连接会把它剩下的部分整个接过来。
+// 空闲连接会把它剩下的部分整个接过来。测试里会改小。
+var (
+	stealMinAge = 3 * time.Second
+	stealIdle   = 2 * time.Second
+	idleWait    = 250 * time.Millisecond
+	flushEvery  = time.Second // 收得慢时，缓冲区没满也至少隔这么久写一次盘：进度走得平稳，软件突然被关掉也少丢一点
+)
+
 const (
-	stealMinAge   = 3 * time.Second
-	stealIdle     = 2 * time.Second
-	stealMinBytes = 64 * 1024
-	idleWait      = 250 * time.Millisecond
+	stealMinBytes = 64 * 1024 // 只是慢、没有停的连接，剩得比这还少就不接管了
+	maxPatience   = 4
 )
 
 type segment struct {
 	start, end, done int64
-	// writing 是正在写盘的数据的结束位置（已从网络读到、还没算进 done）。
-	// 拆分时必须从这里之后劈，否则会和正在写的数据重叠、重复下载。
+	// writing 是已经收到的数据的结束位置（在那条连接的缓冲区里或正在写盘，还没算进 done）。
+	// 拆分、接管时必须从这里之后劈：前面的已经有了。以前接管时不算缓冲区里的，等于把它们扔了重下，
+	// 线路差（每条连接放一点数据就不动）的时候几条连接轮流接管、轮流扔，卡在 99% 永远下不完。
 	writing int64
 	busy    bool
+	// patience 是这一段连着几次「换了连接也没用」（新连接一点数据没收到，或者还是慢）：每多一次，
+	// 下次判断「太慢」前多等一倍时间，免得没完没了地换。收到过数据、后来不动了的不算：换连接是有用的
+	patience int
+	// wake 叫醒负责这一段的连接：剩下的已经交给别的连接，不用再等数据了（不然要等到它自己超时，下载才算完成）
+	wake func()
 
 	fetchStart time.Time    // 当前这条连接开始下载这一段的时间
 	recv       atomic.Int64 // 当前连接收到的字节数
@@ -276,8 +392,9 @@ func (d *Download) prepare(size int64, ranges bool) error {
 	if err != nil {
 		return Permanent(fmt.Errorf("无法创建文件：%w", err))
 	}
+	front := false
 	if !resumable && size > 0 {
-		_ = setSparse(f) // 不支持稀疏文件的文件系统（如 U 盘 exFAT）忽略即可
+		front = setSparse(f) != nil // U 盘、移动硬盘常用的 exFAT 不支持稀疏文件
 		if err := f.Truncate(size); err != nil {
 			f.Close()
 			return Permanent(fmt.Errorf("磁盘空间不足或无法分配：%w", err))
@@ -289,13 +406,15 @@ func (d *Download) prepare(size int64, ranges bool) error {
 
 	if !d.started {
 		d.started = true
-		d.segs = initialSegments(size, d.ranges, d.opts.Conns, d.opts.MinSplit)
+		d.segs = initialSegments(size, d.ranges, d.opts.Conns, d.opts.MinSplit, front)
 	}
 	d.downloaded.Store(d.countDownloaded())
 	return nil
 }
 
-func initialSegments(size int64, ranges bool, conns int, minSplit int64) []*segment {
+// initialSegments 按连接数把文件平均分成几段。front：磁盘不支持稀疏文件，往后面写之前系统要把中间全填上零
+// （几十 GB 的文件一开始要干等几分钟），这时切成小段、从前往后领；最多 512 段，因为进度要经常存盘。
+func initialSegments(size int64, ranges bool, conns int, minSplit int64, front bool) []*segment {
 	if size < 0 {
 		return []*segment{{start: 0, end: unknownEnd}}
 	}
@@ -310,6 +429,9 @@ func initialSegments(size int64, ranges bool, conns int, minSplit int64) []*segm
 		}
 		if n < 1 {
 			n = 1
+		}
+		if front {
+			n = max(n, int(size/max(16<<20, size/512)))
 		}
 	}
 	part := size / int64(n)
@@ -392,6 +514,7 @@ func (d *Download) runWorkers(ctx context.Context) error {
 func (d *Download) worker(ctx context.Context, n int) error {
 	buf := make([]byte, d.opts.BufSize)
 	fails := 0
+	afterCut := false
 	for {
 		seg, wait := d.claim(n)
 		if seg == nil {
@@ -408,8 +531,15 @@ func (d *Download) worker(ctx context.Context, n int) error {
 			}
 			continue
 		}
-		progressed, gen, err := d.fetch(ctx, seg, buf)
+		progressed, gen, err := d.fetch(ctx, seg, buf, afterCut)
 		d.release(seg)
+		if errors.Is(err, errStall) {
+			d.mu.Lock()
+			src := d.src
+			d.mu.Unlock()
+			d.stalled(src, progressed)
+		}
+		afterCut = false
 		if err == nil {
 			fails = 0
 			continue
@@ -417,11 +547,21 @@ func (d *Download) worker(ctx context.Context, n int) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		kind := classify(err)
+		switch kind {
+		case kindSlowCut: // 被限速了：马上重连，不算失败
+			afterCut = true
+			continue
+		case kindSlowRenew: // 重连也没用：换个下载地址
+			if rerr := d.renew(ctx, gen); rerr != nil {
+				return rerr
+			}
+			continue
+		}
 		if progressed {
 			fails = 0
 		}
 		fails++
-		kind := classify(err)
 		if kind == kindFatal {
 			return err
 		}
@@ -503,10 +643,20 @@ func (d *Download) claim(conns int) (seg *segment, wait bool) {
 			return ns, false
 		}
 	}
-	if s := d.stragglerLocked(conns); s != nil {
+	// 一整块一整块交数据的（Open，如 Telegram）不接管：它可能在排队，也可能正收到一半，换条连接只会从头再来
+	if d.src.Open != nil {
+		return nil, true
+	}
+	if s, stopped := d.stragglerLocked(conns); s != nil {
 		cur := s.end - s.splittable()
 		ns := &segment{start: cur, end: s.end, busy: true}
-		s.end = cur // 慢连接写完手头这一块就停
+		if !stopped || s.recv.Load() == 0 {
+			ns.patience = s.patience + 1
+		}
+		s.end = cur // 慢连接把已经收到的写完就停
+		if s.wake != nil {
+			s.wake()
+		}
 		d.segs = append(d.segs, ns)
 		return ns, false
 	}
@@ -515,34 +665,35 @@ func (d *Download) claim(conns int) (seg *segment, wait bool) {
 
 // stragglerLocked 找出拖后腿的连接：已经下了 stealMinAge 以上，
 // 并且速度不到平均每条连接的 1/4，或者已经 stealIdle 没收到数据。
-func (d *Download) stragglerLocked(conns int) *segment {
+// stopped 表示它是没数据了，不只是慢。
+func (d *Download) stragglerLocked(conns int) (worst *segment, stopped bool) {
 	now := time.Now()
 	elapsed := now.Sub(d.runStart).Seconds()
 	if elapsed <= 0 || conns <= 0 {
-		return nil
+		return nil, false
 	}
 	avgPerConn := float64(d.downloaded.Load()-d.runStartDownloaded) / elapsed / float64(conns)
 	// 开了限速时连接会主动等待，“一阵子没数据”不能说明连接有问题
 	checkIdle := d.opts.Limiter == nil || d.opts.Limiter.Rate() == 0
-	var worst *segment
 	var worstSpeed float64
 	for _, s := range d.segs {
-		if !s.busy || s.fetchStart.IsZero() || s.splittable() < stealMinBytes {
+		if !s.busy || s.fetchStart.IsZero() || s.splittable() <= 0 {
 			continue
 		}
+		more := min(s.patience, maxPatience)
 		age := now.Sub(s.fetchStart)
-		if age < stealMinAge {
+		if age < stealMinAge<<more {
 			continue
 		}
 		speed := float64(s.recv.Load()) / age.Seconds()
-		idle := checkIdle && now.Sub(time.Unix(0, s.lastRecv.Load())) > stealIdle
-		if idle || speed < avgPerConn/4 {
+		idle := checkIdle && now.Sub(time.Unix(0, s.lastRecv.Load())) > stealIdle<<more
+		if idle || (speed < avgPerConn/4 && s.splittable() >= stealMinBytes) {
 			if worst == nil || speed < worstSpeed {
-				worst, worstSpeed = s, speed
+				worst, worstSpeed, stopped = s, speed, idle
 			}
 		}
 	}
-	return worst
+	return worst, stopped
 }
 
 func (d *Download) release(seg *segment) {
@@ -592,8 +743,38 @@ func (d *Download) refresh(ctx context.Context, gen int) error {
 	return nil
 }
 
+// renew 换一个下载地址（限速时用；地址本身没失效，所以不计入「反复失效」）。多条连接同时要换时只换一次。
+func (d *Download) renew(ctx context.Context, gen int) error {
+	d.refreshMu.Lock()
+	defer d.refreshMu.Unlock()
+	d.mu.Lock()
+	cur := d.srcGen
+	d.mu.Unlock()
+	if cur != gen {
+		return nil
+	}
+	src, err := d.getSource(ctx, true)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return nil // 换不了就接着用原来的地址
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if src.Size >= 0 && d.size >= 0 && src.Size != d.size {
+		return Permanent(errors.New("服务器上的文件已经变化，请删除任务后重新下载"))
+	}
+	d.src = src
+	d.srcGen++
+	return nil
+}
+
 // fetch 用一条连接下载 seg，直到这一段完成（段的结尾可能被其他连接劈走而提前结束）。
-func (d *Download) fetch(ctx context.Context, seg *segment, buf []byte) (progressed bool, gen int, err error) {
+// afterCut：这条连接是刚因为限速断开后重连的（见 slowWatch）
+func (d *Download) fetch(ctx context.Context, seg *segment, buf []byte, afterCut bool) (progressed bool, gen int, err error) {
+	rctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	d.mu.Lock()
 	src, ranges := d.src, d.ranges
 	gen = d.srcGen
@@ -603,6 +784,8 @@ func (d *Download) fetch(ctx context.Context, seg *segment, buf []byte) (progres
 		seg.done = 0
 	}
 	pos, end := seg.start+seg.done, seg.end
+	seg.writing = pos
+	seg.wake = func() { cancel(errTaken) }
 	whole := seg.start == 0 && (end == d.size || end == unknownEnd)
 	now := time.Now()
 	seg.fetchStart = now
@@ -613,9 +796,17 @@ func (d *Download) fetch(ctx context.Context, seg *segment, buf []byte) (progres
 		return false, gen, nil
 	}
 
-	rctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
-	stall := time.AfterFunc(d.opts.StallTimeout, func() { cancel(errStall) })
+	// 这一段剩下的部分已经被别的连接接走了：自己这份收齐了，出什么错都不算错
+	covered := func() bool {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return ctx.Err() == nil && pos >= seg.end
+	}
+	first := d.opts.StallTimeout
+	if src.Open != nil {
+		first = d.stallAfter(src)
+	}
+	stall := time.AfterFunc(first, func() { cancel(errStall) })
 	defer stall.Stop()
 
 	// 服务器限制单次请求大小时（如百度每次最多 4MB），这次请求只要一块，下完后由 worker 再发下一个请求
@@ -629,11 +820,17 @@ func (d *Download) fetch(ctx context.Context, seg *segment, buf []byte) (progres
 	if src.Open != nil {
 		body, err = src.Open(rctx, pos, min(end, limit))
 		if err != nil {
+			if covered() {
+				return false, gen, nil
+			}
 			return false, gen, wrapErr(ctx, rctx, err)
 		}
 	} else {
 		body, err = d.request(rctx, src, pos, end, limit, ranges, whole)
 		if err != nil {
+			if covered() {
+				return false, gen, nil
+			}
 			if rctx.Err() != nil {
 				return false, gen, wrapErr(ctx, rctx, err)
 			}
@@ -646,6 +843,7 @@ func (d *Download) fetch(ctx context.Context, seg *segment, buf []byte) (progres
 	if src.Decrypt != nil {
 		stream = src.Decrypt(pos)
 	}
+	watch := d.newSlowWatch(src, afterCut)
 	for {
 		d.mu.Lock()
 		end = min(seg.end, limit)
@@ -657,7 +855,7 @@ func (d *Download) fetch(ctx context.Context, seg *segment, buf []byte) (progres
 		if end-pos < want {
 			want = end - pos
 		}
-		n, rerr := d.fill(rctx, body, buf[:want], stall, seg, pos)
+		n, rerr := d.fill(rctx, src, body, buf[:want], stall, seg, pos, watch)
 		if n > 0 {
 			d.mu.Lock()
 			end = min(seg.end, limit) // 读的过程中这一段可能被别的连接劈走了一半
@@ -685,6 +883,9 @@ func (d *Download) fetch(ctx context.Context, seg *segment, buf []byte) (progres
 			}
 		}
 		if rerr != nil {
+			if covered() {
+				return progressed, gen, nil
+			}
 			if errors.Is(rerr, io.EOF) {
 				if end == unknownEnd { // 大小未知的流式下载：读到结尾就是完成
 					d.mu.Lock()
@@ -741,19 +942,36 @@ func (d *Download) request(ctx context.Context, src *Source, pos, end, limit int
 	return resp.Body, nil
 }
 
-// fill 尽量把 buf 读满（读到结尾、出错、或这一段已被别的连接接管到 pos+n 之前时提前返回）。
-func (d *Download) fill(ctx context.Context, r io.Reader, buf []byte, stall *time.Timer, seg *segment, pos int64) (int, error) {
+// fill 尽量把 buf 读满（读到结尾、出错、收了 flushEvery 还没满、或这一段已被别的连接接管到 pos+n 之前时提前返回）。
+func (d *Download) fill(ctx context.Context, src *Source, r io.Reader, buf []byte, stall *time.Timer, seg *segment, pos int64,
+	watch *slowWatch) (int, error) {
 	n := 0
+	start := time.Now()
 	for n < len(buf) {
 		k, err := r.Read(buf[n:])
+		now := time.Now()
 		if k > 0 {
 			n += k
 			seg.recv.Add(int64(k))
-			seg.lastRecv.Store(time.Now().UnixNano())
+			seg.lastRecv.Store(now.UnixNano())
 			if d.opts.Counter != nil {
 				d.opts.Counter.Add(int64(k))
 			}
-			// Charge every read, including the final block of each segment.
+			if watch != nil {
+				if cut := watch.add(k); cut != nil {
+					return n, cut // 已经读到的这 n 字节照常写盘，然后重连
+				}
+			}
+			d.mu.Lock()
+			seg.writing = pos + int64(n) // 登记已经收到哪了：拆分、接管从这里之后劈
+			end := seg.end
+			d.mu.Unlock()
+			if pos+int64(n) >= end {
+				if d.opts.Limiter != nil {
+					d.opts.Limiter.Take(k) // 不用等，但要算进限速里，别的连接会因此慢一点
+				}
+				return n, nil // 这一段的结尾已经到了（可能被拆分或接管），不用再读
+			}
 			if d.opts.Limiter != nil {
 				stall.Stop() // 限速等待不算卡死
 				werr := d.opts.Limiter.WaitN(ctx, k)
@@ -761,16 +979,13 @@ func (d *Download) fill(ctx context.Context, r io.Reader, buf []byte, stall *tim
 					return n, werr
 				}
 			}
-			d.mu.Lock()
-			end := seg.end
-			d.mu.Unlock()
-			if pos+int64(n) >= end {
-				return n, nil // 这一段的结尾已经到了（可能被拆分或接管），不用再读
-			}
-			stall.Reset(d.opts.StallTimeout)
+			stall.Reset(d.stallAfter(src))
 		}
 		if err != nil {
 			return n, err
+		}
+		if now.Sub(start) >= flushEvery {
+			return n, nil
 		}
 	}
 	return n, nil

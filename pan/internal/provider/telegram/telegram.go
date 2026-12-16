@@ -64,6 +64,9 @@ type Manager struct {
 
 	resolveMu sync.Mutex // 查用户名一个一个来（Telegram 对它限制得很严）
 
+	laneMu sync.Mutex
+	lanes  map[int]*lane // 数据中心 → 下载文件的通道
+
 	stop     chan struct{}
 	stopOnce sync.Once
 }

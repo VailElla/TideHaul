@@ -30,6 +30,11 @@ type Resolver interface {
 	Resolve(ctx context.Context, source json.RawMessage, refresh bool) (*engine.Source, error)
 }
 
+// SpeedLimiter 由自己下载数据的平台（engine.Source.Fetch，BT 种子）实现：引擎的限速器管不到它，限速要另外告诉它。
+type SpeedLimiter interface {
+	SetSpeedLimit(bytesPerSec int64) // 0 表示不限速
+}
+
 // Finisher 由需要善后的平台实现：任务完成或被删除后调用（例如删除临时转存到网盘里的文件）。
 // 没有需要清理的东西时应直接返回 nil。
 type Finisher interface {
@@ -70,6 +75,7 @@ type Task struct {
 	Downloaded  int64           `json:"downloaded"`
 	Status      Status          `json:"status"`
 	Error       string          `json:"error,omitempty"`
+	NeedLogin   bool            `json:"needLogin,omitempty"` // 失败是因为没登录或登录失效：界面给「登录」按钮，登录好了自动重试
 	Conns       int             `json:"conns,omitempty"`
 	Files       int             `json:"files,omitempty"` // 一个任务里有几个文件（BT 种子里勾选的那些）；0 表示就是一个文件
 	AutoRetries int             `json:"autoRetries,omitempty"`
@@ -93,9 +99,10 @@ type TaskView struct {
 	Status     Status `json:"status"`
 	Phase      string `json:"phase"` // 当前阶段的文字说明
 	Error      string `json:"error"`
-	Speed      int64  `json:"speed"` // 字节/秒
-	ETA        int64  `json:"eta"`   // 剩余秒数，-1 表示未知
-	Conns      int    `json:"conns"` // 正在传输的连接数
+	NeedLogin  bool   `json:"needLogin,omitempty"` // 失败是因为没登录或登录失效
+	Speed      int64  `json:"speed"`               // 字节/秒
+	ETA        int64  `json:"eta"`                 // 剩余秒数，-1 表示未知
+	Conns      int    `json:"conns"`               // 正在传输的连接数
 	CreatedAt  int64  `json:"createdAt"`
 	FinishedAt int64  `json:"finishedAt"`
 	RetryAt    int64  `json:"retryAt"`         // 自动重试的时间（毫秒时间戳），0 表示不会自动重试

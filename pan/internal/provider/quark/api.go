@@ -105,8 +105,11 @@ func freshCookies(ctx context.Context, client *http.Client, cookies map[string]s
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&r); err != nil {
 		return merged, memberInfo{}, fmt.Errorf("夸克会员信息无法识别")
 	}
-	if r.Code != 0 {
-		return merged, memberInfo{}, fmt.Errorf("夸克：%s（%d）", r.Message, r.Code)
+	if err := apiErr(&r, "查询会员信息"); err != nil { // 没登录时是登录失效
+		return merged, memberInfo{}, err
+	}
+	if resp.StatusCode != http.StatusOK || len(r.Data) == 0 { // 网关报错的 JSON 里没有 code，不能当成查到了
+		return merged, memberInfo{}, fmt.Errorf("夸克没有回答会员信息（HTTP %d）", resp.StatusCode)
 	}
 	var m memberInfo
 	_ = json.Unmarshal(r.Data, &m)

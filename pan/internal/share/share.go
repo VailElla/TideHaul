@@ -14,6 +14,7 @@ const (
 	Quark   = "quark"
 	Pan123  = "pan123"
 	Mega    = "mega"
+	PikPak  = "pikpak"
 	Direct  = "direct"
 	Torrent = "torrent" // 磁力链接 / BT 种子
 )
@@ -23,6 +24,7 @@ var providerNames = map[string]string{
 	Quark:   "夸克网盘",
 	Pan123:  "123云盘",
 	Mega:    "Mega",
+	PikPak:  "PikPak",
 	Direct:  "直链",
 	Torrent: "BT 种子",
 }

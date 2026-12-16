@@ -28,9 +28,14 @@ func (l *RateLimiter) SetRate(bytesPerSec int64) {
 	if bytesPerSec < 0 {
 		bytesPerSec = 0
 	}
+	now := time.Now()
+	if l.rate > 0 && bytesPerSec > 0 { // 只是调快慢：欠的账留着，不然每调一次就白送一截
+		l.tokens = min(0, l.tokens+now.Sub(l.last).Seconds()*l.rate)
+	} else {
+		l.tokens = 0
+	}
 	l.rate = float64(bytesPerSec)
-	l.tokens = 0
-	l.last = time.Now()
+	l.last = now
 }
 
 // Rate 返回当前限速值（字节/秒），0 表示不限速。
@@ -40,12 +45,12 @@ func (l *RateLimiter) Rate() int64 {
 	return int64(l.rate)
 }
 
-// WaitN 消耗 n 字节的额度，额度不够时等待。
-func (l *RateLimiter) WaitN(ctx context.Context, n int) error {
+// Take 记下用掉了 n 字节的额度，返回按限速应该等多久（不在这里等）。
+func (l *RateLimiter) Take(n int) time.Duration {
 	l.mu.Lock()
+	defer l.mu.Unlock()
 	if l.rate <= 0 {
-		l.mu.Unlock()
-		return nil
+		return 0
 	}
 	now := time.Now()
 	l.tokens += now.Sub(l.last).Seconds() * l.rate
@@ -58,11 +63,15 @@ func (l *RateLimiter) WaitN(ctx context.Context, n int) error {
 	}
 	l.last = now
 	l.tokens -= float64(n)
-	var wait time.Duration
-	if l.tokens < 0 {
-		wait = time.Duration(-l.tokens / l.rate * float64(time.Second))
+	if l.tokens >= 0 {
+		return 0
 	}
-	l.mu.Unlock()
+	return time.Duration(-l.tokens / l.rate * float64(time.Second))
+}
+
+// WaitN 消耗 n 字节的额度，额度不够时等待。
+func (l *RateLimiter) WaitN(ctx context.Context, n int) error {
+	wait := l.Take(n)
 	if wait <= 0 {
 		return nil
 	}

@@ -19,17 +19,21 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/anacrolix/dht/v2"
 	alog "github.com/anacrolix/log"
 	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/metainfo"
 	"github.com/anacrolix/torrent/storage"
+	infohash_v2 "github.com/anacrolix/torrent/types/infohash-v2"
+	"golang.org/x/time/rate"
 
 	"pandl/internal/engine"
 	"pandl/internal/fsutil"
@@ -45,31 +49,25 @@ const metadataTimeout = 3 * time.Minute
 // 种子文件（.torrent）最大多少：正常的几十 KB 到几 MB。
 const maxTorrentFile = 32 << 20
 
-// 常用的公开 Tracker：磁力链接常常不带 Tracker，只靠 DHT 找人很慢，加上这些能快很多。
+// 内置的公开 Tracker：磁力链接常常不带 Tracker，只靠 DHT 找人很慢，加上这些能快很多。
+// 网上的列表取不到时用它们（见 swarm.go）。
 var extraTrackers = []string{
 	"udp://tracker.opentrackr.org:1337/announce",
 	"udp://open.stealth.si:80/announce",
 	"udp://tracker.torrent.eu.org:451/announce",
 	"udp://exodus.desync.com:6969/announce",
 	"udp://open.demonii.com:1337/announce",
-	"udp://tracker.dler.org:6969/announce",
 	"udp://explodie.org:6969/announce",
-	"https://tracker.tamersunion.org:443/announce",
-}
-
-// 老版本会把自动追加的公开 Tracker 也放进磁力缓存；私有种子下载前剔除它们。
-func downloadTrackers(own metainfo.AnnounceList, info *metainfo.Info) metainfo.AnnounceList {
-	if info.Private == nil || !*info.Private {
-		return append(own, extraTrackers)
-	}
-	var filtered metainfo.AnnounceList
-	for _, tier := range own {
-		keep := slices.DeleteFunc(slices.Clone(tier), func(u string) bool { return slices.Contains(extraTrackers, u) })
-		if len(keep) > 0 {
-			filtered = append(filtered, keep)
-		}
-	}
-	return filtered
+	"http://tracker.opentrackr.org:1337/announce", // 下面是 HTTP 的：UDP 不通的网络（大多数代理）只能靠它们
+	"http://tracker.qu.ax:6969/announce",
+	"http://open.tracker.cl:1337/announce",
+	"http://t.overflow.biz:6969/announce",
+	"http://tracker.mywaifu.best:6969/announce",
+	"http://tracker.renfei.net:8080/announce",
+	"http://tracker.dler.org:6969/announce",
+	"https://tracker.nekomi.cn:443/announce",
+	"https://tracker.7471.top:443/announce",
+	"https://tracker.pmman.tech:443/announce",
 }
 
 // Manager 持有 BT 客户端（第一次用到时才启动：监听端口、加入 DHT），电脑、手机共用。
@@ -79,12 +77,18 @@ type Manager struct {
 
 	mu      sync.Mutex
 	client  *torrent.Client
+	started time.Time // client 是什么时候启动的
 	closed  bool
 	running map[metainfo.Hash]bool // 正在下载的种子（同一个种子同时只能有一个任务）
+
+	limit *rate.Limiter // 下载限速，所有种子共用
+
+	fetching atomic.Bool // 正在取公开 Tracker 列表
 
 	// 测试用：改客户端设置（关掉 DHT、Tracker）、种子加进客户端后（加上本地做种的节点）
 	testConfig func(*torrent.ClientConfig)
 	testAdded  func(*torrent.Torrent)
+	noTrackers bool
 }
 
 // New 创建 BT 管理器。dataDir 是引擎的数据目录。
@@ -92,7 +96,8 @@ func New(dataDir string, httpClient *http.Client) *Manager {
 	if httpClient == nil {
 		httpClient = http.DefaultClient
 	}
-	return &Manager{dir: filepath.Join(dataDir, "torrent"), http: httpClient, running: map[metainfo.Hash]bool{}}
+	return &Manager{dir: filepath.Join(dataDir, "torrent"), http: httpClient, running: map[metainfo.Hash]bool{},
+		limit: rate.NewLimiter(rate.Inf, 1<<20)} // 一次能攒的额度不能比一次读的数据小，不然 BT 库会崩溃
 }
 
 // Close 关掉 BT 客户端（退出时调用）。
@@ -104,7 +109,7 @@ func (m *Manager) Close() {
 	m.mu.Unlock()
 	if cl != nil {
 		done := make(chan struct{})
-		go func() { cl.Close(); close(done) }()
+		go func() { m.saveNodes(cl); cl.Close(); close(done) }()
 		select {
 		case <-done:
 		case <-time.After(5 * time.Second): // 关闭时要向 Tracker 告别，网络不通时不等太久
@@ -127,17 +132,36 @@ func (m *Manager) getClient() (*torrent.Client, error) {
 	cfg := torrent.NewDefaultClientConfig()
 	cfg.DataDir = filepath.Join(m.dir, "data") // 只是兜底：每个任务都会给自己的存储位置
 	cfg.Seed = false                           // 下完不做种
-	cfg.ListenPort = 0                         // 随机端口：同一台电脑上开着别的 BT 软件也不冲突
+	cfg.ListenPort = m.lastPort()              // 上次的端口；第一次用是 0 = 随机，和别的 BT 软件不冲突
 	cfg.Logger = alog.Default.FilterLevel(alog.Error)
 	cfg.Slogger = quietLogger()
+	cfg.HTTPProxy = engine.AbroadProxy // 很多公开 Tracker 在国内连不上：设了代理就走代理（下载的数据不走）
+	cfg.DhtStartingNodes = func(string) dht.StartingNodesGetter { return m.dhtStart }
+	// 默认每秒只试 10 个人、同时只试 25 个：公开的种子里大半是连不上的，要多试才快
+	cfg.DialRateLimiter = rate.NewLimiter(40, 40)
+	cfg.DownloadRateLimiter = m.limit
+	cfg.HalfOpenConnsPerTorrent = 50
+	cfg.TotalHalfOpenConns = 150
+	cfg.TorrentPeersHighWater = 1000
+	if runtime.GOOS != "android" {
+		cfg.EstablishedConnsPerTorrent = 100
+	}
 	if m.testConfig != nil {
 		m.testConfig(cfg)
 	}
 	cl, err := torrent.NewClient(cfg)
+	if err != nil && cfg.ListenPort != 0 { // 上次的端口被别的软件占了：换一个
+		cfg.ListenPort = 0
+		cl, err = torrent.NewClient(cfg)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("BT 组件启动失败：%w", err)
 	}
-	m.client = cl
+	m.client, m.started = cl, time.Now()
+	if !cfg.NoDHT {
+		m.savePort(cl.LocalPort())
+		go m.keepNodes(cl)
+	}
 	return cl, nil
 }
 
@@ -147,11 +171,21 @@ func (m *Manager) cachePath(ih metainfo.Hash) string {
 	return filepath.Join(m.dir, ih.HexString()+".torrent")
 }
 
+// infoKey 是这个种子的编号：v1 和混合种子就是 infohash；只有 v2 的用 v2 哈希的前 20 个字节
+// （BT 网络里找人时用的也是它）。
+func infoKey(mi *metainfo.MetaInfo, info *metainfo.Info) metainfo.Hash {
+	if info.HasV1() {
+		return mi.HashInfoBytes()
+	}
+	h := infohash_v2.HashBytes(mi.InfoBytes)
+	return *h.ToShort()
+}
+
 func (m *Manager) loadCached(ih metainfo.Hash) (*metainfo.MetaInfo, error) {
 	return metainfo.LoadFromFile(m.cachePath(ih))
 }
 
-func (m *Manager) saveCached(mi *metainfo.MetaInfo) error {
+func (m *Manager) saveCached(mi *metainfo.MetaInfo, ih metainfo.Hash) error {
 	if err := os.MkdirAll(m.dir, 0o755); err != nil {
 		return err
 	}
@@ -159,7 +193,7 @@ func (m *Manager) saveCached(mi *metainfo.MetaInfo) error {
 	if err := mi.Write(&b); err != nil {
 		return err
 	}
-	return fsutil.WriteFileAtomic(m.cachePath(mi.HashInfoBytes()), []byte(b.String()))
+	return fsutil.WriteFileAtomic(m.cachePath(ih), []byte(b.String()))
 }
 
 // metainfo 取种子信息：缓存里有就直接用；磁力链接连 DHT / Tracker 去取；种子网址下载；本地种子文件直接读。
@@ -197,10 +231,11 @@ func (m *Manager) metainfo(ctx context.Context, link share.Link) (*metainfo.Meta
 
 // remember 把种子信息存进缓存（下载任务靠它，不用再去网上取）。
 func (m *Manager) remember(mi *metainfo.MetaInfo) error {
-	if _, err := mi.UnmarshalInfo(); err != nil {
+	info, err := mi.UnmarshalInfo()
+	if err != nil {
 		return fmt.Errorf("这不是有效的种子文件：%w", err)
 	}
-	if err := m.saveCached(mi); err != nil {
+	if err := m.saveCached(mi, infoKey(mi, &info)); err != nil {
 		return fmt.Errorf("保存种子信息失败：%w", err)
 	}
 	return nil
@@ -211,19 +246,23 @@ func (m *Manager) magnetInfo(ctx context.Context, uri string) (*metainfo.MetaInf
 	if err != nil {
 		return nil, fmt.Errorf("磁力链接格式不对：%w", err)
 	}
-	if spec.InfoHash.IsZero() {
-		return nil, errors.New("暂不支持只有 v2 哈希的磁力链接")
+	key := spec.InfoHash
+	if key.IsZero() {
+		if !spec.InfoHashV2.Ok {
+			return nil, errors.New("磁力链接里没有种子的特征码（xt=urn:btih:…）")
+		}
+		key = *spec.InfoHashV2.Value.ToShort()
 	}
-	if mi, err := m.loadCached(spec.InfoHash); err == nil {
+	if mi, err := m.loadCached(key); err == nil {
 		return mi, nil
 	}
 	cl, err := m.getClient()
 	if err != nil {
 		return nil, err
 	}
-	// 元数据到手前无法排除私有种子，只用磁力链接自身的 Tracker。
 	spec.DeferStorageOpen = true // 只要种子信息：不建文件、不下数据
 	spec.DisallowDataDownload = true
+	own := metainfo.AnnounceList(spec.Trackers).Clone()
 	t, isNew, err := cl.AddTorrentSpec(spec)
 	if err != nil {
 		return nil, fmt.Errorf("添加磁力链接失败：%w", err)
@@ -231,17 +270,26 @@ func (m *Manager) magnetInfo(ctx context.Context, uri string) (*metainfo.MetaInf
 	if isNew {
 		defer t.Drop()
 	}
+	if m.testAdded != nil {
+		m.testAdded(t)
+	}
 	ctx, cancel := context.WithTimeout(ctx, metadataTimeout)
 	defer cancel()
+	if keyed(own) == nil { // 带着个人密钥的是 PT 站的：从一开始就只找它自己的
+		m.addTrackers(context.WithoutCancel(ctx), t)
+	}
 	select {
 	case <-t.GotInfo():
 	case <-ctx.Done():
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return nil, engine.Permanent(errors.New("等了 3 分钟还没拿到种子信息：可能没有人在分享这个资源，或者网络连不上 DHT / Tracker"))
+			if m.noDHT(cl) {
+				return nil, engine.Permanent(errors.New("等了 3 分钟还没拿到种子信息：" + noDHTHint + "；也可能已经没人分享这个资源了"))
+			}
+			return nil, engine.Permanent(errors.New("等了 3 分钟还没拿到种子信息：可能已经没有人在分享这个资源了"))
 		}
 		return nil, ctx.Err()
 	}
-	mi := t.Metainfo()
+	mi := ownTrackers(t, own)
 	return &mi, m.remember(&mi)
 }
 
@@ -266,7 +314,7 @@ func (p *Provider) Open(ctx context.Context, link share.Link, _ string) (share.S
 	if err != nil {
 		return nil, fmt.Errorf("种子信息损坏：%w", err)
 	}
-	s := &session{ih: mi.HashInfoBytes(), info: &info, files: info.UpvertedFiles()}
+	s := &session{ih: infoKey(mi, &info), info: &info, files: info.UpvertedFiles()}
 	s.build()
 	return s, nil
 }
@@ -280,11 +328,22 @@ type session struct {
 
 func fileID(i int) string { return "f:" + strconv.Itoa(i) }
 
-func (s *session) single() bool { return len(s.info.Files) == 0 }
+// single：单文件种子（里面就一个文件，没有文件夹）。只有 v2 的种子没有 Files，单文件是「文件树里只有一个和种子同名的文件」。
+func single(info *metainfo.Info) bool {
+	if info.HasV1() {
+		return len(info.Files) == 0
+	}
+	fs := info.UpvertedFiles()
+	if len(fs) != 1 {
+		return false
+	}
+	p := fs[0].BestPath()
+	return len(p) == 0 || len(p) == 1 && p[0] == info.BestName()
+}
 
 func (s *session) build() {
 	s.tree = map[string][]share.Entry{"": {}}
-	if s.single() {
+	if single(s.info) {
 		s.tree[""] = append(s.tree[""], share.Entry{ID: fileID(0), Name: s.info.BestName(), Size: s.info.TotalLength(),
 			Path: s.info.BestName()})
 		return
@@ -391,6 +450,15 @@ type Resolver struct{ m *Manager }
 // NewResolver 创建 BT 任务的解析器。
 func NewResolver(m *Manager) *Resolver { return &Resolver{m: m} }
 
+// SetSpeedLimit 实现 queue.SpeedLimiter：设置里的限速，0 表示不限。
+func (r *Resolver) SetSpeedLimit(bytesPerSec int64) {
+	if bytesPerSec <= 0 {
+		r.m.limit.SetLimit(rate.Inf)
+	} else {
+		r.m.limit.SetLimit(rate.Limit(bytesPerSec))
+	}
+}
+
 // Resolve 给队列一个「平台自己写文件」的下载源（engine.Source.Fetch）。
 func (r *Resolver) Resolve(_ context.Context, raw json.RawMessage, _ bool) (*engine.Source, error) {
 	var src taskSource
@@ -432,7 +500,7 @@ func (r *Resolver) Resolve(_ context.Context, raw json.RawMessage, _ bool) (*eng
 // layout 算出种子里每个文件写到哪里：单文件种子就是 path 本身；多文件种子在文件夹 path 里按种子的目录结构放
 // （每一级名字都清理掉 Windows 不允许的字符）。
 func layout(info *metainfo.Info, path string) (baseDir string, rel func(i int) string) {
-	if len(info.Files) == 0 {
+	if single(info) {
 		return filepath.Dir(path), func(int) string { return filepath.Base(path) }
 	}
 	files := info.UpvertedFiles()
@@ -448,7 +516,7 @@ func layout(info *metainfo.Info, path string) (baseDir string, rel func(i int) s
 
 func (m *Manager) fetch(ctx context.Context, mi *metainfo.MetaInfo, info *metainfo.Info, sel []int, size int64,
 	path string, report func(engine.FetchProgress)) error {
-	ih := mi.HashInfoBytes()
+	ih := infoKey(mi, info)
 	m.mu.Lock()
 	if m.running[ih] {
 		m.mu.Unlock()
@@ -495,8 +563,11 @@ func (m *Manager) fetch(ctx context.Context, mi *metainfo.MetaInfo, info *metain
 	if err != nil {
 		return engine.Permanent(fmt.Errorf("种子信息损坏：%w", err))
 	}
-	spec.Trackers = downloadTrackers(spec.Trackers, info)
 	spec.Storage = st
+	// 2.8.0 和更早的版本用磁力链接打开时，会把公开 Tracker 也记进私有种子的信息里
+	if own := keyed(spec.Trackers); own != nil && isPrivate(info) {
+		spec.Trackers = own
+	}
 	t, _, err := cl.AddTorrentSpec(spec)
 	if err != nil {
 		return fmt.Errorf("添加种子失败：%w", err)
@@ -507,6 +578,9 @@ func (m *Manager) fetch(ctx context.Context, mi *metainfo.MetaInfo, info *metain
 	}()
 	if m.testAdded != nil {
 		m.testAdded(t)
+	}
+	if !isPrivate(info) {
+		m.addTrackers(ctx, t)
 	}
 	select {
 	case <-t.GotInfo():
@@ -520,9 +594,9 @@ func (m *Manager) fetch(ctx context.Context, mi *metainfo.MetaInfo, info *metain
 
 	tk := time.NewTicker(500 * time.Millisecond)
 	defer tk.Stop()
-	phase := ""
+	phase, reason := "", ""
 	var lastRecv int64
-	lastData := time.Now()
+	lastData, lastLook := time.Now(), time.Time{}
 	for {
 		var done int64
 		for _, i := range sel {
@@ -543,12 +617,12 @@ func (m *Manager) fetch(ctx context.Context, mi *metainfo.MetaInfo, info *metain
 		case stats.PiecesQueuedForHash+stats.PiecesHashing > 0 && recv == 0:
 			p = "正在核对已经下载的部分"
 		case !idle:
-		case stats.ActivePeers > 0:
-			p = "已连上其他用户，等对方发送数据"
-		case recv == 0:
-			p = "正在寻找分享这个资源的用户"
 		default:
-			p = "暂时没有可连接的用户，继续寻找中"
+			if time.Since(lastLook) > 3*time.Second { // 要看每个人手里有哪些块，不用每次都看
+				conns, have, missing := swarm(t, files, sel)
+				reason, lastLook = idleReason(conns, have, missing, recv > 0, m.noDHT(cl), time.Since(lastData)), time.Now()
+			}
+			p = reason
 		}
 		if p != phase {
 			phase = p
@@ -585,7 +659,7 @@ func (m *Manager) fetch(ctx context.Context, mi *metainfo.MetaInfo, info *metain
 		_ = os.Remove(p + ".part")
 		_ = os.Remove(p)
 	}
-	if len(info.Files) > 0 {
+	if !single(info) {
 		removeEmptyDirs(path)
 	}
 	return nil

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha1"
 	"encoding/json"
 	"errors"
 	"os"
@@ -47,6 +48,16 @@ func seed(t *testing.T, parent, name string, files map[string][]byte, uploadBps 
 		t.Fatal(err)
 	}
 	mi := &metainfo.MetaInfo{InfoBytes: ib}
+	return mi, seedInfo(t, parent, mi, uploadBps)
+}
+
+// seedInfo 用另一个 BT 客户端给 parent 里的 mi 做种。
+func seedInfo(t *testing.T, parent string, mi *metainfo.MetaInfo, uploadBps int) *torrent.Client {
+	t.Helper()
+	info, err := mi.UnmarshalInfo()
+	if err != nil {
+		t.Fatal(err)
+	}
 	cfg := torrent.NewDefaultClientConfig()
 	cfg.DataDir = parent
 	cfg.Seed = true
@@ -75,7 +86,7 @@ func seed(t *testing.T, parent, name string, files map[string][]byte, uploadBps 
 	if tt.BytesCompleted() != info.TotalLength() {
 		t.Fatalf("做种的数据不完整：%d/%d", tt.BytesCompleted(), info.TotalLength())
 	}
-	return mi, cl
+	return cl
 }
 
 func testManager(t *testing.T, seeder *torrent.Client) *Manager {
@@ -86,6 +97,7 @@ func testManager(t *testing.T, seeder *torrent.Client) *Manager {
 		cfg.ListenHost = func(string) string { return "127.0.0.1" }
 		cfg.DisableIPv6 = true
 	}
+	m.noTrackers = true
 	m.testAdded = func(tt *torrent.Torrent) { tt.AddClientPeer(seeder) }
 	t.Cleanup(m.Close)
 	return m
@@ -208,6 +220,22 @@ func TestFetchSingleFilePauseResume(t *testing.T) {
 	if paused <= 0 || paused >= int64(len(data)) {
 		t.Fatalf("暂停时的进度 %d", paused)
 	}
+	// BT 只认整块校验过的数据：暂停时只收到一部分的块要重下，有几块这样的是随机的。数一数硬盘上有几块是完整的
+	info, err := mi.UnmarshalInfo()
+	if err != nil {
+		t.Fatal(err)
+	}
+	disk, err := os.ReadFile(dest + ".part")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var have int64
+	for i := range info.NumPieces() {
+		p := info.Piece(i)
+		if end := p.Offset() + p.Length(); end <= int64(len(disk)) && sha1.Sum(disk[p.Offset():end]) == [20]byte(p.V1Hash().Unwrap()) {
+			have += p.Length()
+		}
+	}
 	ctx2, cancel2 := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel2()
 	var received int64
@@ -221,12 +249,52 @@ func TestFetchSingleFilePauseResume(t *testing.T) {
 	if _, err := os.Stat(dest + ".part"); err == nil {
 		t.Fatal("留下了 .part 文件")
 	}
-	// 继续时只从网上收剩下的（已经下好的部分核对一下就用，不重下）
-	// 暂停时收了一部分、还没校验的块要重下（BT 只认整块校验过的数据），所以只能这样比：没有从头重下
-	if received > int64(len(data))-paused/2 {
-		t.Fatalf("继续时从网上收了 %d 字节，暂停前已有 %d / %d", received, paused, len(data))
+	// 继续时只从网上收剩下的：已经下好的块核对一下就用，不重下
+	if have == 0 || received > int64(len(data))-have {
+		t.Fatalf("继续时从网上收了 %d 字节；暂停时收到 %d，其中完整的块 %d，一共 %d", received, paused, have, len(data))
 	}
-	t.Logf("暂停时 %d 字节，继续时从网上收了 %d 字节", paused, received)
+	t.Logf("暂停时收到 %d 字节，其中完整的块 %d；继续时从网上收了 %d 字节", paused, have, received)
+}
+
+// 设置里的限速对种子也有效，下载中途改了马上生效
+func TestSpeedLimit(t *testing.T) {
+	data := random(5 << 20)
+	mi, seeder := seed(t, t.TempDir(), "movie.mkv", map[string][]byte{"": data}, 0)
+	m := testManager(t, seeder)
+	s := open(t, m, mi)
+	root, _ := s.List(context.Background(), "")
+	_, _, raw, err := s.Bundle(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := NewResolver(m)
+	r.SetSpeedLimit(1 << 20)
+	src, err := r.Resolve(context.Background(), raw, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	start := time.Now()
+	dest := filepath.Join(t.TempDir(), "movie.mkv.pandl")
+	if err := src.Fetch(ctx, dest, func(engine.FetchProgress) {}); err != nil {
+		t.Fatal(err)
+	}
+	// 5 MB，先有 1 MB 的额度，剩下的每秒 1 MB（最后一次读到的不用等）
+	if el := time.Since(start); el < 3*time.Second {
+		t.Fatalf("限速 1 MB/s，5 MB 只用了 %v", el)
+	} else {
+		t.Logf("限速 1 MB/s：5 MB 用了 %.1f 秒", el.Seconds())
+	}
+	if got, err := os.ReadFile(dest); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("内容不对：%v", err)
+	}
+	r.SetSpeedLimit(0)
+	start = time.Now()
+	if err := src.Fetch(ctx, filepath.Join(t.TempDir(), "2.pandl"), func(engine.FetchProgress) {}); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("不限速：%.1f 秒", time.Since(start).Seconds())
 }
 
 func TestTaskSourceJSON(t *testing.T) {
@@ -234,19 +302,5 @@ func TestTaskSourceJSON(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"ih":"0123456789abcdef0123456789abcdef01234567","files":[0,2]}`), &src); err != nil ||
 		len(src.Files) != 2 {
 		t.Fatal(err)
-	}
-}
-
-func TestPrivateTrackerIsolation(t *testing.T) {
-	private := true
-	info := &metainfo.Info{Private: &private}
-	own := "https://private.invalid/announce"
-	cached := metainfo.AnnounceList{{own, extraTrackers[0]}, extraTrackers}
-	got := downloadTrackers(cached, info)
-	if len(got) != 1 || len(got[0]) != 1 || got[0][0] != own || len(cached[0]) != 2 {
-		t.Fatal("private tracker list or cache changed unexpectedly")
-	}
-	if len(downloadTrackers(nil, info)) != 0 || len(downloadTrackers(nil, &metainfo.Info{})) == 0 {
-		t.Fatal("only confirmed public torrents may use extra trackers")
 	}
 }

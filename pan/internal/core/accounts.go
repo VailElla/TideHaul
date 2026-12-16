@@ -5,6 +5,8 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"log"
+	"time"
 
 	qrcode "github.com/skip2/go-qrcode"
 
@@ -16,7 +18,9 @@ import (
 type AccountView struct {
 	Provider     string `json:"provider"`
 	ProviderName string `json:"providerName"`
-	LoggedIn     bool   `json:"loggedIn"`
+	LoggedIn     bool   `json:"loggedIn"` // 本机保存着登录信息（失效了也算）
+	Expired      bool   `json:"expired"`  // 网盘说这个登录已经失效
+	Checked      bool   `json:"checked"`  // 这次运行里问过网盘，知道登录还有没有效
 	UID          string `json:"uid"`
 	Nickname     string `json:"nickname"`
 	VIP          string `json:"vip"`
@@ -29,9 +33,11 @@ type AccountView struct {
 // 账号列表里显示的网盘（顺序固定）。
 var accountProviders = []struct{ id, note string }{
 	{share.Pan123, "支持 123云盘 App 或微信扫码登录"},
-	{share.Baidu, "用百度网盘 App 扫码登录（首页右上角“相机”）"},
+	{share.Baidu, "用百度网盘 App 扫码登录（首页右上角“相机”）。非会员下大文件时会临时转存到你的网盘，下完自动删除"},
 	{share.Quark, "用夸克 App 扫码登录（首页右上角“扫一扫”）。下载时会临时转存到你的网盘，下完自动删除"},
 	{share.Mega, "Mega 分享链接不需要登录即可下载"},
+	{share.PikPak, "在浏览器里授权登录（国内要开代理）。图片、音频和两分钟以内的视频不登录也能下，别的要登录：" +
+		"会临时转存到你的网盘再下，下完放进 PikPak 的回收站"},
 }
 
 func (c *Core) view(provider string) AccountView {
@@ -44,6 +50,8 @@ func (c *Core) view(provider string) AccountView {
 	_, v.CanLogin = c.loginers[provider]
 	if a, ok := c.accounts.Get(provider); ok {
 		v.LoggedIn = true
+		v.Expired = c.accounts.Expired(provider)
+		v.Checked = !c.askedAt(provider).IsZero()
 		v.UID, v.Nickname, v.VIP, v.IsVIP, v.ExpiresAt = a.UID, a.Nickname, a.VIP, a.IsVIP, a.ExpiresAt
 	}
 	return v
@@ -69,8 +77,10 @@ func (c *Core) loginer(provider string) (account.Loginer, error) {
 // QRView 是界面显示的登录二维码。
 type QRView struct {
 	ID    string `json:"id"`
-	Image string `json:"image"` // data:image/png;base64,...
+	Image string `json:"image"` // data:image/png;base64,...；没有二维码时为空
 	Hint  string `json:"hint"`
+	Link  string `json:"link,omitempty"`  // 在这台设备的浏览器里登录的网址（PikPak）
+	Link2 string `json:"link2,omitempty"` // 备用网址
 }
 
 // StartQRLogin 生成登录二维码。
@@ -83,18 +93,23 @@ func (c *Core) StartQRLogin(ctx context.Context, provider string) (QRView, error
 	if err != nil {
 		return QRView{}, err
 	}
+	v := QRView{ID: qr.ID, Hint: qr.Hint, Link: qr.Link, Link2: qr.Link2}
 	png := qr.Image
-	if len(png) == 0 {
+	if len(png) == 0 && qr.Content != "" {
 		if png, err = qrcode.Encode(qr.Content, qrcode.Medium, 256); err != nil {
 			return QRView{}, fmt.Errorf("生成二维码图片失败：%w", err)
 		}
 	}
-	return QRView{ID: qr.ID, Image: "data:image/png;base64," + base64.StdEncoding.EncodeToString(png), Hint: qr.Hint}, nil
+	if len(png) > 0 {
+		v.Image = "data:image/png;base64," + base64.StdEncoding.EncodeToString(png)
+	}
+	return v, nil
 }
 
 // QRPoll 是一次轮询扫码结果的返回。
 type QRPoll struct {
-	State   string       `json:"state"` // waiting / scanned / confirmed / expired / rejected
+	State   string       `json:"state"`             // waiting / scanned / confirmed / expired / rejected
+	Message string       `json:"message,omitempty"` // 没成的原因
 	Account *AccountView `json:"account,omitempty"`
 }
 
@@ -105,14 +120,18 @@ func (c *Core) PollQRLogin(ctx context.Context, provider, id string) (QRPoll, er
 		return QRPoll{}, err
 	}
 	st, acc, err := l.PollQR(ctx, id)
-	if err != nil {
-		return QRPoll{}, err
-	}
 	res := QRPoll{State: string(st)}
+	if err != nil {
+		if st != account.QRRejected {
+			return QRPoll{}, err
+		}
+		res.Message = err.Error()
+	}
 	if st == account.QRConfirmed && acc != nil {
 		if err := c.accounts.Put(*acc); err != nil {
 			return QRPoll{}, fmt.Errorf("保存账号失败：%w", err)
 		}
+		c.setAsked(provider, time.Now()) // 刚登录好的，不用再问
 		v := c.view(provider)
 		res.Account = &v
 	}
@@ -132,32 +151,126 @@ func (c *Core) LoginWithToken(ctx context.Context, provider, token string) (Acco
 	if err := c.accounts.Put(*acc); err != nil {
 		return AccountView{}, fmt.Errorf("保存账号失败：%w", err)
 	}
+	c.setAsked(provider, time.Now())
 	return c.view(provider), nil
 }
 
-// RefreshAccount 重新获取账号信息（顺便检查登录是否还有效）。失效时会自动退出登录。
-func (c *Core) RefreshAccount(ctx context.Context, provider string) (AccountView, error) {
+// 问过网盘、知道登录有没有效以后，这么久之内不再问（网站登录的检查也是 10 分钟）。
+// 回答是「失效」时隔得短：它会拦住下载，万一是网盘一时说错了，过一会儿重新打开就好。
+const (
+	askTTL     = 10 * time.Minute
+	expiredTTL = 30 * time.Second
+)
+
+// 打开分享时顺便检查登录，分享读完以后最多再等这么久。
+const askWait = 1500 * time.Millisecond
+
+func (c *Core) askedAt(provider string) time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.asked[provider]
+}
+
+// fresh：刚问过，不用再问。
+func (c *Core) fresh(provider string) bool {
+	ttl := askTTL
+	if c.accounts.Expired(provider) {
+		ttl = expiredTTL
+	}
+	return time.Since(c.askedAt(provider)) < ttl
+}
+
+func (c *Core) setAsked(provider string, t time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if t.IsZero() {
+		delete(c.asked, provider)
+	} else {
+		c.asked[provider] = t
+	}
+}
+
+// RefreshAccount 问网盘：保存的登录还有没有效，顺便更新名字和会员。失效时返回的 Expired 为真（不算错误），
+// 账号留着等用户重新登录；有错误表示没问到（比如断网）。10 分钟内问过的直接返回结果，force 为真时一定再问。
+func (c *Core) RefreshAccount(ctx context.Context, provider string, force bool) (AccountView, error) {
 	l, err := c.loginer(provider)
 	if err != nil {
 		return AccountView{}, err
 	}
+	mu := c.asking[provider]
+	mu.Lock()
+	defer mu.Unlock()
+	if !force && c.fresh(provider) {
+		return c.view(provider), nil
+	}
+	return c.ask(ctx, l)
+}
+
+// ask 真的去问一次（调用时要拿着 c.asking 里这个网盘的锁）。
+func (c *Core) ask(ctx context.Context, l account.Loginer) (AccountView, error) {
+	provider := l.Provider()
 	acc, ok := c.accounts.Get(provider)
 	if !ok {
 		return c.view(provider), errors.New("还没有登录")
 	}
-	acc, err = l.Check(ctx, acc)
+	got, err := l.Check(ctx, acc)
 	if errors.Is(err, account.ErrExpired) {
-		_ = c.accounts.Delete(provider)
-		return c.view(provider), err
+		c.accounts.SetExpired(acc)
+	} else {
+		if err != nil {
+			return c.view(provider), err
+		}
+		if err := c.accounts.Refresh(acc, got); err != nil {
+			log.Printf("保存%s的登录信息失败：%v", share.ProviderName(provider), err) // 内存里已经是新的；登录是有效的
+		}
 	}
-	if err != nil {
-		return c.view(provider), err
-	}
-	if err := c.accounts.Put(acc); err != nil {
-		return c.view(provider), err
-	}
+	c.setAsked(provider, time.Now())
 	return c.view(provider), nil
 }
 
+// askWhileOpening 打开分享时顺便问一下登录还有没有效，问完关闭返回的通道；不用问时返回 nil。
+// 失效了的话分享卡片上直接说，不用等用户点了下载才失败。
+func (c *Core) askWhileOpening(provider string) <-chan struct{} {
+	if _, ok := c.accounts.Get(provider); !ok || !c.interactive || c.loginers[provider] == nil || c.fresh(provider) || !c.begin() {
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		defer c.asks.Done()
+		defer close(done)
+		ctx, cancel := context.WithTimeout(c.base, 30*time.Second)
+		defer cancel()
+		if _, err := c.RefreshAccount(ctx, provider, false); err != nil && c.base.Err() == nil {
+			log.Printf("没问到%s的登录还有没有效：%v", share.ProviderName(provider), err)
+		}
+	}()
+	return done
+}
+
+// loginRefused：下载或清理临时文件时网盘说登录失效了。再问一次才算数：任务用的可能是重新登录之前的旧凭证。
+func (c *Core) loginRefused(provider string) {
+	if !c.begin() {
+		return
+	}
+	defer c.asks.Done()
+	l, mu := c.loginers[provider], c.asking[provider]
+	if l == nil || mu == nil || !mu.TryLock() { // 一批任务会一起失败：已经有人在问了
+		return
+	}
+	defer mu.Unlock()
+	if c.accounts.Expired(provider) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.base, 30*time.Second)
+	defer cancel()
+	v, err := c.ask(ctx, l)
+	if err == nil && v.Expired {
+		log.Printf("%s的登录已经失效，要重新登录", share.ProviderName(provider))
+	}
+}
+
 // Logout 退出登录（删除本机保存的凭证）。
-func (c *Core) Logout(provider string) error { return c.accounts.Delete(provider) }
+func (c *Core) Logout(provider string) error {
+	c.setAsked(provider, time.Time{})
+	return c.accounts.Delete(provider)
+}

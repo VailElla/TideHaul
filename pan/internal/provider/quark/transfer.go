@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -20,8 +19,9 @@ import (
 // tempDirName 是你网盘里存放临时转存文件的文件夹，里面的文件下载完会自动删除。
 const tempDirName = "PanDL临时转存（可删除）"
 
-// 残留文件超过多久没被任何任务引用就清理掉。
-const sweepAge = 2 * time.Hour
+// 残留文件超过多久没被任何任务引用就清理掉。同一个账号的手机版、电脑版共用这个文件夹，互相看不到对方在下什么，
+// 限速的时候一个文件能下大半天，所以给得比较宽。
+const sweepAge = 24 * time.Hour
 
 // codeOwnShare 是“用户禁止转存自己的分享”的错误码。
 const codeOwnShare = 41017
@@ -42,6 +42,7 @@ type taskSource struct {
 type Resolver struct {
 	client   *http.Client
 	accounts *account.Store
+	space    engine.Space
 
 	mu      sync.Mutex
 	dirFID  string // 临时文件夹的 fid（按账号缓存）
@@ -56,7 +57,7 @@ func NewResolver(client *http.Client, accounts *account.Store) *Resolver {
 func (r *Resolver) login() (string, string, error) {
 	acc, ok := r.accounts.Get(share.Quark)
 	if !ok || len(acc.Cookies) == 0 {
-		return "", "", engine.Permanent(errors.New(needLoginNote))
+		return "", "", engine.Permanent(account.NeedLogin(errors.New(needLoginNote)))
 	}
 	return cookieString(acc.Cookies), acc.UID, nil
 }
@@ -93,15 +94,17 @@ func (r *Resolver) Resolve(ctx context.Context, raw json.RawMessage, refresh boo
 	}
 	// 先刷新 cookie：下载服务器要校验会定期更换的 __puus。顺便拿到容量信息。
 	acc, _ := r.accounts.Get(share.Quark)
+	used := acc
 	merged, m, ferr := freshCookies(ctx, r.client, acc.Cookies)
 	if ferr == nil && !sameCookies(merged, acc.Cookies) {
 		acc.Cookies = merged
-		_ = r.accounts.Put(acc)
+		_ = r.accounts.Refresh(used, acc) // 这期间用户退出了登录、换了账号的话，不能把旧的存回去
 	}
 	cookie = cookieString(acc.Cookies)
 	if ts.TempFID != "" {
 		link, err := r.downloadURL(ctx, cookie, ts.TempFID)
 		if err == nil {
+			r.space.Hold(ctx, ts.TempFID, ts.Size)
 			return r.source(ctx, ts, link, cookie, nil), nil
 		}
 		if !isGone(err) {
@@ -110,47 +113,41 @@ func (r *Resolver) Resolve(ctx context.Context, raw json.RawMessage, refresh boo
 		ts.TempFID = "" // 临时文件被删了（比如手动清空了文件夹）：重新转存
 	}
 
-	// 先看空间够不够，免得转存失败
-	if ferr == nil && m.TotalCapacity > 0 {
-		if free := m.TotalCapacity - m.UseCapacity; free < ts.Size {
-			return nil, engine.Permanent(fmt.Errorf("夸克网盘剩余空间不足：需要 %s，剩余 %s。下载需要先临时转存到你的网盘，请清理空间后重试",
-				human(ts.Size), human(free)))
-		}
-	}
-	engine.ReportPhase(ctx, "正在转存到你的夸克网盘（下载完自动删除）")
+	const saving = "正在转存到你的夸克网盘（下载完自动删除）"
+	engine.ReportPhase(ctx, saving)
 	dir, err := r.tempDir(ctx, cookie, user, true)
 	if err != nil {
 		return nil, err
 	}
-	// 用登录状态重新取分享令牌，并重新列一次文件所在的文件夹拿到新的文件令牌：
-	// 文件令牌和取到它时的分享令牌、登录状态绑定，混用解析时（未登录）拿到的旧令牌会报 41020（token 校验异常）
-	stoken, _, err := getStoken(ctx, r.client, cookie, ts.PwdID, ts.Passcode)
-	if err != nil {
-		var pe *share.PasswordError
-		if errors.As(err, &pe) || errors.Is(err, share.ErrNotFound) {
-			return nil, engine.Permanent(err)
-		}
-		return nil, err
-	}
-	pdir := ts.PdirFID
-	if pdir == "" {
-		pdir = "0"
-	}
-	if tok, err := r.shareToken(ctx, cookie, ts.PwdID, stoken, pdir, ts.FID); err == nil {
-		ts.ShareToken = tok
-	} else {
-		return nil, err
-	}
-	var sr apiResp
-	if err := doJSON(ctx, r.client, http.MethodPost, apiBase+"/share/sharepage/save?"+common+tick(), map[string]any{
-		"fid_list": []string{ts.FID}, "fid_token_list": []string{ts.ShareToken}, "to_pdir_fid": dir,
-		"pwd_id": ts.PwdID, "stoken": stoken, "pdir_fid": pdir, "scene": "link",
-	}, cookie, "", &sr); err != nil {
-		return nil, err
-	}
-	if sr.Code == codeOwnShare {
+	// 空间不够、但正在下的别的夸克文件下完会腾出来的：排队等（见 engine.Space）
+	total := m.TotalCapacity
+	err = r.space.Save(ctx, ts.Size,
+		func(ctx context.Context) (int64, error) {
+			_, now, err := freshCookies(ctx, r.client, acc.Cookies)
+			if err != nil || now.TotalCapacity <= 0 {
+				return 0, errors.New("查不到剩余空间")
+			}
+			total = now.TotalCapacity
+			return max(0, now.TotalCapacity-now.UseCapacity), nil
+		},
+		func(ctx context.Context) (string, error) {
+			engine.ReportPhase(ctx, saving)
+			fid, err := r.save(ctx, &ts, cookie, dir)
+			if err != nil && !errors.Is(err, engine.ErrFull) && !errors.Is(err, errOwnShare) && !account.NeedsLogin(err) && ctx.Err() == nil {
+				// 软件开着的时候用户把临时文件夹删了（名字里就写着可删除）：重新建一个再试一次
+				if now := r.newDir(ctx, cookie, user, dir); now != "" {
+					dir = now
+					fid, err = r.save(ctx, &ts, cookie, dir)
+				}
+			}
+			ts.TempFID = fid
+			return fid, err
+		},
+		func() { engine.ReportPhase(ctx, "你的夸克网盘空间不够，等前面的文件下完再转存") })
+	if errors.Is(err, errOwnShare) {
 		// 自己的分享：文件本来就在自己网盘里，直接下载，不转存。
 		// 注意不设置 TempFID，这样下载完不会去删除你自己的原文件。
+		ts.TempFID = ""
 		engine.ReportPhase(ctx, "这是你自己的分享，直接下载网盘里的原文件")
 		link, err := r.downloadURL(ctx, cookie, ts.FID)
 		if err != nil {
@@ -158,27 +155,20 @@ func (r *Resolver) Resolve(ctx context.Context, raw json.RawMessage, refresh boo
 		}
 		return r.source(ctx, ts, link, cookie, nil), nil
 	}
-	if err := apiErr(&sr, "转存"); err != nil {
-		return nil, engine.Permanent(err) // 例如空间不足、分享已失效：重试没用
+	var full *engine.FullError
+	if errors.As(err, &full) {
+		return nil, engine.Permanent(errors.New(full.Text("夸克网盘", total, r.leftovers(ctx, cookie, user))))
 	}
-	var task struct {
-		TaskID string `json:"task_id"`
-	}
-	if err := json.Unmarshal(sr.Data, &task); err != nil || task.TaskID == "" {
-		return nil, errors.New("夸克转存没有返回任务编号")
-	}
-	fid, err := r.waitSave(ctx, cookie, task.TaskID)
 	if err != nil {
 		return nil, err
 	}
-	ts.TempFID = fid
 	persist, _ := json.Marshal(ts)
 	if err := engine.PersistSource(ctx, persist); err != nil {
 		return &engine.Source{Persist: persist}, err
 	}
 
 	engine.ReportPhase(ctx, "正在获取下载地址")
-	link, err := r.downloadURL(ctx, cookie, fid)
+	link, err := r.downloadURL(ctx, cookie, ts.TempFID)
 	if err != nil {
 		// 由队列持有临时文件，重试复用，删除任务时清理；不能尽力删除后丢弃 ID。
 		return &engine.Source{Persist: persist}, err
@@ -186,12 +176,81 @@ func (r *Resolver) Resolve(ctx context.Context, raw json.RawMessage, refresh boo
 	return r.source(ctx, ts, link, cookie, persist), nil
 }
 
+// StagedBytes：正在下载的临时文件占了多少空间（下完就删，会腾出来）。
+func (r *Resolver) StagedBytes() int64 { return r.space.Busy() }
+
+// Stage 说明下载前要先转存、网盘还剩多少（实现 share.Stager，界面用它提前提醒）。
+func (s *session) Stage(ctx context.Context) (share.Stage, error) {
+	acc, ok := s.p.accounts.Get(share.Quark)
+	if !ok || len(acc.Cookies) == 0 {
+		return share.Stage{}, nil
+	}
+	st := share.Stage{Drive: "夸克网盘", Need: true, Why: "会先临时转存到你的夸克网盘", Free: -1}
+	_, m, err := freshCookies(ctx, s.p.client, acc.Cookies)
+	if err == nil && m.TotalCapacity <= 0 {
+		err = errors.New("夸克没有返回容量")
+	}
+	if err != nil {
+		return st, err
+	}
+	st.Free, st.Total = max(0, m.TotalCapacity-m.UseCapacity), m.TotalCapacity
+	return st, nil
+}
+
+// errOwnShare：自己的分享，夸克不让转存。
+var errOwnShare = errors.New("这是你自己的分享")
+
+// save 把分享里的文件转存到临时文件夹 dir，返回转存后的文件 ID。
+func (r *Resolver) save(ctx context.Context, ts *taskSource, cookie, dir string) (string, error) {
+	// 用登录状态重新取分享令牌，并重新列一次文件所在的文件夹拿到新的文件令牌：
+	// 文件令牌和取到它时的分享令牌、登录状态绑定，混用解析时（未登录）拿到的旧令牌会报 41020（token 校验异常）
+	stoken, _, err := getStoken(ctx, r.client, cookie, ts.PwdID, ts.Passcode)
+	if err != nil {
+		var pe *share.PasswordError
+		if errors.As(err, &pe) || errors.Is(err, share.ErrNotFound) {
+			return "", engine.Permanent(err)
+		}
+		return "", err
+	}
+	pdir := ts.PdirFID
+	if pdir == "" {
+		pdir = "0"
+	}
+	if ts.ShareToken, err = r.shareToken(ctx, cookie, ts.PwdID, stoken, pdir, ts.FID); err != nil {
+		return "", err
+	}
+	var sr apiResp
+	if err := doJSON(ctx, r.client, http.MethodPost, apiBase+"/share/sharepage/save?"+common+tick(), map[string]any{
+		"fid_list": []string{ts.FID}, "fid_token_list": []string{ts.ShareToken}, "to_pdir_fid": dir,
+		"pwd_id": ts.PwdID, "stoken": stoken, "pdir_fid": pdir, "scene": "link",
+	}, cookie, "", &sr); err != nil {
+		return "", err
+	}
+	if sr.Code == codeOwnShare {
+		return "", errOwnShare
+	}
+	if err := apiErr(&sr, "转存"); err != nil {
+		if isCapacity(&sr) {
+			return "", engine.ErrFull
+		}
+		return "", engine.Permanent(err) // 例如分享已失效：重试没用
+	}
+	var task struct {
+		TaskID string `json:"task_id"`
+	}
+	if err := json.Unmarshal(sr.Data, &task); err != nil || task.TaskID == "" {
+		return "", errors.New("夸克转存没有返回任务编号")
+	}
+	return r.waitSave(ctx, cookie, task.TaskID)
+}
+
 func (r *Resolver) source(ctx context.Context, ts taskSource, link, cookie string, persist json.RawMessage) *engine.Source {
 	h := http.Header{}
 	h.Set("User-Agent", pcUA)
 	h.Set("Cookie", cookie)
 	h.Set("Referer", panBase+"/")
-	src := &engine.Source{URL: link, Header: h, Size: ts.Size, FileName: ts.Name, Persist: persist}
+	// ReconnectSlow：有用户反馈非会员先快几秒再被限速、暂停一下再继续又快几秒——发现「先快后慢」就自动重连（用户同意这么做）
+	src := &engine.Source{URL: link, Header: h, Size: ts.Size, FileName: ts.Name, Persist: persist, ReconnectSlow: true}
 	// 夸克的下载服务器（阿里云 OSS）会在响应头里给出整个文件的 CRC64，下完用它校验。
 	// 注意：夸克接口里的 md5 字段和文件真实的 MD5 对不上，不能用。
 	if resp, err := engine.ProbeHeaders(ctx, r.client, link, h); err == nil {
@@ -231,6 +290,9 @@ func (r *Resolver) waitSave(ctx context.Context, cookie, taskID string) (string,
 			return "", err
 		}
 		if err := apiErr(&tr, "转存"); err != nil {
+			if isCapacity(&tr) {
+				return "", engine.ErrFull
+			}
 			return "", engine.Permanent(err)
 		}
 		var d struct {
@@ -320,6 +382,19 @@ func (r *Resolver) tempDir(ctx context.Context, cookie, user string, create bool
 	return fid, nil
 }
 
+// newDir 重新找一次临时文件夹（没有就建）。和 old 不是同一个时返回新的，没变或者没查到时返回空。
+func (r *Resolver) newDir(ctx context.Context, cookie, user, old string) string {
+	r.mu.Lock()
+	if r.dirFID == old {
+		r.dirFID = ""
+	}
+	r.mu.Unlock()
+	if now, err := r.tempDir(ctx, cookie, user, true); err == nil && now != old {
+		return now
+	}
+	return ""
+}
+
 type driveItem struct {
 	FID       string `json:"fid"`
 	Name      string `json:"file_name"`
@@ -379,10 +454,14 @@ func (r *Resolver) Finish(ctx context.Context, raw json.RawMessage) error {
 	if err != nil {
 		return err // 没登录：留着，登录后再清理
 	}
-	return r.delete(ctx, cookie, ts.TempFID)
+	if err := r.delete(ctx, cookie, ts.TempFID); err != nil {
+		return err
+	}
+	r.space.Release(ts.TempFID)
+	return nil
 }
 
-// Sweep 删除临时文件夹里没有任务引用、而且超过 2 小时的残留文件。
+// Sweep 删除临时文件夹里没有任务引用、而且放了很久（sweepAge）的残留文件。
 func (r *Resolver) Sweep(ctx context.Context, referenced []json.RawMessage) error {
 	cookie, user, err := r.login()
 	if err != nil {
@@ -415,13 +494,21 @@ func (r *Resolver) Sweep(ctx context.Context, referenced []json.RawMessage) erro
 	return r.delete(ctx, cookie, stale...)
 }
 
-func human(n int64) string {
-	switch {
-	case n >= 1<<30:
-		return strconv.FormatFloat(float64(n)/(1<<30), 'f', 2, 64) + " GB"
-	case n >= 1<<20:
-		return strconv.FormatFloat(float64(n)/(1<<20), 'f', 1, 64) + " MB"
-	default:
-		return strconv.FormatInt(n>>10, 10) + " KB"
+// isCapacity：夸克转存接口说网盘空间不够
+func isCapacity(r *apiResp) bool {
+	m := strings.ToLower(r.Message)
+	return strings.Contains(m, "capacity") || strings.Contains(m, "容量") || strings.Contains(m, "空间")
+}
+
+// leftovers：临时文件夹里还有几个文件（暂停、失败的任务留下的，也占着空间）。
+func (r *Resolver) leftovers(ctx context.Context, cookie, user string) int {
+	dir, err := r.tempDir(ctx, cookie, user, false)
+	if err != nil || dir == "" {
+		return 0
 	}
+	items, err := r.listDir(ctx, cookie, dir)
+	if err != nil {
+		return 0
+	}
+	return len(items)
 }

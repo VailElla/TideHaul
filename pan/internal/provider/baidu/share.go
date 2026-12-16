@@ -1,5 +1,6 @@
 // Package baidu 处理百度网盘分享链接：校验提取码、列出文件（不需要登录），
-// 以及登录后用自己的账号直接获取分享文件的下载地址（不需要转存）。
+// 以及登录后用自己的账号下载：先试直接拿分享文件的下载地址（download.go）；
+// 百度不给时（非会员的大文件）临时转存到自己网盘再下，下完删掉（transfer.go）。
 package baidu
 
 import (
@@ -112,7 +113,7 @@ func (s *session) do(ctx context.Context, method, u string, form url.Values, ref
 		return err
 	}
 	if err := json.Unmarshal(data, out); err != nil {
-		return fmt.Errorf("百度返回了无法识别的数据（HTTP %d）", resp.StatusCode)
+		return notJSON(u, resp, data)
 	}
 	return nil
 }
@@ -219,12 +220,16 @@ func (s *session) toEntry(it listItem, parentRel string) share.Entry {
 
 func (s *session) Title() string { return s.title }
 
-// DownloadNote：登录后为空（可以下载），未登录时提示去登录。
+// DownloadNote：登录后为空（可以下载），未登录、登录失效时提示去登录。
 func (s *session) DownloadNote() string {
-	if acc, ok := s.p.accounts.Get(share.Baidu); ok && acc.Cookies["BDUSS"] != "" {
-		return ""
+	acc, ok := s.p.accounts.Get(share.Baidu)
+	switch {
+	case !ok || acc.Cookies["BDUSS"] == "":
+		return needLoginNote
+	case s.p.accounts.Expired(share.Baidu):
+		return expiredNote
 	}
-	return needLoginNote
+	return ""
 }
 
 func (s *session) List(ctx context.Context, dirID string) ([]share.Entry, error) {

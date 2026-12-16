@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc64"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -246,6 +247,114 @@ func TestQRLogin(t *testing.T) {
 	}
 }
 
+// 登录检查：夸克一时出错、要验证的时候不能当成登录失效（会拦住下载），只有它明确说要登录才算。
+// 没登录时 account/info 回的两种样子、member 的 31001 都是 2026-12-12 不带登录信息实测的。
+func TestCheckOnlyTrustsClearAnswer(t *testing.T) {
+	const guest = `{"status":401,"code":31001,"message":"require login [guest]"}`
+	const fine = `{"status":200,"code":0,"data":{"member_type":"SUPER_VIP","total_capacity":100}}`
+	const named = `{"success":true,"data":{"nickname":"新名字"}}`
+	for _, c := range []struct {
+		name           string
+		infoCode       int
+		info           string
+		memberCode     int
+		member         string
+		expired, valid bool
+		nick           string
+	}{
+		{"没登录", 200, `{"success":true,"data":{},"code":"OK"}`, 401, guest, true, false, ""},
+		{"登录信息坏了", 200, `{"success":false,"data":null,"code":"UNKNOWN_EXCEPTION","msg":"cipherText is invalid!"}`, 401, guest, true, false, ""},
+		{"繁忙但会员接口正常", 503, `{"success":false,"code":50000,"msg":"系统繁忙"}`, 200, fine, false, true, "旧名字"},
+		{"风控但会员接口正常", 200, `{"success":false,"code":"FAIL_SYS_USER_VALIDATE"}`, 200, fine, false, true, "旧名字"},
+		{"两个都繁忙", 503, `{"success":false}`, 500, `{"status":500,"error":"Internal Server Error"}`, false, false, ""},
+		{"两个都不让问", 200, `{}`, 429, `{"status":429,"code":42900,"message":"too many requests"}`, false, false, ""},
+		{"网关报错页", 502, `<html>Bad Gateway</html>`, 502, `<html>Bad Gateway</html>`, false, false, ""},
+		{"名字查到了、会员没查到", 200, named, 500, `{}`, false, true, "新名字"},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			code, body := c.infoCode, c.info
+			if strings.HasSuffix(r.URL.Path, "/member") {
+				code, body = c.memberCode, c.member
+			}
+			w.WriteHeader(code)
+			_, _ = w.Write([]byte(body))
+		}))
+		apiBase, panBase, uopBase = srv.URL+"/1/clouddrive", srv.URL, srv.URL
+		got, err := NewLoginer(srv.Client()).Check(context.Background(),
+			account.Account{Provider: share.Quark, UID: "旧名字", Nickname: "旧名字", Cookies: map[string]string{"__pus": "PUS"}})
+		if errors.Is(err, account.ErrExpired) != c.expired || (err == nil) != c.valid || c.valid && got.Nickname != c.nick {
+			t.Errorf("%s：失效=%v 有效=%v 名字=%q err=%v", c.name, errors.Is(err, account.ErrExpired), err == nil, got.Nickname, err)
+		}
+		srv.Close()
+	}
+}
+
+// 任务正在刷新 cookie 的时候用户退出登录、换了账号：不能把旧的账号存回去
+func TestResolveKeepsLogoutAndSwitch(t *testing.T) {
+	for _, switched := range []bool{false, true} {
+		f := newFakeQuark(t)
+		store, _ := account.Open(filepath.Join(t.TempDir(), "a.dat"), nil)
+		_ = store.Put(account.Account{Provider: share.Quark, UID: "甲", Cookies: map[string]string{"__pus": "PUS"}})
+		original := f.srv.Config.Handler
+		f.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/member") {
+				if switched {
+					_ = store.Put(account.Account{Provider: share.Quark, UID: "乙", Cookies: map[string]string{"__pus": "B"}})
+				} else {
+					_ = store.Delete(share.Quark)
+				}
+			}
+			original.ServeHTTP(w, r)
+		})
+		raw, _ := json.Marshal(taskSource{PwdID: "PWD", FID: "SF1", ShareToken: "SFT1", PdirFID: "0", Name: "游戏.zip"})
+		_, _ = NewResolver(f.srv.Client(), store).Resolve(context.Background(), raw, false)
+		if acc, ok := store.Get(share.Quark); ok != switched || ok && acc.UID != "乙" {
+			t.Fatalf("换账号=%v：存下来的是 %q（有=%v）", switched, acc.UID, ok)
+		}
+	}
+}
+
+// 软件开着的时候用户删掉了临时文件夹（名字里就写着可删除）：后面的任务要能重新建一个接着转存
+func TestTempFolderDeletedWhileRunning(t *testing.T) {
+	f := newFakeQuark(t)
+	original := f.srv.Config.Handler
+	f.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/1/clouddrive/share/sharepage/save" {
+			body, _ := io.ReadAll(r.Body)
+			var b struct {
+				Dir string `json:"to_pdir_fid"`
+			}
+			_ = json.Unmarshal(body, &b)
+			f.mu.Lock()
+			_, there := f.files[b.Dir]
+			f.mu.Unlock()
+			if !there {
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": 404, "code": 23008, "message": "目标文件夹不存在"})
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
+		}
+		original.ServeHTTP(w, r)
+	})
+	store, _ := account.Open(filepath.Join(t.TempDir(), "a.dat"), nil)
+	_ = store.Put(account.Account{Provider: share.Quark, UID: "u", Cookies: map[string]string{"__pus": "PUS"}})
+	raw, _ := json.Marshal(taskSource{PwdID: "PWD", FID: "SF1", ShareToken: "SFT1", PdirFID: "0", Name: "游戏.zip"})
+	r := NewResolver(f.srv.Client(), store)
+	for i := range 3 {
+		if _, err := r.Resolve(context.Background(), raw, false); err != nil {
+			t.Fatalf("第 %d 个文件：%v", i+1, err)
+		}
+		if i == 0 {
+			f.mu.Lock()
+			f.files, f.parent = map[string]driveItem{}, map[string]string{}
+			f.mu.Unlock()
+		}
+	}
+	if f.saves != 3 {
+		t.Fatalf("应该一共转存 3 次：%d", f.saves)
+	}
+}
+
 func TestTransferDownloadAndCleanup(t *testing.T) {
 	f := newFakeQuark(t)
 	ctx := context.Background()
@@ -318,10 +427,10 @@ func TestTransferDownloadAndCleanup(t *testing.T) {
 		t.Fatalf("临时文件不在了应重新转存：%v saves=%d", err, f.saves)
 	}
 
-	// 残留扫描：没有任务引用、超过 2 小时的删掉；被引用的和新的保留
+	// 残留扫描：没有任务引用、放了很久的删掉；被引用的和新的保留
 	f.mu.Lock()
 	dir := f.parent[ts.TempFID]
-	f.files["OLD"] = driveItem{FID: "OLD", Name: "残留.zip", UpdatedAt: time.Now().Add(-3 * time.Hour).UnixMilli()}
+	f.files["OLD"] = driveItem{FID: "OLD", Name: "残留.zip", UpdatedAt: time.Now().Add(-sweepAge - time.Hour).UnixMilli()}
 	f.parent["OLD"] = dir
 	f.files["NEW"] = driveItem{FID: "NEW", Name: "刚转存.zip", UpdatedAt: time.Now().UnixMilli()}
 	f.parent["NEW"] = dir
@@ -398,13 +507,76 @@ func TestTransferFileInSubfolder(t *testing.T) {
 
 func TestNotEnoughSpace(t *testing.T) {
 	f := newFakeQuark(t)
-	f.capacity = 1 << 20 // 只有 1MB
 	ctx := context.Background()
 	store, _ := account.Open(filepath.Join(t.TempDir(), "a.dat"), nil)
 	store.Put(account.Account{Provider: share.Quark, Cookies: map[string]string{"__pus": "PUS"}})
 	raw, _ := json.Marshal(taskSource{PwdID: "PWD", FID: "SF1", ShareToken: "SFT1", Size: int64(len(f.content)), Name: "游戏.zip"})
-	_, err := NewResolver(f.srv.Client(), store).Resolve(ctx, raw, false)
-	if err == nil || !engine.IsPermanent(err) || !strings.Contains(err.Error(), "空间不足") || f.saves != 0 {
-		t.Fatalf("空间不足应直接提示且不转存：%v saves=%d", err, f.saves)
+	for capacity, want := range map[int64]string{
+		1 << 20:                              "比你夸克网盘的总容量",                           // 只有 1MB，文件 2MB
+		int64(len(f.content)) + 1<<20 + 1<<9: "夸克网盘剩余空间不足：这个文件 2.0 MB，你的网盘只剩 1.0 MB", // 临时文件夹在假网盘里也占一份大小
+	} {
+		f.capacity = capacity
+		_, err := NewResolver(f.srv.Client(), store).Resolve(ctx, raw, false)
+		if err == nil || !engine.IsPermanent(err) || !strings.Contains(err.Error(), want) || f.saves != 0 {
+			t.Fatalf("空间不足应直接提示且不转存：%v saves=%d", err, f.saves)
+		}
+	}
+}
+
+// 夸克网盘放不下两个：第二个等第一个下完、删掉以后再转存
+func TestWaitsForSpace(t *testing.T) {
+	f := newFakeQuark(t)
+	n := int64(len(f.content))
+	f.capacity = 2*n + n/2 // 临时文件夹 + 一个文件 + 半个
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	store, _ := account.Open(filepath.Join(t.TempDir(), "a.dat"), nil)
+	store.Put(account.Account{Provider: share.Quark, Cookies: map[string]string{"__pus": "PUS"}})
+	raw, _ := json.Marshal(taskSource{PwdID: "PWD", FID: "SF1", ShareToken: "SFT1", Size: n, Name: "游戏.zip"})
+	r := NewResolver(f.srv.Client(), store)
+	first, err := r.Resolve(ctx, raw, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waiting := make(chan struct{}, 20)
+	ctx2 := engine.WithPhaseReporter(context.Background(), func(s string) {
+		if strings.Contains(s, "等前面的文件下完") {
+			waiting <- struct{}{}
+		}
+	})
+	got := make(chan error, 1)
+	go func() { _, err := r.Resolve(ctx2, raw, false); got <- err }()
+	<-waiting
+	if err := r.Finish(ctx, first.Persist); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-got:
+		if err != nil || f.saves != 2 {
+			t.Fatalf("%v saves=%d", err, f.saves)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("第一个删掉以后，第二个没有接着转存")
+	}
+}
+
+// 下载前的提醒：还剩多少空间
+func TestStage(t *testing.T) {
+	f := newFakeQuark(t)
+	ctx := context.Background()
+	store, _ := account.Open(filepath.Join(t.TempDir(), "a.dat"), nil)
+	s := &session{p: New(f.srv.Client(), store)}
+	if st, err := s.Stage(ctx); err != nil || st.Need || st.Drive != "" {
+		t.Fatalf("没登录时不提醒空间：%+v %v", st, err)
+	}
+	store.Put(account.Account{Provider: share.Quark, Cookies: map[string]string{"__pus": "PUS"}})
+	f.files["X"] = driveItem{FID: "X", Name: "已有的.zip"}
+	st, err := s.Stage(ctx)
+	if err != nil || !st.Need || st.Min != 0 || st.Total != f.capacity || st.Free != f.capacity-int64(len(f.content)) {
+		t.Fatalf("%+v %v", st, err)
+	}
+	store.Put(account.Account{Provider: share.Quark, Cookies: map[string]string{"__pus": "过期"}})
+	if st, err = s.Stage(ctx); err == nil || !st.Need || st.Free != -1 {
+		t.Fatalf("查不到空间也要说明会转存：%+v %v", st, err)
 	}
 }

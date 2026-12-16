@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"strings"
 	"sync"
@@ -31,12 +32,28 @@ type Account struct {
 // ErrExpired 表示登录已失效。
 var ErrExpired = errors.New("登录已失效，请重新登录")
 
-// QRCode 是扫码登录用的二维码。
+// needLogin 是「登录以后才能下」的错误：显示的文字不变，另外让界面知道该给「登录」按钮。
+type needLogin struct{ error }
+
+func (e needLogin) Unwrap() error { return e.error }
+
+// NeedLogin 把 err 标成「登录以后才能下」。
+func NeedLogin(err error) error { return needLogin{err} }
+
+// NeedsLogin 判断这个错误是不是登录一下就能解决：没有登录，或者登录已经失效。
+func NeedsLogin(err error) bool {
+	var n needLogin
+	return errors.As(err, &n) || errors.Is(err, ErrExpired)
+}
+
+// QRCode 是扫码登录用的二维码，或者在浏览器里登录用的网址（PikPak）。
 type QRCode struct {
 	ID      string `json:"id"`      // 轮询结果时使用
-	Content string `json:"content"` // 二维码里编码的内容（由软件生成二维码图片）
+	Content string `json:"content"` // 二维码里编码的内容（由软件生成二维码图片）；空 = 没有二维码
 	Image   []byte `json:"-"`       // 或者：网盘直接给的二维码 PNG 图片
 	Hint    string `json:"hint"`    // 提示用什么扫码
+	Link    string `json:"link"`    // 在这台设备的浏览器里打开就能登录的网址，没有为空
+	Link2   string `json:"link2"`   // 上面那个在某些浏览器里回不来时的备用网址，没有为空
 }
 
 // QRState 是扫码登录的状态。
@@ -55,7 +72,7 @@ type Loginer interface {
 	Provider() string
 	// StartQR 生成登录二维码。
 	StartQR(ctx context.Context) (QRCode, error)
-	// PollQR 查询扫码结果；登录成功时返回账号。
+	// PollQR 查询扫码结果；登录成功时返回账号。状态是 QRRejected 时错误（可以没有）是没成的原因，别的状态有错误表示没查到。
 	PollQR(ctx context.Context, id string) (QRState, *Account, error)
 	// LoginToken 用手动粘贴的登录凭证登录（备用方式）。
 	LoginToken(ctx context.Context, token string) (*Account, error)
@@ -76,6 +93,7 @@ type Store struct {
 
 	mu       sync.Mutex
 	accounts map[string]Account
+	expired  map[string]bool // 网盘说已经失效的登录。只记在内存里：下次启动重新问
 }
 
 const fileMagic = "PANDL-ACCOUNTS-1:"
@@ -85,7 +103,7 @@ func Open(path string, prot Protector) (*Store, error) {
 	if prot == nil {
 		prot = DefaultProtector()
 	}
-	s := &Store{path: path, prot: prot, accounts: map[string]Account{}}
+	s := &Store{path: path, prot: prot, accounts: map[string]Account{}, expired: map[string]bool{}}
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return s, nil
@@ -136,11 +154,48 @@ func (s *Store) List() []Account {
 
 // Put 保存（或替换）账号。
 func (s *Store) Put(a Account) error {
-	a.UpdatedAt = time.Now().Unix()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.putLocked(a)
+}
+
+func (s *Store) putLocked(a Account) error {
+	a.UpdatedAt = time.Now().Unix()
 	s.accounts[a.Provider] = a
+	delete(s.expired, a.Provider)
 	return s.saveLocked()
+}
+
+// sameLogin 判断两份账号用的是不是同一次登录（名字、会员这些会变，凭证不会）。
+func sameLogin(a, b Account) bool { return a.Token == b.Token && maps.Equal(a.Cookies, b.Cookies) }
+
+// Refresh 保存重新查到的账号信息（名字、会员），并记下登录有效。used 是去查的时候用的那份：
+// 查的这段时间里用户退出了、或者重新登录了，就什么也不做，免得把旧的登录存回去。
+func (s *Store) Refresh(used, got Account) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur, ok := s.accounts[used.Provider]
+	if !ok || !sameLogin(cur, used) && !sameLogin(cur, got) { // PikPak 查的时候可能换过令牌：got 里就是新的那份
+		return nil
+	}
+	return s.putLocked(got)
+}
+
+// SetExpired 记下 used 这份登录已经失效。账号留着：界面要说「失效了，重新登录」，删掉就只能说「未登录」。
+// 这期间用户重新登录过了就不算。
+func (s *Store) SetExpired(used Account) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cur, ok := s.accounts[used.Provider]; ok && sameLogin(cur, used) {
+		s.expired[used.Provider] = true
+	}
+}
+
+// Expired 返回保存的登录是不是已经失效（网盘明确说过）。没有登录时是 false。
+func (s *Store) Expired(provider string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.expired[provider]
 }
 
 // Delete 删除账号（退出登录）。
@@ -148,6 +203,7 @@ func (s *Store) Delete(provider string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.accounts, provider)
+	delete(s.expired, provider)
 	return s.saveLocked()
 }
 

@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"pandl/internal/account"
 	"pandl/internal/engine"
 	"pandl/internal/share"
 )
@@ -21,10 +22,11 @@ import (
 
 const tempDirName = "PanDL临时转存（可删除）"
 
-// 残留文件超过多久没被任何任务引用就清理掉。
-const sweepAge = 2 * time.Hour
+// 残留文件超过多久没被任何任务引用就清理掉。同一个账号的手机版、电脑版共用这个文件夹，互相看不到对方在下什么，
+// 限速的时候一个文件能下大半天，所以给得比较宽。
+const sweepAge = 24 * time.Hour
 
-// codeNoTraffic 是“分享者提取流量不足”的错误码。
+// codeNoTraffic 是“分享者提取流量不足”的错误码；下载自己网盘里的文件时也用它，意思是“自用下载流量不足”。
 const codeNoTraffic = 5113
 
 // ForceTransfer 为 true 时总是走临时转存（只给开发调试用）。
@@ -62,6 +64,30 @@ type tempCache struct {
 	id  int64
 }
 
+func (t *tempCache) forget() {
+	t.mu.Lock()
+	t.id = 0
+	t.mu.Unlock()
+}
+
+// tempGone：临时转存的那一份已经不在临时文件夹里了（用户清空了文件夹，或者同一个账号的另一台设备当残留清理了）。查不到时算还在。
+func (r *Resolver) tempGone(ctx context.Context, acc account.Account, id int64) bool {
+	dir, err := r.tempDir(ctx, acc.Token, acc.UID, false)
+	if err != nil {
+		return false
+	}
+	if dir == 0 {
+		return true
+	}
+	items, err := r.listDir(ctx, acc.Token, dir)
+	for _, it := range items {
+		if it.FileID == id {
+			return false
+		}
+	}
+	return err == nil
+}
+
 // transfer 把分享里的文件转存到临时文件夹，返回记下临时文件信息后的 taskSource。
 func (r *Resolver) transfer(ctx context.Context, token, uid string, ts taskSource) (taskSource, error) {
 	select {
@@ -75,6 +101,19 @@ func (r *Resolver) transfer(ctx context.Context, token, uid string, ts taskSourc
 	if err != nil {
 		return ts, err
 	}
+	out, err := r.saveTo(ctx, token, ts, dir)
+	if err != nil && out.TempFileID == 0 && !account.NeedsLogin(err) && ctx.Err() == nil {
+		// 软件开着的时候用户把临时文件夹删了（名字里就写着可删除）：重新建一个再试一次
+		r.temp.forget()
+		if now, e := r.tempDir(ctx, token, uid, true); e == nil && now != dir {
+			return r.saveTo(ctx, token, ts, now)
+		}
+	}
+	return out, err
+}
+
+// saveTo 把文件转存到文件夹 dir。
+func (r *Resolver) saveTo(ctx context.Context, token string, ts taskSource, dir int64) (taskSource, error) {
 	// 只认领本次操作新增的文件，不能借用其他任务已在下载的同内容文件。
 	before, err := r.listDir(ctx, token, dir)
 	if err != nil {
@@ -140,6 +179,9 @@ func (r *Resolver) copySave(ctx context.Context, token string, ts taskSource, di
 	if err != nil {
 		return "", err
 	}
+	if loginGone(res.Code) {
+		return "", errExpired
+	}
 	if res.Code != 0 {
 		return "", engine.Permanent(&codeError{res.Code, fmt.Sprintf("123云盘转存失败：%s（%d）", res.Message, res.Code)})
 	}
@@ -165,6 +207,9 @@ func (r *Resolver) waitSave(ctx context.Context, token, taskID string) error {
 		res, err := call(ctx, r.client, http.MethodGet, apiBase+"/restful/goapi/v1/file/copy/save/get?taskID="+url.QueryEscape(taskID), nil, token)
 		if err != nil {
 			return err
+		}
+		if loginGone(res.Code) {
+			return errExpired
 		}
 		if res.Code != 0 {
 			return fmt.Errorf("查询 123云盘转存进度失败：%s（%d）", res.Message, res.Code)
@@ -228,6 +273,9 @@ func (r *Resolver) tempDir(ctx context.Context, token, uid string, create bool) 
 		var d struct {
 			Info ownFile `json:"Info"`
 		}
+		if loginGone(res.Code) {
+			return 0, errExpired
+		}
 		if res.Code != 0 || json.Unmarshal(res.Data, &d) != nil || d.Info.FileID == 0 {
 			return 0, fmt.Errorf("在 123云盘创建临时文件夹失败：%s（%d）", res.Message, res.Code)
 		}
@@ -252,6 +300,9 @@ func (r *Resolver) listDir(ctx context.Context, token string, parent int64) ([]o
 		res, err := call(ctx, r.client, http.MethodGet, apiBase+"/file/list/new?"+q.Encode(), nil, token)
 		if err != nil {
 			return nil, err
+		}
+		if loginGone(res.Code) {
+			return nil, errExpired
 		}
 		if res.Code != 0 {
 			return nil, fmt.Errorf("读取 123云盘文件列表失败：%s（%d）", res.Message, res.Code)
@@ -279,6 +330,9 @@ func (r *Resolver) trash(ctx context.Context, token string, files []ownFile) err
 	if err != nil {
 		return err
 	}
+	if loginGone(res.Code) {
+		return errExpired
+	}
 	if res.Code != 0 {
 		return fmt.Errorf("删除 123云盘临时文件失败：%s（%d）", res.Message, res.Code)
 	}
@@ -300,7 +354,7 @@ func (r *Resolver) Finish(ctx context.Context, raw json.RawMessage) error {
 	}})
 }
 
-// Sweep 删除临时文件夹里没有任务引用、且超过 2 小时的残留文件。
+// Sweep 删除临时文件夹里没有任务引用、而且放了很久（sweepAge）的残留文件。
 func (r *Resolver) Sweep(ctx context.Context, referenced []json.RawMessage) error {
 	acc, ok := r.accounts.Get(share.Pan123)
 	if !ok || acc.Token == "" {

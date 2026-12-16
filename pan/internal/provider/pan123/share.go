@@ -22,6 +22,8 @@ const ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 
 const needLoginNote = "123云盘需要登录后才能下载，请先扫码登录"
 
+const expiredNote = "123云盘的登录已经失效，重新扫码登录后才能下载"
+
 // Provider 实现 share.Provider。
 type Provider struct {
 	client   *http.Client
@@ -157,12 +159,16 @@ func (s *session) list(ctx context.Context, parent string) ([]share.Entry, error
 
 func (s *session) Title() string { return s.title }
 
-// DownloadNote：登录后为空（可以下载），未登录时提示去登录。
+// DownloadNote：登录后为空（可以下载），未登录、登录失效时提示去登录。
 func (s *session) DownloadNote() string {
-	if acc, ok := s.p.accounts.Get(share.Pan123); ok && acc.Token != "" {
-		return ""
+	acc, ok := s.p.accounts.Get(share.Pan123)
+	switch {
+	case !ok || acc.Token == "":
+		return needLoginNote
+	case s.p.accounts.Expired(share.Pan123):
+		return expiredNote
 	}
-	return needLoginNote
+	return ""
 }
 
 func (s *session) List(ctx context.Context, dirID string) ([]share.Entry, error) {
