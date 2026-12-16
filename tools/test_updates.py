@@ -174,6 +174,12 @@ print(json.dumps([c.override_active(), c.current_version(), c.startup_message]))
         self.assertEqual(self.boot()[:2], [False, version])
         self.assertFalse(override.exists())
 
+    def test_frozen_version_during_lazy_import(self):
+        with patch.dict(sys.modules, {'yt_dlp': None, 'yt_dlp.version': None}), \
+                patch.object(core, '_version_from_file', return_value=None), \
+                patch.object(core, 'bundled_version', return_value='2026.12.12'):
+            self.assertEqual(core.current_version(block=False), '2026.12.12')
+
     def test_reject_wrong_digest_and_dependency_mismatch(self):
         release = (VERSION, [], 'https://files.pythonhosted.org/sample.whl', '0' * 64)
         payload = io.BytesIO(b'corrupt')
