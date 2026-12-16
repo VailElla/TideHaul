@@ -157,7 +157,8 @@ class TestAccounts(unittest.TestCase):
         response.json.return_value = {'refresh_token': 'fixture-refresh', 'access_token': 'fixture-access'}
         with patch.object(drive.auth, '_session') as session, patch.object(drive, 'account', return_value={}):
             session.return_value.post.return_value = response
-            start = self.call('cloudLogin')
+            with patch('socket.getfqdn', side_effect=AssertionError('loopback must not wait on DNS')):
+                start = self.call('cloudLogin')
             query = parse_qs(urlsplit(start['url']).query)
             redirect = query['redirect_uri'][0]
             with opener.open(redirect, timeout=3) as reply:
@@ -170,6 +171,16 @@ class TestAccounts(unittest.TestCase):
             self.accounts.cloud.auth_thread.join(3)
             self.assertTrue(drive.auth.logged_in)
             self.call('cloudLogout')
+
+    def test_drive_cancel_before_callback_is_ready(self):
+        client = json.dumps({'installed': {'client_id': 'client', 'client_secret': 'synthetic'}})
+        self.call('cloudImport', client=client)
+        done = threading.Event()
+        done.set()
+        remote = {'done': done}
+        with self.assertRaisesRegex(gdrive.AuthError, '没有完成授权'):
+            self.accounts.cloud.drive.auth.login(timeout=0, open_browser=Mock(), remote=remote)
+        self.assertFalse(remote['receive']('code=late&state=stale'))
 
     def test_drive_oauth_state_and_fixed_endpoint(self):
         client = json.dumps({'installed': {'client_id': 'client', 'client_secret': 'fixture-secret',

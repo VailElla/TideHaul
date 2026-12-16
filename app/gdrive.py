@@ -20,6 +20,7 @@ import mimetypes
 import os
 import re
 import secrets
+import socketserver
 import threading
 import time
 import urllib.parse
@@ -233,7 +234,7 @@ class Auth:
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b'=').decode()
         state = secrets.token_urlsafe(16)
         result = {}
-        done = threading.Event()
+        done = remote.setdefault('done', threading.Event()) if remote is not None else threading.Event()
 
         def accept(query):
             q = urllib.parse.parse_qs(query)
@@ -266,8 +267,10 @@ class Auth:
             def log_message(self, *a):
                 pass
 
-        server = http.server.HTTPServer(('127.0.0.1', 0), Handler)
-        redirect = f'http://127.0.0.1:{server.server_port}/'
+        # HTTPServer.server_bind calls getfqdn(), which can block on reverse DNS even
+        # for loopback. This callback uses only the numeric bind address and port.
+        server = socketserver.TCPServer(('127.0.0.1', 0), Handler)
+        redirect = f'http://127.0.0.1:{server.server_address[1]}/'
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             url = self.client['auth_uri'] + '?' + urllib.parse.urlencode({

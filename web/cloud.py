@@ -48,7 +48,8 @@ class Cloud:
         if self.drive.auth.logged_in:
             raise ValueError('请先断开已连接的谷歌账号')
         ready = threading.Event()
-        remote = self.remote = {'flow': secrets.token_urlsafe()}
+        done = threading.Event()
+        remote = self.remote = {'flow': secrets.token_urlsafe(), 'done': done, 'cancel': done.set}
 
         def opened(url):
             remote['url'] = url
@@ -69,6 +70,7 @@ class Cloud:
         self.auth_thread = threading.Thread(target=work, daemon=True, name='drive-login')
         self.auth_thread.start()
         if not ready.wait(10) or 'url' not in remote:
+            done.set()  # The login thread may still be creating its listener.
             raise ValueError(remote.get('error') or '无法启动谷歌授权')
         return {'url': remote['url'], 'flow': remote['flow']}
 
