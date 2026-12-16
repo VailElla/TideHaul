@@ -87,6 +87,7 @@
     const list = element('div', '', 'account-list');
     const search = field('筛选列表', 'search');
     const options = [];
+    let anchor = null;
     const toggle = action('全选 / 取消全选', () => {
       const shown = options.filter(o => !o.label.hidden && !o.input.disabled);
       const on = !shown.every(o => o.input.checked);
@@ -101,6 +102,15 @@
         const label = element('label', '', 'account-choice');
         const input = field(item.title || item.name, 'checkbox');
         input.disabled = !!item.invalid;
+        const index = options.length;
+        input.addEventListener('click', event => {
+          if (event.shiftKey && anchor !== null) {
+            for (const o of options.slice(Math.min(anchor, index), Math.max(anchor, index) + 1)) {
+              if (!o.input.disabled && !o.label.hidden) o.input.checked = input.checked;
+            }
+          }
+          anchor = index;
+        });
         label.append(input);
         if (item.thumb || (showThumb && item.kind === 'video')) {
           const img = image(item.thumb || '', '缩略图');
@@ -120,6 +130,14 @@
     return {add, picked: () => options.filter(o => o.input.checked).map(o => o.item)};
   }
 
+  function qrImage(uri) {
+    const img = image(uri, '登录二维码');
+    const file = element('a', '保存二维码（请勿分享）');
+    file.href = img.src;
+    file.download = 'login.png';
+    return [img, file];
+  }
+
   async function qr(provider, name, tv, done) {
     const d = dialog(name, hint('正在获取登录信息…'));
     await d.run(async () => {
@@ -128,10 +146,10 @@
       if (!d.modal.open) return api('cancelQR', data);
       d.cleanup = () => api('cancelQR', data);
       d.content.replaceChildren(hint(result.hint));
-      if (result.image) d.content.append(image(result.image, '登录二维码'));
+      if (result.image) d.content.append(...qrImage(result.image));
       if (result.link) {
         d.content.append(row(link('打开浏览器授权', result.link), d.button('复制授权网址', async () => {
-          await navigator.clipboard.writeText(result.link);
+          await copyText(result.link);
           d.say('已复制，请在浏览器中打开。');
         })));
         if (result.link2) d.content.append(link('备用网址', result.link2));
@@ -191,15 +209,20 @@
       if (!sources.length) throw new Error('这个账号还没有收藏夹');
       const select = choice('收藏来源', sources.map(s => [s.key, `${s.label || s.title} · ${s.count}`]));
       const target = element('section');
+      const cached = new Map();
       const load = async () => {
         const key = select.value;
         target.replaceChildren();
         d.say('读取列表…');
+        if (cached.has(key)) { target.append(cached.get(key)); d.say(''); return; }
         const {entries} = await api('biliLoad', {key});
         if (key !== select.value) return;
         d.say(`共 ${entries.length} 项`);
-        const list = checklist(target, entries, item => item.title + (item.invalid ? '（已失效）' : ''));
-        target.append(d.button('解析所选视频', async () => {
+        const pane = element('div');
+        target.append(pane);
+        cached.set(key, pane);
+        const list = checklist(pane, entries, item => item.title + (item.invalid ? '（已失效）' : ''));
+        pane.append(d.button('解析所选视频', async () => {
           const text = list.picked().map(item => item.url).join('\n');
           if (!text) throw new Error('请先选择视频');
           await parseText(text);
@@ -215,6 +238,14 @@
 
   function renderSites(d, state, reload) {
     const box = d.section('B站', state.bili ? '有登录信息' + (state.biliExpires ? ` · 到期 ${new Date(state.biliExpires * 1000).toLocaleDateString()}` : '') : '未登录');
+    if (state.bili) {
+      const info = state.biliInfo;
+      const status = hint('正在检查登录…');
+      box.append(status);
+      if (info?.name) status.textContent = `${info.name} · ${info.vip_label || '不是大会员'}`;
+      else d.run(async () => { status.textContent = (await api('checkSite', {site: 'bilibili.com'})).message; });
+      if (state.biliExpires && state.biliExpires * 1000 - Date.now() < 36 * 3600000) box.append(hint('登录即将到期或已失效，请检查登录或重新扫码。'));
+    }
     const actions = row(d.button('网页扫码', () => qr('bili', 'B站网页扫码', false, reload)),
       d.button('长效扫码', () => qr('bili', 'B站电视端扫码', true, reload)));
     if (state.bili) actions.append(d.button('我的收藏与稍后再看', collections), d.button('检查与续期', async () => {
@@ -302,6 +333,17 @@
     }
   }
 
+  async function copyText(text) {
+    if (navigator.clipboard) return navigator.clipboard.writeText(text);
+    const input = element('textarea');
+    input.value = text;
+    document.querySelector('dialog[open]:last-of-type').append(input);
+    input.select();
+    const ok = document.execCommand('copy');
+    input.remove();
+    if (!ok) throw new Error('当前浏览器不允许复制');
+  }
+
   async function telegramLogin(method, params, reload) {
     const d = dialog('登录 Telegram', hint('正在连接…'));
     const via = {app: 'Telegram App 内的 Telegram 会话', sms: '短信', call: '来电', email: '邮箱', fragment: 'Fragment'};
@@ -315,7 +357,7 @@
       }
       if (s.stage === 'error') throw new Error(s.error);
       if (s.stage === 'qr') {
-        d.content.replaceChildren(hint('手机 Telegram → 设置 → 设备 → 连接桌面设备。过期后自动更新。'), image(s.qrImage, 'Telegram 登录二维码'));
+        d.content.replaceChildren(hint('手机 Telegram → 设置 → 设备 → 连接桌面设备。过期后自动更新。'), ...qrImage(s.qrImage));
         d.say(s.expiresIn ? `${s.expiresIn} 秒后刷新` : '等待扫码');
         d.poll(async () => {
           await show(await api('tgLoginState'));
@@ -342,11 +384,22 @@
   async function telegramChannel(url) {
     const d = dialog('Telegram', hint('正在打开…'));
     await d.run(async () => {
-      const result = await api('tgOpen', {url});
+      let result;
+      try { result = await api('tgOpen', {url}); }
+      catch (error) {
+        d.content.replaceChildren(d.button('登录 Telegram', async () => {
+          d.close();
+          await window.openAccounts('Telegram');
+          const home = get('account-home');
+          home?.addEventListener('close', () => telegramChannel(url), {once: true});
+        }), d.button('重试', () => { d.close(); return telegramChannel(url); }));
+        throw error;
+      }
       const sessionId = result.sessionId;
       if (!d.modal.open) return api('tgClose', {sessionId});
       d.cleanup = () => api('tgClose', {sessionId});
       d.content.replaceChildren();
+      if (result.avatar) d.content.append(image(result.avatar, '头像'));
       const heading = d.section(result.title, [result.username && '@' + result.username, result.members && `${result.members} 人`,
         result.about, result.note, result.postError].filter(Boolean).join(' · '));
       heading.append(d.button('重新打开', async () => { d.close(); await telegramChannel(url); }));
@@ -361,7 +414,7 @@
         const more = await api('tgThumbs', {sessionId, ids: [item.id]});
         if (more[item.id]) img.src = image(more[item.id], '').src;
       });
-      const caption = it => [it.title, it.name !== it.title && it.name, bytes(it.size), it.duration && `${it.duration} 秒`,
+      const caption = it => [it.downloaded && '已下载', it.title, it.name !== it.title && it.name, bytes(it.size), it.duration && `${it.duration} 秒`,
         it.height && `${it.width}×${it.height}`, it.date && new Date(it.date * 1000).toLocaleDateString(), it.caption].filter(Boolean).join(' · ');
       async function show(kind) {
         for (const [id, pane] of panes) pane.box.hidden = id !== kind;
@@ -396,6 +449,14 @@
       }
       if (result.postItems?.length) nav.append(d.button('这条消息', () => show('post')));
       for (const [k, name] of Object.entries(kinds)) nav.append(d.button(`${name} ${result.counts?.[k] ?? ''}`, () => show(k)));
+      const picked = () => [...panes.values()].flatMap(pane => pane.list.picked());
+      const copy = async field => {
+        const summary = picked().map(it => field === 'url' ? `${result.url}/${it.msgId}` : it.caption || it.title).join('\n');
+        if (!summary) throw new Error('请先勾选消息');
+        await copyText(summary);
+        d.say('已复制');
+      };
+      buttons.append(d.button('复制说明', () => copy('caption')), d.button('复制消息链接', () => copy('url')));
       buttons.append(d.button('下载所选消息', async () => {
         selected.clear();
         for (const {list} of panes.values()) for (const item of list.picked()) selected.add(item.id);
@@ -462,20 +523,8 @@
     box.append(row(url, d.button('打开链接', () => telegramChannel(url.value))));
   }
 
-  window.parseTelegram = async text => {
-    const pattern = /(?:https?:\/\/)?(?:www\.)?(?:t|telegram)\.(?:me|dog)\/[A-Za-z0-9_+\-/?=&%.~#]+|tg:\/\/[a-z]+\?[A-Za-z0-9_\-=&%.]+|tg:\/\/saved\b/gi;
-    const matches = text.match(pattern);
-    if (!matches) return false;
-    let links, failure;
-    try { ({links} = await api('tgDetect', {text})); } catch (error) { failure = error; }
-    if (!failure && !links.length) return false;
-    const rest = text.replace(pattern, ' ');
-    if (/(?:https?:\/\/|magnet:|ed2k:|ftp:\/\/|\bBV[\da-z]{10}\b)/i.test(rest)) {
-      await request('/api/parse', {text: rest});
-      selectTab('results');
-      await refresh();
-    }
-    if (failure) throw failure;
+  window.showTelegram = async links => {
+    if (!links.length) return;
     if (links.length === 1) await telegramChannel(links[0]);
     else {
       const d = dialog('Telegram 链接');
@@ -525,6 +574,15 @@
   function renderCloud(d, state, reload) {
     const s = state.cloud;
     const box = d.section('Google Drive', s.connected ? `已连接 · ${s.email}` : s.configured ? '已配置客户端，尚未连接' : '先在 Google Cloud 创建桌面应用 OAuth 客户端，下载 JSON 密钥文件。');
+    box.append(d.button('设置教程与常见问题', async () => {
+      const guide = await api('cloudGuide');
+      const help = dialog('连接 Google Drive', hint(guide.intro));
+      for (const [name, detail, url] of [...guide.steps, ...guide.faq]) {
+        const step = help.section(name, detail);
+        if (url) step.append(link('打开 Google Cloud', url));
+      }
+    }));
+    box.append(hint('仅申请 drive.file 权限。密钥会加密保存在服务主机，导入不会删除原文件。'));
     const file = field('桌面应用密钥 JSON', 'file');
     file.accept = '.json';
     box.append(row(file, d.button('导入客户端', async () => {

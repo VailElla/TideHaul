@@ -374,6 +374,8 @@ func (s *server) telegram(ctx context.Context, method string, p params) (any, er
 			return nil, err
 		}
 		return t.Status(), nil
+	case "tgSplit":
+		return map[string]any{"links": telegram.FindLinks(p.Text), "rest": telegram.WithoutLinks(p.Text)}, nil
 	case "tgDetect":
 		links := telegram.FindLinks(p.Text)
 		if links == nil {

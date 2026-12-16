@@ -247,7 +247,6 @@ class Auth:
             timeout = 5
 
             def do_GET(self):
-                q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
                 if 'code' not in q and 'error' not in q:
                     self.send_response(204)
                     self.end_headers()
@@ -452,7 +451,7 @@ class Drive:
             raise self._error(r)
         return r.headers['Location']
 
-    def upload(self, path, session_uri, progress=None, cancelled=lambda: False):
+    def upload(self, path, session_uri, progress=None, cancelled=lambda: False, identity=None):
         """把文件传到 session_uri（从云盘那边已经收到的位置接着传）。返回云盘文件 ID。
         session 过期（404/410）抛 DriveError(status=404)，调用方重新开一个。"""
         import requests
@@ -462,12 +461,16 @@ class Drive:
         if isinstance(offset, str):
             return offset
         fails = 0
-        with open(path, 'rb') as f:
+        stream = self.open_file(path, identity) if identity else open(path, 'rb')
+        with stream as opened:
+            f = opened[0] if identity else opened
             while True:
                 if cancelled():
                     raise InterruptedError
                 f.seek(offset)
                 data = f.read(CHUNK)
+                if identity and self.identity(path) != identity:
+                    raise OSError('本地文件已变化，请重新下载')
                 end = offset + len(data) - 1
                 headers = {'Content-Range': f'bytes {offset}-{end}/{size}' if data else f'bytes */{size}'}
                 base = offset
@@ -581,6 +584,7 @@ class Uploader:
         self.on_change = on_change
         self._lock = threading.Lock()
         self._cv = threading.Condition(self._lock)
+        self._active = set()
         self._closed = False
         self.jobs = {}
         self.uploaded = _load_json(UPLOADED_PATH, {})
@@ -617,7 +621,7 @@ class Uploader:
             return None
         return rec
 
-    def add(self, path, folder, title='', group='', keep_local=True, force=False):
+    def add(self, path, folder, title='', group='', keep_local=True, force=False, identity=None):
         """加入上传队列。同一个文件已经在队列里或已经传过（force=True 时不管传没传过）就不重复加，返回 None。"""
         key = self._key(path)
         with self._lock:
@@ -632,7 +636,7 @@ class Uploader:
                  'group': group, 'keep_local': bool(keep_local), 'state': QUEUED, 'done': 0, 'size': size,
                  'session': '', 'file_id': '', 'error': '', 'ts': time.time()}
             if hasattr(self.drive, 'identity'):
-                j['identity'] = self.drive.identity(path)
+                j['identity'] = identity or self.drive.identity(path)
             self._next += 1
             self.jobs[j['id']] = j
             self._persist()
@@ -643,7 +647,7 @@ class Uploader:
     def retry(self, job_id):
         with self._lock:
             j = self.jobs.get(job_id)
-            if j and j['state'] in (FAILED, CANCELED):
+            if j and j['state'] in (FAILED, CANCELED) and job_id not in self._active:
                 j.update(state=QUEUED, error='')
                 self._persist()
                 self._cv.notify_all()
@@ -677,7 +681,7 @@ class Uploader:
 
     def pending(self):
         with self._lock:
-            return sum(1 for j in self.jobs.values() if j['state'] in (QUEUED, RUNNING))
+            return sum(1 for j in self.jobs.values() if j['state'] in (QUEUED, RUNNING) or j['id'] in self._active)
 
     def _persist(self):
         secure_store.write_json(QUEUE_PATH, [j for j in self.jobs.values() if j['state'] in (QUEUED, RUNNING, FAILED)])
@@ -693,6 +697,7 @@ class Uploader:
                         break
                     self._cv.wait(30)
                 j['state'] = RUNNING
+                self._active.add(j['id'])
             self.on_change(j)
             try:
                 self._run(j)
@@ -705,6 +710,7 @@ class Uploader:
                 with self._lock:
                     j.update(state=FAILED, error=str(e) or type(e).__name__)
             with self._lock:
+                self._active.discard(j['id'])
                 self._persist()
             self.on_change(j)
 
@@ -727,6 +733,7 @@ class Uploader:
                         self._persist()
                 try:
                     file_id = self.drive.upload(path, j['session'], self._progress(j),
+                                                **({'identity': j['identity']} if j.get('identity') else {}),
                                                 cancelled=lambda: j['state'] == CANCELED or getattr(self, '_closed', False))
                     break
                 except DriveError as e:
@@ -734,13 +741,18 @@ class Uploader:
                         j['session'], j['done'] = '', 0
                         continue
                     raise
+        if j.get('identity') and self.drive.identity(path) != j['identity']:
+            raise OSError('本地文件已变化，请重新下载')
         with self._lock:
+            if j['state'] == CANCELED:
+                return
             j.update(state=DONE, file_id=file_id, done=j['size'], session='')
             self.uploaded[self._key(path)] = {'id': file_id, 'folder': j['folder'], 'ts': time.time(), 'size': j['size'],
                                               'mtime': _mtime(path)}
             _save_json(UPLOADED_PATH, self.uploaded)
-        if not j['keep_local']:
-            to_recycle_bin(path)
+        if not j['keep_local'] and (not j.get('identity') or self.drive.identity(path) == j['identity']):
+            if not to_recycle_bin(path):
+                j['error'] = '上传已完成，但无法移入回收站。本地文件已保留。'
 
     def _progress(self, j):
         last = [0.0]

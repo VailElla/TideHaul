@@ -106,8 +106,10 @@ class Downloads(Features):
         self.pan = PanEngine(pan_binary, Path(DATA) / 'pan', self.folder / '网盘', APP_VERSION,
                              on_completed=self.pan_completed, key=key)
         self.pan_error = ''
+        self.accounts = Accounts(self)
         try:
             self.pan_version = self.pan.call('ping', timeout=4)
+            self.accounts.proxy_changed()
         except PanError as exc:
             self.pan_version = ''
             self.pan_error = str(exc)
@@ -120,7 +122,6 @@ class Downloads(Features):
         self.workers = ThreadPoolExecutor(max_workers=3, thread_name_prefix='share')
         self.parser = core.Parser(lambda: self.settings, self.core_log, workers=3)
         self.manager = core.DownloadManager(lambda: self.settings, self.task_changed, self.core_log)
-        self.accounts = Accounts(self)
         for task in task_store.load():
             self.manager.restore(task)
 
@@ -257,6 +258,14 @@ class Downloads(Features):
         if not isinstance(text, str) or not text.strip():
             raise InputError('请粘贴要解析的链接')
         text = self.core.unwrap_links(text)
+        telegram, telegram_error = [], ''
+        if re.search(r'(?i)(?:telegram|t)\.(?:me|dog)/|tg://', text):
+            try:
+                split = self.pan.call('tgSplit', text=text)
+                telegram = [link['url'] for link in split['links'] or ()]
+                text = split['rest']
+            except PanError as exc:
+                telegram_error = str(exc)
         shares, unknown = [], []
         candidates = [match.group().rstrip('.,;:!?)]}>') for match in LINK_TEXT.finditer(text)]
         pan_urls = list(dict.fromkeys(url for url in candidates if PAN_LINK.match(url)))
@@ -278,7 +287,9 @@ class Downloads(Features):
                           if (link['provider'], (link.get('extra') or {}).get('kind')) != ('torrent', 'file')]
                 unknown = detected['unknown']
                 urls = [u for u in urls if not PAN_LINK.match(u)]
-        if not (urls or shares or unknown):
+        if not (urls or shares or unknown or telegram):
+            if telegram_error:
+                raise PanError(telegram_error)
             raise InputError(self.core.no_link_reason(text) or '没有找到可识别的链接')
         with self.lock:
             ids = []
@@ -294,7 +305,7 @@ class Downloads(Features):
                 job_id = self.new_job('share', url)
                 ids.append(job_id)
                 self.update(job_id, state='error', error=share_error)
-            return {'ids': ids}
+            return {'ids': ids, 'telegram': telegram, 'telegramError': telegram_error}
 
     def new_job(self, kind, url, **data):
         job_id = str(next(self.sequence))

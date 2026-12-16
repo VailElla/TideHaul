@@ -31,5 +31,6 @@
 .account-dialog .account-choice:has(:checked) { background: var(--accent-bg); }
 .account-dialog .account-choice img { max-width: 72px; max-height: 64px; }
 .account-dialog .account-list { max-height: 41dvh; overflow: auto; }
-.account-dialog .hint { margin-top: 4px; font-size: .92rem; }
+.account-dialog [hidden] { display: none; }
+.account-dialog .hint { white-space: pre-line; margin-top: 4px; font-size: .92rem; }
 .account-dialog .account-nav { margin-bottom: 10px; }

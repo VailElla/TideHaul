@@ -12,7 +12,6 @@ import segno
 from app import bili_lists, bilibili, browser, core, login_check, secure_store, site_login, tg
 from app.config import BROWSERS
 from .cloud import Cloud
-from .pan import PanError
 
 
 class AccountError(ValueError):
@@ -51,14 +50,10 @@ class Accounts:
         self.lock = threading.RLock()
         self.qr = {}
         self.window = None
+        self.bili_info = None
         self.cloud = Cloud(downloads)
         self.telegram = Telegram(self.pan, downloads.folder, self.cloud)
         browser.prefer(self.settings.login_browser)
-        if downloads.pan_version:
-            try:
-                self.proxy_changed()
-            except PanError as exc:
-                downloads.pan_error = public_error(exc)
         self.stop = threading.Event()
         self.renewal = threading.Thread(target=self.renew, name='bili-renew', daemon=True)
         self.renewal.start()
@@ -66,7 +61,7 @@ class Accounts:
     def renew(self):
         while not self.stop.is_set():
             try:
-                bilibili.ensure_fresh()
+                self.bili_info = bilibili.ensure_fresh()
             except Exception:
                 pass  # A transport failure isn't expiry; explicit checks report it.
             if self.stop.wait(6 * 3600):
@@ -87,6 +82,9 @@ class Accounts:
             action = text(body, 'action', 64)
             if action == 'list':
                 return self.list()
+            if action == 'cloudGuide':
+                from app import cloud_guide
+                return {'intro': cloud_guide.INTRO, 'steps': cloud_guide.STEPS, 'faq': cloud_guide.FAQ}
             if action.startswith('cloud'):
                 return self.cloud.handle(action, body)
             if action.startswith('tg'):
@@ -112,7 +110,7 @@ class Accounts:
             if action == 'checkSite':
                 key = text(body, 'site')
                 if key == 'bilibili.com':
-                    account = bilibili.ensure_fresh()
+                    account = self.bili_info = bilibili.ensure_fresh()
                     return {'message': ('未登录' if not account else '登录已失效，请重新登录' if account.get('expired') else
                                         f"登录有效：{account['name']} · {account['vip_label'] or '不是大会员'}")}
                 return self.check_site(site_for(body), body.get('force') is True)
@@ -135,7 +133,7 @@ class Accounts:
         imports = [name for name in core.cookie_file_names() if not name.startswith(core.SITE_PREFIX)]
         cookies = core.folder_cookies()
         sites = {s.key: s for s in [*site_login.SITES, *site_login.listed()]}
-        result = {'bili': bilibili.is_logged_in(), 'biliExpires': bilibili.sessdata_expires(),
+        result = {'bili': bilibili.is_logged_in(), 'biliInfo': self.bili_info, 'biliExpires': bilibili.sessdata_expires(),
                   'sites': [{'key': s.key, 'name': s.name, 'use': s.use, 'saved': s.key in saved,
                              'present': bool(login_check.login_cookies(s.key, cookies))} for s in sites.values()],
                   'browsers': [name for name, _ in browser.installed()], 'browser': self.settings.login_browser,
@@ -147,6 +145,28 @@ class Accounts:
         else:
             result['panError'] = public_error(self.downloads.pan_error or '网盘引擎尚未启动')
         return result
+
+    def refresh_shares(self, provider):
+        self.downloads.refresh_shares(provider)
+
+    def refresh_videos(self, key):
+        downloads = self.downloads
+        with downloads.lock:
+            for job_id, job in downloads.jobs.items():
+                view = job['view']
+                if view['kind'] != 'video' or view['state'] not in ('error', 'ready') or job.get('discard'):
+                    continue
+                url = view['url']
+                if key == 'bilibili.com':
+                    host = urlsplit(url).hostname or ''
+                    if not any(login_check.match(host, k) for k in ('bilibili.com', 'b23.tv')):
+                        continue
+                elif view['state'] != 'error' or getattr(site_login.guess(url), 'key', '') != key:
+                    continue
+                job['videos'] = []
+                view.update(state='pending', error='', raw='', action='', site='', videos=[])
+                view.pop('playlist', None)
+                downloads.submit_video(job_id, url)
 
     def check_site(self, site, force):
         got = login_check.check(site.key, self.settings, saved=site_login.logged_in(site.key), force=force)
@@ -160,6 +180,8 @@ class Accounts:
             name = 'import_' + secrets.token_hex(5)
             secure_store.save_cookies(str(Path(core.COOKIE_DIR) / (name + '.bin')), jar)
             login_check.forget()
+            for key, _ in login_check.sites_in(jar):
+                self.refresh_videos(key)
             return {'count': len(jar), 'sites': [s for _, s in login_check.sites_in(jar)]}
         if action == 'cookieRemove':
             name = text(body, 'name')
@@ -212,6 +234,7 @@ class Accounts:
             if ((site.names and not site_login.has_login(site, cookies)) or
                     not site_login.save(site, cookies, name)):
                 raise AccountError(f'没有检测到 {site.name} 的登录，请完成网站验证后再关闭窗口')
+            self.refresh_videos(site.key)
             return self.check_site(site, True)
         if action == 'siteLogout':
             site = site_for(body)
@@ -246,8 +269,11 @@ class Accounts:
                 result = {'state': 'confirmed' if state == bilibili.SUCCESS else state, 'message': message}
                 if state == bilibili.SUCCESS:
                     login_check.forget('bilibili.com')
+                    self.refresh_videos('bilibili.com')
             else:
                 result = self.pan.call('pollQR', provider=provider, qrId=session)
+            if result['state'] == 'confirmed' and provider != 'bili':
+                self.refresh_shares(provider)
             if result['state'] not in ('waiting', 'scanned'):
                 self.qr.pop(provider)
             return result
@@ -255,6 +281,7 @@ class Accounts:
             self.qr.pop(provider, None)
             if provider == 'bili':
                 bilibili.logout()
+                self.bili_info = None
                 login_check.forget('bilibili.com')
             else:
                 self.pan.call('logout', provider=provider)
@@ -262,6 +289,7 @@ class Accounts:
         if action == 'loginToken' and provider in ('baidu', 'quark', 'pan123'):
             result = self.pan.call(action, provider=provider, token=text(body, 'token').strip())
             self.qr.pop(provider, None)
+            self.refresh_shares(provider)
             return result
         if action == 'refreshAccount' and provider != 'bili':
             return self.pan.call(action, provider=provider, force=body.get('force') is True)
@@ -277,15 +305,33 @@ class Telegram:
         self.sessions = {}
         self.lock = threading.Lock()
 
+    @staticmethod
+    def mark_downloaded(items, folder):
+        for item in items or ():
+            path = folder / item['name']
+            try:
+                item['downloaded'] = (path.parent == folder and path.is_file()
+                                      and path.stat().st_size == item['size'])
+            except OSError:
+                item['downloaded'] = False
+
     def handle(self, action, body):
         if action == 'tgDetect':
             return {'links': [link['url'] for link in self.pan.call(action, text=text(body, 'text'))]}
         if action == 'tgDialogs':
             return {'items': self.pan.call(action, timeout=90) or []}
         if action == 'tgOpen':
-            result = self.pan.call(action, url=text(body, 'url'), timeout=90)
+            url = text(body, 'url')
+            result = self.pan.call(action, url=url, timeout=90)
+            post = result.get('post')
+            counts = result.get('counts') or {}
+            key = f"tg:{result['peerId']}" + (f'/{post}' if post else '')
+            info = ' · '.join(f'{tg.KIND_NAMES[k]} {counts[k]}' for k in tg.KINDS if counts.get(k))
+            self.cloud.downloads.history.add_parse('pan', key, result['title'], 'Telegram', '',
+                                                    url if post else result['url'], info, sum(counts.values()))
             with self.lock:
                 self.sessions[result['sessionId']] = self.folder / 'Telegram' / tg.safe_dir_name(result['title'])
+            self.mark_downloaded(result.get('postItems'), self.sessions[result['sessionId']])
             return result
         if action in ('tgScan', 'tgDownload', 'tgThumbs', 'tgClose'):
             session = text(body, 'sessionId')
@@ -302,7 +348,9 @@ class Telegram:
                 kind = text(body, 'kind')
                 if kind not in tg.KINDS:
                     raise AccountError('请选择媒体类型')
-                return self.pan.call(action, sessionId=session, kind=kind, limit=tg.SCAN_BATCH, timeout=90)
+                result = self.pan.call(action, sessionId=session, kind=kind, limit=tg.SCAN_BATCH, timeout=90)
+                self.mark_downloaded(result.get('items'), folder)
+                return result
             ids = body.get('ids')
             if not isinstance(ids, list) or not ids or not all(isinstance(i, str) and i.isdigit() for i in ids):
                 raise AccountError('请先选择要下载的消息')

@@ -355,9 +355,11 @@ async function poll() {
 }
 
 async function parseText(text) {
-  await request('/api/parse', {text});
+  const result = await request('/api/parse', {text});
   selectTab('results', true);
   await refresh();
+  if (result.telegram?.length) await window.showTelegram(result.telegram);
+  if (result.telegramError) throw new Error(result.telegramError);
 }
 
 for (const [index, tab] of tabs.entries()) {
