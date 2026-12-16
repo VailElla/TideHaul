@@ -235,7 +235,9 @@ def current_version(block=True):
     mod = sys.modules.get('yt_dlp.version')
     if getattr(mod, '__version__', None):
         return mod.__version__
-    v = _version_from_file()
+    # PyInstaller stores version.py in its module archive. Reading the copied
+    # distribution metadata avoids racing an in-progress lazy import on startup.
+    v = _version_from_file() or (not override_active() and bundled_version())
     if v:
         return v
     if not block and 'yt_dlp' in sys.modules:      # 别的线程正在导入，不要在这里等
