@@ -1869,15 +1869,15 @@ def existing_variant(path, video=False):
 
 
 def fetch_file(ydl, urls, headers, dest, on_bytes=None, should_stop=None, chunk=256 * 1024):
-    """下载一个小文件（图片 / 实况视频）：先写 dest.part，下完改名。地址依次试，网站返回网页（不是图片 / 视频）也算失败。
+    """下载一个小文件（图片 / 实况视频）：先写本轮独立临时目录，下完改名。地址依次试，网站返回网页（不是图片 / 视频）也算失败。
     扩展名和文件真实格式不符时按真实格式改名。on_bytes(增加的字节数)：失败时会把这个地址已经报过的字节数减回去。
     返回 (文件大小, 最终路径)。"""
-    from yt_dlp.networking import Request
     with tempfile.TemporaryDirectory(dir=os.path.dirname(dest), prefix='.gallery-') as work:
         return _fetch_image(ydl, urls, headers, dest, on_bytes, should_stop, chunk, os.path.join(work, 'slide.part'))
 
 
 def _fetch_image(ydl, urls, headers, dest, on_bytes, should_stop, chunk, tmp):
+    from yt_dlp.networking import Request
     clean = {k: v for k, v in (headers or {}).items() if k.lower() not in ('cookie', 'range')}
     last = None
     for url in urls:

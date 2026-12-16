@@ -1,4 +1,5 @@
 """End-to-end adapters exercised on local media, without provider accounts."""
+import io
 import os
 from pathlib import Path
 import shutil
@@ -112,6 +113,27 @@ class LanFeatures(unittest.TestCase):
             self.assertIn('download', done)
             self.assertEqual(len(done['outputs']), 1)
         self.assertEqual(len(d.history.recent()), 2)
+
+    def test_gallery_transfer_uses_private_stage(self):
+        path = self.d.folder / 'image.png'
+        prior = self.d.folder / 'image.png.part'
+        prior.write_bytes(b'other download')
+        data = b'\x89PNG\r\n\x1a\n' + bytes(50)
+        def response(request):
+            self.assertEqual(request.url, 'https://example.org/image.png')
+            resp = io.BytesIO(data)
+            resp.headers = {'Content-Type': 'image/png'}
+            return resp
+        ydl = Mock()
+        ydl.urlopen.side_effect = response
+        args = ydl, ['https://example.org/image.png'], {}, str(path)
+        with self.assertRaises(core._Stopped):
+            core.fetch_file(*args, should_stop=lambda: True)
+        self.assertFalse(path.exists())
+        self.assertEqual(core.fetch_file(*args), (len(data), str(path)))
+        self.assertEqual(path.read_bytes(), data)
+        self.assertEqual(prior.read_bytes(), b'other download')
+        self.assertEqual(set(self.d.folder.iterdir()), {path, prior})
 
     def test_gallery_cancel_preserves_replaced_slide(self):
         d = self.d
