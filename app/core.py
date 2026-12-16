@@ -883,6 +883,7 @@ class QualityOption:
     streams: list = field(default_factory=list)   # [(format_id, 预估大小)]
     convert: str = ''      # 下载后转换成：mp3 / flac（音频）、gif（X 的动图）
     limit: int = 0         # 存成 GIF 时压到多少字节以内，0 = 不压
+    pinned_codec: str = ''
 
 
 _STD_RES = (144, 240, 360, 480, 540, 576, 720, 1080, 1440, 2160, 4320)
@@ -907,6 +908,16 @@ def codec_family(vcodec):
 
 
 _HINT_VCODEC = {'H.265': 'hvc1', 'H.264': 'avc1', 'AV1': 'av01', 'VP9': 'vp09'}
+
+
+def check_source(option, info):
+    if not option.pinned_codec:
+        return
+    fid = option.streams[0][0]
+    stream = next((f for f in info.get('formats') or [info] if f.get('format_id') == fid), None)
+    if not stream or codec_family(stream.get('vcodec')) != option.pinned_codec or short_side(stream) != option.res:
+        name = _CODEC_LABEL.get(option.pinned_codec, option.pinned_codec)
+        raise ValueError(f'视频源已不提供所选的 {name} 格式（ID {fid}），请重新解析后选择')
 
 
 def _apply_sniff_hint(info, extra):
@@ -1116,7 +1127,7 @@ def gif_options(info):
                       format=fid, kind='video', res=res, size=size, streams=streams)]
 
 
-def build_options(info, codec_pref='compat', merge_audio=None, hdr=True):
+def build_options(info, codec_pref='compat', merge_audio=None, hdr=True, *, native=False):
     """merge_audio：限制哪些音轨可以和视频合并（手机版：MP4 只能配 AAC）；所有音轨仍会列在「仅音频」里。
     hdr=False：不列 HDR / 杜比视界版本（设置里关掉「解析 HDR 版本」）。"""
     if info.get('vd_gallery'):
@@ -1173,10 +1184,16 @@ def build_options(info, codec_pref='compat', merge_audio=None, hdr=True):
             note, level = f['format_note'], f['quality']
         key = (f.get('quality') or 0, 0, '', '') if tiered else (res, level, '' if dr == 'SDR' else dr, note)
         groups.setdefault(key, []).append(f)
-    groups = {k: pick_format(fs, codec_pref, duration) for k, fs in groups.items()}
+    tiers = groups
+    groups = {k: pick_format(fs, codec_pref, duration) for k, fs in tiers.items()}
+    if native:
+        # Keep upstream's auto choice and ordering intact. Expose each actual source stream,
+        # including different bitrates of the same family, under its original tier.
+        groups = {(*key, str(f['format_id'])): f for key, choices in tiers.items() for f in choices
+                  if codec_family(f.get('vcodec')) and f.get('format_id') and not f.get('has_drm')}
 
     options = []
-    for (_, fps_tag, dr, _note), f in sorted(
+    for (_, fps_tag, dr, _note, *_), f in sorted(
             groups.items(), key=lambda kv: (kv[0][0], kv[0][1], bool(kv[0][2]), kv[0][3]), reverse=True):
         fam = codec_family(f.get('vcodec'))
         res = short_side(f)
@@ -1219,8 +1236,14 @@ def build_options(info, codec_pref='compat', merge_audio=None, hdr=True):
             parts.append(fmt_size(total) if total else '大小未知')
         if not _has_audio(f) and not best_audio:
             parts.append('无音轨')
+        if native:
+            parts.append(f'ID {fid}')
+            tag += '-' + _CODEC_LABEL.get(fam, fam) + '-' + re.sub(r'[^a-zA-Z0-9_.-]', '_', str(fid))
         options.append(QualityOption(label=' · '.join(parts), tag=tag.replace(' ', ''), format=selector,
-                                     kind='video', res=res, size=total, streams=streams))
+                                     kind='video', res=res, size=total, streams=streams,
+                                     pinned_codec=fam if native else ''))
+    if native:
+        return options
 
     # 仅音频：每条音轨都列出来（编码 · 码率 · 大小），无损 / 杜比放最前；同编码同码率的只留一个
     def audio_label(a, sz, ext=None):
@@ -1988,6 +2011,8 @@ class DownloadManager:
             tmpl = os.path.join(platform_dir, tmpl)
         elif s.subfolder == 'platform_uploader':
             tmpl = os.path.join(platform_dir, '%(uploader,channel,creator|未知作者).40s', tmpl)
+        if task.option.pinned_codec and '{quality}' not in FILENAME_TEMPLATES[s.filename_template][1]:
+            tmpl = tmpl.replace('.%(ext)s', ' [' + task.tag.replace('%', '%%') + '].%(ext)s')
         return os.path.join(task.out_dir, tmpl)
 
     def _build_opts(self, task, logger):
@@ -2060,7 +2085,7 @@ class DownloadManager:
     _LOCKED_RE = re.compile(r'WinError 32|being used by another process|另一个程序正在使用此文件', re.I)
 
     def _download(self, task):
-        task.stage, task.error, task._stream_progress = '', '', {}
+        task.stage, task.error, task.error_raw, task._stream_progress = '', '', '', {}
         task.speed, task.eta = 0, None
         task.recorded, task.ended, task.began = 0.0, False, _now_name()       # 中途重新解析、重试时名字不变，不会留下两份封面
         if task.option.kind == 'gallery':
@@ -2092,6 +2117,7 @@ class DownloadManager:
             t0 = time.monotonic()
             task._frag.next_round()      # 上一轮一直下不下来的分片，这一轮再不行就跳过（见 fragfix.py）
             try:
+                check_source(task.option, info)
                 with new_ydl(self._build_opts(task, logger)) as ydl:
                     task._expected_name = ydl.prepare_filename(info)
                     first_name = first_name or task._expected_name
@@ -2334,6 +2360,7 @@ class DownloadManager:
         if new.get('_type') == 'playlist' or not (new.get('formats') or new.get('url')):
             raise y.DownloadError(f'重新解析 {url} 没有拿到下载地址')
         new.update({k: old[k] for k in _IDENTITY_KEYS if k in old})
+        check_source(task.option, new)
         task.video.info = new
         return new
 
@@ -2570,7 +2597,7 @@ class DownloadManager:
             task.extras.append('burned')
             self.log('info', f'[任务{task.id}] 已生成弹幕版（{fps}帧，用时 {time.monotonic() - t0:.0f} 秒）→ '
                              f'{os.path.basename(out)}')
-            if not s.keep_original:
+            if not s.keep_original and not task.option.pinned_codec:
                 os.remove(task.filepath)
                 task.filepath = out
         except InterruptedError:

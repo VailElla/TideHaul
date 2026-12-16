@@ -297,17 +297,14 @@ class Downloads(Features):
                 job = self.jobs[job_id]
                 videos = job['videos']
                 videos.append(video)
-                human, auto = self.core.pick_subtitles(video.info, self.settings.sub_langs)
                 url = video.info.get('webpage_url') or video.url
                 result = {'title': video.title, 'platform': video.platform, 'duration': video.duration,
                           'url': url, 'uploader': video.uploader, 'locked': video.locked,
                           'live': bool(video.info.get('is_live')), 'cover': bool(video.info.get('thumbnail')),
                           'danmaku': self.core.has_danmaku(video.info), 'comments': comments.supported(url),
-                          'subtitles': [self.core.sub_name(k, k in auto) for k in human + auto],
                           'gallery': [{k: item[k] for k in ('i', 'width', 'height', 'live')}
                                       for item in self.core.gallery_items(video.info)],
-                          'options': [{'label': opt.label, 'size': opt.size, 'kind': opt.kind,
-                                       'res': opt.res, 'convert': opt.convert} for opt in video.options]}
+                          **self.video_options(video)}
                 result['details'] = details.as_text(video.title, details.rows(result, details.collect(video.info)))
                 self.history.add_parse('video', history.video_key(video.info), video.title, video.platform,
                                        video.uploader, url, self.core.short_summary(video.info, video.options))
@@ -443,6 +440,8 @@ class Downloads(Features):
             if type(quality) is not int or not 0 <= quality < len(video.options):
                 raise InputError('请选择要下载的格式')
             option = video.options[quality]
+            if 'format' in body and (option.format != body['format'] or option.pinned_codec != body.get('pinned', '')):
+                raise InputError('视频源格式已变化，请重新选择')
             section = body.get('section')
             if section is not None:
                 start, end = map(float, section)
@@ -450,6 +449,8 @@ class Downloads(Features):
                     raise InputError('请填写有效的片段时间')
                 section = (start, end)
             precise = bool(body.get('precise') and section)
+            if option.pinned_codec and precise:
+                raise InputError('精确剪切需要重新编码。保留原编码请选择快速剪切')
             pick = tuple(sorted(set(body['pick']))) if body.get('pick') else None
             duplicate = next((task for task in self.manager.tasks if task.status in self.store.UNFINISHED
                               and task.section == section and task.precise == precise and task.pick == pick
@@ -457,7 +458,8 @@ class Downloads(Features):
                               and task.option.format == option.format and task.option.tag == option.tag), None)
             if duplicate:
                 return {'task': f'video:{duplicate.id}', 'existing': duplicate.status}
-            task = self.core.DownloadTask(video, option, self.settings.download_dir, self.settings.save_cover)
+            from copy import copy
+            task = self.core.DownloadTask(copy(video), option, self.settings.download_dir, self.settings.save_cover)
             task.section, task.precise, task.pick = section, precise, pick
             task.save_subs = self.settings.save_subs
             task.overwrite = bool(body.get('overwrite'))

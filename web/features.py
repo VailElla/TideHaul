@@ -19,6 +19,28 @@ PAN_PREFS = ('maxConcurrent', 'connsPerTask', 'speedLimitKB', 'maxAutoRetries', 
 
 
 class Features:
+    def video_options(self, video):
+        from app import details
+        s = self.settings
+        info = video.info
+        auto = self.core.build_options(info, s.codec_preference, hdr=s.show_hdr)
+        native = [] if info.get('vd_gallery') or info.get('vd_gif') else self.core.build_options(
+            info, s.codec_preference, hdr=s.show_hdr, native=True)
+        video.options = auto + native
+        codecs = {f.get('format_id'): details.codec_name(f.get('vcodec')) for f in info.get('formats') or [info]}
+        human, translated = self.core.pick_subtitles(info, s.sub_langs)
+        return {'options': [{'label': o.label, 'size': o.size, 'kind': o.kind, 'res': o.res, 'convert': o.convert,
+                             'codec': codecs.get(o.streams[0][0], '') if o.streams and o.kind == 'video' else '',
+                             'pinned': o.pinned_codec, 'format': o.format} for o in video.options],
+                'subtitles': [self.core.sub_name(k, k in translated) for k in human + translated]}
+
+    def refresh_options(self):
+        for key, job in self.jobs.items():
+            videos = job['view'].get('videos')
+            if videos:
+                self.update(key, videos=[dict(row, **self.video_options(video))
+                                         for row, video in zip(videos, job['videos'])])
+
     def preferences(self, body):
         from app import config, core_update
         with self.lock:
@@ -32,6 +54,8 @@ class Features:
                 self.settings.save()
                 vars(self.settings).update(vars(config.Settings.load()))
                 self.manager._schedule()
+                if any(key in fields for key in ('codec_preference', 'show_hdr', 'sub_langs')):
+                    self.refresh_options()
             values = {k: getattr(self.settings, k) for k in PREFERENCES}
         pan = {}
         if self.pan_version:
