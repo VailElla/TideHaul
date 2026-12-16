@@ -111,6 +111,18 @@ class ArtifactTest(unittest.TestCase):
         self.file = self.folder / '成品 #1.html'
         self.file.write_bytes(b'original')
 
+    def test_renamed_completion_matches_open_handle(self):
+        # A finished download is renamed after being written, so creation and
+        # metadata change time need not coincide on Windows.
+        partial = self.folder / 'media.part'
+        partial.write_bytes(b'media')
+        os.utime(partial, (1_600_000_000, 1_600_000_000))
+        final = partial.rename(self.folder / 'media.mp4')
+        mark = files.identity(self.folder, final, 5)
+        self.assertTrue(mark)
+        with files.open_file(self.folder, final, mark) as (stream, size):
+            self.assertEqual(stream.read(size), b'media')
+
     def test_reject_unfinished_or_replaced_files(self):
         mark = files.identity(self.folder, self.file, 8)
         self.assertTrue(mark)

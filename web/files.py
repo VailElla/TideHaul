@@ -11,7 +11,10 @@ from urllib.parse import quote
 
 def fingerprint(info):
     # Completion identity, not a content checksum. Never send filesystem IDs to clients.
-    fields = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    # Windows Python 3.13 reports creation time as ctime on paths but change
+    # time on handles. Use creation time explicitly on both sides of a rename.
+    stamp = info.st_birthtime_ns if os.name == 'nt' else info.st_ctime_ns
+    fields = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, stamp)
     return hashlib.sha256(str(fields).encode('ascii')).hexdigest()
 
 
