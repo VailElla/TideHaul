@@ -10,6 +10,13 @@ from pathlib import Path
 
 from . import danmaku
 
+# This allowlist is independent of the dispatcher's own OS. Workers still have
+# to probe the full ASS → MP4 path before advertising any of these encoders.
+CODECS = {'h264': 'H.264', 'av1': 'AV1', 'hevc': 'HEVC'}
+TAGS = {'h264': 'avc1', 'av1': 'av01', 'hevc': 'hvc1'}
+ENCODER_CODEC = {f'{codec}_{backend}': codec for codec in CODECS for backend in ('nvenc', 'qsv', 'vaapi')}
+ENCODER_CODEC.update(libx264='h264', h264_amf='h264', h264_videotoolbox='h264', hevc_videotoolbox='hevc')
+
 
 def platform_module():
     if sys.platform == 'darwin':
@@ -28,6 +35,8 @@ def candidates(cap):
     encoders = module.candidates(cap) if module else {}
     encoders['libx264'] = ['-c:v:0', 'libx264', '-preset', 'faster', '-crf', '23', '-maxrate', f'{cap}k',
                            '-bufsize', f'{cap * 2}k', '-pix_fmt:v:0', 'yuv420p']
+    for name, args in encoders.items():
+        args.extend(['-tag:v:0', TAGS[ENCODER_CODEC[name]]])
     return encoders
 
 
@@ -38,6 +47,15 @@ def filters(encoder, fps):
     return pre, (f'fps={fps},' if fps else '') + 'ass=dm.ass' + suffix
 
 
+def timing(encoder, fps):
+    if fps:
+        return []
+    args = ['-fps_mode:v:0', 'passthrough']
+    if encoder == 'hevc_videotoolbox':
+        args += ['-enc_time_base:v:0', 'demux']
+    return args
+
+
 def probe(ffmpeg):
     speeds = {}
     with tempfile.TemporaryDirectory() as folder:
@@ -46,13 +64,18 @@ def probe(ffmpeg):
         for name, args in candidates(4500).items():
             pre, filt = filters(name, 0)
             cmd = [str(ffmpeg), '-nostdin', '-v', 'error', '-y', *pre, '-f', 'lavfi', '-i',
-                   'testsrc2=size=1280x720:rate=30:duration=2', '-filter:v:0', filt, *args, 'test.mp4']
+                   'testsrc2=size=1280x720:rate=30:duration=2', '-filter:v:0', filt,
+                   *timing(name, 0), *args, 'test.mp4']
             try:
                 start = time.monotonic()
                 subprocess.run(cmd, cwd=folder, capture_output=True, check=True, timeout=20,
                                creationflags=danmaku._NO_WINDOW | danmaku._LOW_PRIORITY)
-                speeds[name] = round(60 / (time.monotonic() - start), 2)
-            except (OSError, subprocess.SubprocessError):
+                elapsed = time.monotonic() - start
+                width, height, rate, length, codec, fmt = media(ffmpeg, Path(folder, 'test.mp4'))
+                if ((width, height, rate) == (1280, 720, 30) and 1.95 <= length <= 2.05
+                        and codec == ENCODER_CODEC[name] and 'mp4' in fmt):
+                    speeds[name] = round(60 / elapsed, 2)
+            except (OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError, ZeroDivisionError):
                 continue
     return speeds
 

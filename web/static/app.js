@@ -259,9 +259,13 @@ function renderTask(task) {
   if (task.rendering && ['paused', 'failed', 'canceled'].includes(task.state)) {
     const choices = element('div', '', 'row-actions');
     buttons.append(action('更换处理设备', async () => {
-      const {nodes} = await nodeList(true);
-      choices.replaceChildren(element('span', '保留原编码器选择，用以下设备重试：'));
-      for (const n of nodes.filter(item => item.online)) {
+      const {nodes, codecs, probing} = await nodeList(true);
+      const matches = name => codecs[name] === task.burnCodec && (task.burnEncoder === 'auto' ||
+        (task.burnEncoder === 'hardware' && name !== 'libx264') || task.burnEncoder === name);
+      const targets = nodes.filter(n => n.online && Object.keys(n.speeds).some(matches));
+      choices.replaceChildren(element('span', targets.length ? '保留原输出格式及编码器选择，用以下设备重试：' :
+        (probing ? '本机正在试编，请稍后重选。' : '没有支持原输出格式及编码器的在线设备。')));
+      for (const n of targets) {
         choices.append(action(nodeLabel(n), async () => {
           if (n.id !== 'local' && !confirm(`发送原片和弹幕到 ${n.name} 并重新烧录？`)) return;
           await request('/api/task-action', {task: task.id, action: 'resume', device: n.id});

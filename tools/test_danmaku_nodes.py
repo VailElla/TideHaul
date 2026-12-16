@@ -8,6 +8,7 @@ import threading
 import time
 import unittest
 from http.server import ThreadingHTTPServer
+from os import environ
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -72,9 +73,48 @@ class NodesTest(unittest.TestCase):
         self.assertFalse(nodes.ranking(devices, 'local', 'hardware', 1000, 100))
         self.assertFalse(nodes.ranking(devices, self.client.node, 'h264_nvenc', 1000, 100))
 
-    def prepare(self):
+    def test_output_is_not_source_or_fastest_other_codec(self):
+        self.d.nodes.local = {'libx264': 20, 'hevc_videotoolbox': 30}
+        self.poll['speeds'].update(av1_nvenc=500, hevc_qsv=80, av1_untrusted=1000)
+        self.client.call('poll', **self.poll)
+        snapshot = self.d.node_action({'action': 'list'})
+        devices = snapshot['nodes']
+        self.assertEqual(snapshot['codecs']['hevc_videotoolbox'], 'hevc')
+        self.assertNotIn('av1_untrusted', devices[1]['speeds'])
+        for codec, expected in [('h264', 'libx264'), ('hevc', 'hevc_qsv'), ('av1', 'av1_nvenc')]:
+            self.assertEqual(nodes.ranking(devices, 'auto', 'auto', 1000, 100, codec)[0][2], expected)
+        self.assertEqual(nodes.ranking(devices, 'auto', 'auto', 1000, 10**9, 'hevc')[0][2], 'hevc_videotoolbox')
+        self.video.options[0].pinned_codec = 'av1'
+        request = dict(self.request, burn=True, device='auto')
+        for extra in ({}, {'burnCodec': 'hevc'}, {'burnCodec': 'av1'}, {'burnCodec': 'h264'}):
+            self.d.download_video({**request, **extra})
+        tasks = self.d.manager.tasks
+        self.assertEqual([t.burn_codec for t in tasks], ['h264', 'hevc', 'av1'])
+        self.assertEqual(len({core.DownloadManager._outtmpl(t, self.d.settings) for t in tasks}), 3)
+        task_store.save(tasks)
+        self.addCleanup(task_store.save, [])
+        for saved, current in zip(task_store.load(), tasks, strict=True):
+            self.assertTrue(saved.keep_original)
+            self.assertEqual(saved.option.pinned_codec, 'av1')
+            self.assertEqual(saved.burn_codec, current.burn_codec)
+            view = self.d.video_task(saved)
+            self.assertEqual(view['burnCodec'], saved.burn_codec)
+            self.assertIn(danmaku_encoders.CODECS[saved.burn_codec], view['detail'])
+        for extra in ({'burnCodec': 'vp9'}, {'burnCodec': []}, {'encoder': 'av1_nvenc'},
+                      {'burnCodec': 'av1', 'encoder': 'libx264'}, {'burnCodec': 'av1', 'device': 'local'}):
+            with self.subTest(extra=extra), self.assertRaises(server.InputError):
+                self.d.download_video({**request, **extra, 'fps': 60})
+
+    def test_probe_checks_actual_output(self):
+        sample = (1280, 720, 30, 2, 'h264', 'mp4')
+        with patch.object(danmaku_encoders, 'candidates', return_value={'av1_qsv': [], 'libx264': []}), \
+                patch.object(subprocess, 'run'), patch.object(danmaku_encoders, 'media', return_value=sample):
+            self.assertEqual(set(danmaku_encoders.probe('ffmpeg')), {'libx264'})
+
+    def prepare(self, codec='h264', encoder='libx264', local=False):
         d = self.d
-        d.download_video(dict(self.request, burn=True, fps=0, device=self.client.node, encoder='libx264', keep=True))
+        device = 'local' if local else self.client.node
+        d.download_video(dict(self.request, burn=True, fps=0, device=device, burnCodec=codec, encoder=encoder, keep=True))
         t = d.manager.tasks[0]
         d.manager = core.DownloadManager(lambda:d.settings, d.task_changed, lambda *_: None)
         d.manager.renderer = d.nodes
@@ -109,6 +149,93 @@ class NodesTest(unittest.TestCase):
         self.assertEqual(task.status, expected, task.error)
         self.assertFalse(self.d.nodes.active)
         self.assertFalse(list(self.d.folder.glob('.render-*')))
+
+    def test_changed_capability_stops_before_transferring(self):
+        key = self.client.node
+        job = {'ready': True, 'claimed': False, 'spec': {'encoder': 'av1_nvenc'}}
+        self.d.nodes.active[key] = job
+        response, data = self.client.call('poll', **self.poll)
+        self.assertFalse(response or data or job['claimed'])
+        self.assertIn('能力已变化', job['failure'])
+
+    def test_wrong_return_codec_not_published(self):
+        self.poll['speeds']['av1_nvenc'] = 200
+        self.client.call('poll', **self.poll)
+        t = self.prepare('av1', 'auto')
+        Path(t.filepath).write_bytes(b'source')
+        with patch('app.core.ffmpeg_dir', return_value='/unused'), patch('app.core.os.path.isfile', return_value=True), \
+                patch('app.danmaku_encoders.media', return_value=(320,240,30,1,'h264','mp4')):
+            spec = self.claim(t)
+            self.assertEqual(spec['encoder'], 'av1_nvenc')
+            for index in (0, 1):
+                self.client.call('get', job=spec['job'], index=index, offset=0)
+            self.client.call('put', b'wrong codec', job=spec['job'], size=11, offset=0)
+            self.client.call('done', job=spec['job'])
+            self.finished(t, core.FAILED)
+        self.assertIn('校验失败', t.error)
+        self.assertFalse(t.burned_path)
+        self.assertTrue(Path(t.filepath).is_file())
+        self.assertFalse(self.d.history.recent())
+
+    @unittest.skipUnless(environ.get('TIDEHAUL_TEST_VT') == '1', 'real VideoToolbox test not requested')
+    def test_real_hevc_local(self):
+        self.check_hevc(local=True)
+
+    @unittest.skipUnless(environ.get('TIDEHAUL_TEST_VT') == '1', 'real VideoToolbox test not requested')
+    def test_real_hevc_return(self):
+        self.check_hevc(local=False)
+
+    def check_hevc(self, local):
+        ffmpeg = shutil.which('ffmpeg')
+        speeds = danmaku_encoders.probe(ffmpeg)
+        self.assertIn('hevc_videotoolbox', speeds)
+        self.assertNotIn('av1', {danmaku_encoders.ENCODER_CODEC[name] for name in speeds})
+        self.d.nodes.local = self.poll['speeds'] = speeds
+        self.client.call('poll', **self.poll)
+        t = self.prepare('hevc', 'auto', local=local)
+        subprocess.run(['ffmpeg','-v','error','-f','lavfi','-i','testsrc2=s=320x240:r=30',
+                        '-t','1','-c:v','libx264',t.filepath],check=True)
+        if local:
+            t.status = core.PAUSED
+            self.d.manager.resume(t)
+        else:
+            spec = self.claim(t)
+            self.assertEqual(spec['encoder'], 'hevc_videotoolbox')
+            node.process(self.client, spec, ffmpeg, self.work, speeds)
+        self.finished(t, core.DONE)
+        self.assertEqual(danmaku_encoders.media(ffmpeg, t.burned_path)[4], 'hevc')
+        self.assertEqual(danmaku_encoders.media(ffmpeg, t.filepath)[4], 'h264')
+        self.assertIn('hevc_videotoolbox · 输出 HEVC', t.note)
+        row, = self.d.history.recent()
+        self.assertIn('HEVC', str(row))
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg not installed')
+    def test_real_av1_return_fixture(self):
+        # Simulate an AV1-capable peer on CI. libsvtav1 creates the fixture
+        # only; it is deliberately not a production candidate or fallback.
+        encoders = subprocess.check_output(['ffmpeg', '-hide_banner', '-encoders'], text=True)
+        filters = subprocess.check_output(['ffmpeg', '-hide_banner', '-filters'], text=True)
+        if 'libsvtav1' not in encoders or 'libx264' not in encoders or ' ass ' not in filters:
+            self.skipTest('AV1 fixture requires libsvtav1, libx264 and libass')
+        self.poll['speeds']['av1_nvenc'] = 200
+        self.client.call('poll', **self.poll)
+        t = self.prepare('av1', 'auto')
+        subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=320x240:r=30',
+                        '-t', '1', '-c:v', 'libx264', t.filepath], check=True, timeout=15)
+        spec = self.claim(t)
+        self.assertEqual(spec['encoder'], 'av1_nvenc')
+        for index, name in enumerate(('src.mp4', 'dm.ass')):
+            _, data = self.client.call('get', job=spec['job'], index=index, offset=0)
+            (self.work / name).write_bytes(data)
+        subprocess.run(['ffmpeg', '-v', 'error', '-i', 'src.mp4', '-vf', 'ass=dm.ass', '-c:v', 'libsvtav1',
+                        '-preset', '10', '-tag:v', 'av01', 'fixture.mp4'], cwd=self.work,
+                       capture_output=True, check=True, timeout=20)
+        data = (self.work / 'fixture.mp4').read_bytes()
+        self.client.call('put', data, job=spec['job'], size=len(data), offset=0)
+        self.client.call('done', job=spec['job'])
+        self.finished(t, core.DONE)
+        self.assertEqual(Path(t.burned_path).read_bytes(), data)
+        self.assertIn('输出 AV1', t.note)
 
     def test_lease_disconnect_cancel_restart_and_changed_input(self):
         t = self.prepare()
@@ -222,6 +349,11 @@ class NodesTest(unittest.TestCase):
             self.assertIn('解除配对', t.error)
             self.assertEqual(t.burn_device, self.client.node)
             local.assert_not_called()
+            d.nodes.local = {'hevc_videotoolbox': 20}
+            with self.assertRaisesRegex(server.InputError, '原编码器'):
+                d.task_action(dict(action, device='local'))
+            self.assertEqual(t.burn_device, self.client.node)
+            d.nodes.local = self.poll['speeds']
             d.task_action(dict(action, device='local'))
             self.finished(t, core.FAILED)
             local.assert_called_once()

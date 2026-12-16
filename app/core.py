@@ -22,6 +22,7 @@ from pathlib import Path
 
 from . import bilibili, clip, collection, core_update, danmaku, explain, fastdl, fragfix, login_check, runtime_update, secure_store
 from .config import DATA, FILENAME_TEMPLATES, ROOT, ffmpeg_dir
+from .danmaku_encoders import CODECS
 
 # yt-dlp 首次导入较慢（冷启动可达数秒），延迟到第一次使用或后台预加载时再导入，让窗口先显示出来
 _yt = None
@@ -1675,6 +1676,7 @@ class DownloadTask:
         self.burn_danmaku = None
         self.danmaku_fps = None
         self.burn_device, self.burn_encoder = 'local', 'auto'
+        self.burn_codec = 'h264'
         self.burn_pending = None
         self.keep_original = None
         self.original_ready = False
@@ -1708,6 +1710,8 @@ class DownloadTask:
         label = self.option.tag
         if self.save_danmaku and self.burn_danmaku is not None and self.danmaku_area:
             style = ('烧录' + (str(self.danmaku_fps) if self.danmaku_fps else '原帧率')) if self.burn_danmaku else '外挂'
+            if self.burn_danmaku:
+                style += ' ' + CODECS[self.burn_codec]
             label += f'] [{style} {self.danmaku_area}%'
         if not self.section:
             return label

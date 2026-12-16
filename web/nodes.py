@@ -13,16 +13,18 @@ from . import files
 from .node_wire import CHUNK, seal, unseal, store
 
 LEASE = 20
-ENCODERS = {'libx264', 'h264_vaapi', 'h264_qsv', 'h264_nvenc', 'h264_amf', 'h264_videotoolbox'}
+ENCODERS = frozenset(danmaku_encoders.ENCODER_CODEC)
 
 
-def ranking(nodes, target, encoder, frames, size):
+def ranking(nodes, target, encoder, frames, size, codec='h264'):
     """Estimate seconds from comparable 720p frames and both directions of network IO."""
     scores = []
     for node in nodes:
         if not node['online'] or target not in ('auto', node['id']):
             continue
         for name, speed in node['speeds'].items():
+            if danmaku_encoders.ENCODER_CODEC.get(name) != codec:
+                continue
             if encoder == 'hardware' and name == 'libx264':
                 continue
             if encoder not in ('auto', 'hardware', name):
@@ -71,7 +73,7 @@ class Nodes:
         if action == 'list':
             if self.local is None and not self.probing.locked():
                 threading.Thread(target=self.probe, daemon=True).start()
-            return {'nodes': self.list(), 'probing': self.local is None}
+            return {'nodes': self.list(), 'probing': self.local is None, 'codecs': danmaku_encoders.ENCODER_CODEC}
         with self.lock:
             if action == 'pair':
                 self.code, self.expires = secrets.token_urlsafe(24), time.monotonic() + 180
@@ -131,6 +133,9 @@ class Nodes:
                 raise ValueError('invalid rate')
             seen.update(time=time.monotonic(), speeds=speeds, rate=meta['rate'])
             if job and job['ready'] and not job['claimed'] and not job.get('failure'):
+                if job['spec']['encoder'] not in speeds:
+                    job['failure'] = '节点编码能力已变化，请刷新设备后重试'
+                    return {}, b''
                 job['claimed'] = True
                 job['heartbeat'] = job['start'] = time.monotonic()
                 return job['spec'], b''
@@ -229,9 +234,9 @@ class Nodes:
                 nodes = self.list()
                 if target not in ('local', 'auto') and target not in self.devices:
                     raise RuntimeError('所选节点已解除配对，未切换设备，请重新选择处理设备后重试')
-                scores = ranking(nodes, target, encoder, frames, size)
+                scores = ranking(nodes, target, encoder, frames, size, task.burn_codec)
                 if not scores:
-                    raise RuntimeError('所选节点离线或编码器不可用，未切换设备')
+                    raise RuntimeError(f'所选节点离线或不支持 {danmaku_encoders.CODECS[task.burn_codec]}，未切换设备或格式')
                 free = next((item for item in scores if item[1] not in self.active), None)
                 if free:
                     estimate, key, actual, transfer = free
@@ -243,6 +248,7 @@ class Nodes:
             raise InterruptedError()
         try:
             label = next(n['name'] for n in nodes if n['id'] == key) + ' · ' + actual
+            label += ' · 输出 ' + danmaku_encoders.CODECS[task.burn_codec]
             def progress(text):
                 update(f'{label} · {text} · 预计共 {estimate:.1f}s（传输 {transfer:.1f}s）')
             start = time.monotonic()
@@ -255,7 +261,7 @@ class Nodes:
                 job['spec'] = dict(job=secrets.token_hex(16), duration=duration, fps=fps, encoder=actual)
                 io = self._remote(key, job, video, ass, out, marks, progress, stop)
             w, h, r, length, codec, fmt = danmaku_encoders.media(self.ffmpeg, out)
-            if ((width, height) != (w, h) or 'mp4' not in fmt or codec != 'h264' or not math.isfinite(length)
+            if ((width, height) != (w, h) or 'mp4' not in fmt or codec != task.burn_codec or not math.isfinite(length)
                     or abs(length - duration) > max(1, duration * .01) or abs(r - (fps or rate)) > max(1, (fps or rate) * .02)):
                 raise RuntimeError('弹幕版格式、帧率或时长校验失败')
             danmaku_encoders.verify_subtitles(self.ffmpeg, video, out)

@@ -119,7 +119,7 @@ function videoControls(variant, video, job, index) {
     clip.hidden = ['gif','gallery'].includes(chosen.kind) || chosen.convert === 'gif';
     precise.disabled = Boolean(chosen.pinned);
     if (precise.disabled) precise.checked = false;
-    info.textContent = [chosen.pinned ? '指定原流' : '自动', chosen.codec, chosen.format,
+    info.textContent = [chosen.pinned ? '指定原流' : '自动', chosen.codec && `源编码 ${chosen.codec}`, chosen.format,
       chosen.pinned && video.danmaku && mode.value === 'burn' ? '保留原流，另存重编码弹幕版' : '',
       video.subtitles.length ? '字幕：' + video.subtitles.join('、') : ''].filter(Boolean).join(' · ');
   };
