@@ -1,7 +1,7 @@
 """B站扫码登录 + 登录自动续期。
 
 核心从 TideHaul 数据目录（TIDEHAUL_DATA_ROOT）读取加密的 Cookie 和续期令牌。
-Web 界面不提供扫码登录，也不迁移旧版登录信息。
+只管理当前 Web 数据目录的登录，不从旧版迁移。
 B站网页登录的 SESSDATA 有效期较短，网页版靠 refresh_token 定期换新；这里按同样的流程自动续期。
 """
 import http.cookiejar
@@ -347,6 +347,6 @@ def logout():
         except Exception:  # noqa: BLE001 - 注销失败也要删本地信息
             pass
     with _lock:
-        for path in (COOKIE_PATH, META_PATH, _OLD_META, *_OLD_PATHS):
+        for path in (COOKIE_PATH, META_PATH):
             secure_store.remove(path)
         secure_store.forget(COOKIE_PATH)

@@ -17,10 +17,11 @@ class PanError(RuntimeError):
 
 
 class PanEngine:
-    def __init__(self, binary, data_dir, download_dir, version, on_completed=None):
+    def __init__(self, binary, data_dir, download_dir, version, on_completed=None, key=None):
         self.on_completed = on_completed
         self.command = [str(binary), '-data', str(data_dir), '-download', str(download_dir),
-                        '-app-version', version, '-non-interactive']
+                        '-app-version', version]
+        self.key = key
         self.process = None
         self.readers = set()
         self.lock = threading.RLock()
@@ -34,7 +35,12 @@ class PanEngine:
         if self.process and self.process.poll() is None:
             return self.process
         try:
-            process = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            env = os.environ.copy()
+            env.pop('PAN_ENGINE_KEY', None)
+            if self.key:
+                env['PAN_ENGINE_KEY'] = self.key
+            # Upstream diagnostics on stderr can contain signed provider URLs.
+            process = subprocess.Popen(self.command, env=env, stderr=subprocess.DEVNULL, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                        text=True, encoding='utf-8', bufsize=1,
                                        # Web handles terminal Ctrl+C and requests an orderly shutdown.
                                        start_new_session=os.name == 'posix',

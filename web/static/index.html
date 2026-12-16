@@ -5,7 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>TideHaul</title>
   <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/accounts.css">
   <script src="/app.js" defer></script>
+  <script src="/accounts.js" defer></script>
 </head>
 <body>
   <header class="topbar">
@@ -26,6 +28,7 @@
         <label class="visually-hidden" for="source">分享链接或文字</label>
         <textarea id="source" name="source" rows="4" placeholder="在这里粘贴链接或分享文案" spellcheck="false" required></textarea>
         <div class="form-actions">
+          <button id="accounts-open" type="button" class="secondary">账号与备份</button>
           <button id="paste" type="button" class="secondary">从剪贴板粘贴</button>
           <button id="parse" type="submit" class="primary">开始解析</button>
         </div>

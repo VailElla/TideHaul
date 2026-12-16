@@ -33,6 +33,8 @@ PAN_LINK = re.compile(
     r'(?:123pan\.(?:com|cn)|123(?:684|865|912|592)\.com)/|https?://[^?#]+\.torrent(?:[?#]|$)', re.I)
 CONTENT = {
     '/': ('index.html', 'text/html; charset=utf-8'),
+    '/accounts.js': ('accounts.js', 'text/javascript; charset=utf-8'),
+    '/accounts.css': ('accounts.css', 'text/css; charset=utf-8'),
     '/features.js': ('features.js', 'text/javascript; charset=utf-8'),
     '/app.js': ('app.js', 'text/javascript; charset=utf-8'),
     '/style.css': ('style.css', 'text/css; charset=utf-8'),
@@ -90,6 +92,10 @@ class Downloads(Features):
         from app.config import DATA, Settings, ffmpeg_dir
         from app.history import History
 
+        from .accounts import Accounts
+        from .vault import configure
+
+        key = configure(DATA)
         self.core = core
         self.store = task_store
         self.settings = Settings.load()
@@ -98,7 +104,7 @@ class Downloads(Features):
         self.ffmpeg = bool(ffmpeg_dir())
         self.history = History()
         self.pan = PanEngine(pan_binary, Path(DATA) / 'pan', self.folder / '网盘', APP_VERSION,
-                             on_completed=self.pan_completed)
+                             on_completed=self.pan_completed, key=key)
         self.pan_error = ''
         try:
             self.pan_version = self.pan.call('ping', timeout=4)
@@ -114,8 +120,12 @@ class Downloads(Features):
         self.workers = ThreadPoolExecutor(max_workers=3, thread_name_prefix='share')
         self.parser = core.Parser(lambda: self.settings, self.core_log, workers=3)
         self.manager = core.DownloadManager(lambda: self.settings, self.task_changed, self.core_log)
+        self.accounts = Accounts(self)
         for task in task_store.load():
             self.manager.restore(task)
+
+    def account_action(self, body):
+        return self.accounts.handle(body)
 
     @staticmethod
     def core_log(level, message):
@@ -136,6 +146,11 @@ class Downloads(Features):
                     if task.save_cover and task._covers is not None:
                         paths.extend(self.manager._cover_files(task) - task._covers)
                     self.record_outputs(f'video:{self.records[task.id]}', (p for p in paths if p != task.filepath))
+                    try:
+                        self.accounts.cloud.completed(f'video:{self.records[task.id]}', task.filepath,
+                                                      task.video.title, task.video.platform, getattr(task, 'cloud', False), paths)
+                    except (ValueError, OSError):
+                        log.error('Cannot register completed video for backup')
             self.store.save_async(list(self.manager.tasks))
 
     def overview(self):
@@ -185,6 +200,9 @@ class Downloads(Features):
         mark = files.identity(self.folder, item['filePath'], item['size'])
         if mark:
             self.history.record_pan_artifact(item['id'], item['filePath'], mark)
+
+        if hasattr(self, 'accounts'):
+            self.accounts.cloud.completed('pan:' + item['id'], item['filePath'], item['name'], item['provider'])
 
     def pan_identity(self, item):
         if item['status'] == 'completed':
@@ -423,6 +441,7 @@ class Downloads(Features):
         subfolder = job['view']['platform'] if self.settings.subfolder != 'none' else '网盘'
         result = self.pan.call('addShareTasks', timeout=90, sessionId=session, entries=entries,
                                saveDir=str(self.folder / subfolder))
+        self.accounts.cloud.track(result['added'] or [])
         return {'added': len(result['added']), 'errors': result['errors']}
 
     def download_video(self, body):
@@ -465,6 +484,7 @@ class Downloads(Features):
             task.overwrite = bool(body.get('overwrite'))
             task.save_danmaku = area != 0
             task.danmaku_area = area or None
+            task.cloud = self.accounts.cloud.wanted() if hasattr(self, 'accounts') else False
             self.manager.add(task)
             return {'task': f'video:{task.id}'}
 
@@ -517,12 +537,14 @@ class Downloads(Features):
             self.parser.pool.shutdown(cancel_futures=True)
             self.parser.slow.shutdown(cancel_futures=True)
             self.store.save(list(self.manager.tasks))
+            self.accounts.close()
 
 
 class Handler(BaseHTTPRequestHandler):
     server_version = f'{APP_NAME}/{APP_VERSION}'
     timeout = 5  # Bound idle sockets while the server waits for request handlers to exit.
     post_routes = {
+        '/api/accounts': 'account_action',
         '/api/preferences': 'preferences',
         '/api/core': 'core_action',
         '/api/library': 'library',
@@ -558,7 +580,7 @@ class Handler(BaseHTTPRequestHandler):
             data = json.dumps(data, ensure_ascii=False).encode('utf-8')
         self.response_headers(status, content_type, len(data))
         self.send_header('Content-Security-Policy',
-                         "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'")
+                         "default-src 'self'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'")
         self.end_headers()
         self.wfile.write(data)
 
