@@ -208,6 +208,7 @@ class NodesTest(unittest.TestCase):
         self.assertIn('hevc_videotoolbox · 输出 HEVC', t.note)
         row, = self.d.history.recent()
         self.assertIn('HEVC', str(row))
+        self.assert_history_media(t)
 
     @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg not installed')
     def test_real_av1_return_fixture(self):
@@ -236,6 +237,7 @@ class NodesTest(unittest.TestCase):
         self.finished(t, core.DONE)
         self.assertEqual(Path(t.burned_path).read_bytes(), data)
         self.assertIn('输出 AV1', t.note)
+        self.assert_history_media(t)
 
     def test_lease_disconnect_cancel_restart_and_changed_input(self):
         t = self.prepare()
@@ -270,12 +272,22 @@ class NodesTest(unittest.TestCase):
             self.assertIn('已更改', resumed.error)
             self.assertFalse(self.d.history.recent())
 
-    def http_status(self, url):
+    def assert_history_media(self, t):
+        self.d.pan_version, self.d.pan_error, self.d.ffmpeg = '', '', True
+        row, = self.d.overview()['history']
+        self.assertEqual(row['id'], self.d.records[t.id])
+        output, = [item for item in row['outputs'] if item['name'] == Path(t.burned_path).name]
+        self.assertEqual(self.http_status(row['download'], Path(t.filepath).read_bytes()), 200)
+        self.assertEqual(self.http_status(output['download'], Path(t.burned_path).read_bytes()), 200)
+
+    def http_status(self, url, expected=None):
         conn = http.client.HTTPConnection(self.client.origin.netloc, timeout=3)
         try:
             conn.request('GET', url)
             response = conn.getresponse()
-            response.read()
+            data = response.read()
+            if expected is not None:
+                self.assertEqual(data, expected)
             return response.status
         finally:
             conn.close()
@@ -444,6 +456,7 @@ class NodesTest(unittest.TestCase):
         node.process(self.client, spec, shutil.which('ffmpeg'), self.work, self.poll['speeds'])
         self.finished(t, core.DONE)
         self.assertIn('workstation · libx264', t.note)
+        self.assert_history_media(t)
         self.assertFalse(list(self.work.glob('burn-*')))
         row, = self.d.history.recent()
         outputs = self.d.outputs(f"video:{row['id']}")

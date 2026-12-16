@@ -80,6 +80,43 @@ class PortableTest(web_test.WebTest):
             with self.subTest(fragment=fragment), self.assertRaises(ValueError):
                 check_notices(text.replace(fragment, ''))
 
+    def test_browser_pause_and_retry_routes(self):
+        from playwright.sync_api import sync_playwright
+
+        # Use actual page handlers, but no active recordings or physical devices.
+        snapshot = json.loads(self.request('/api/overview'))
+        snapshot['tasks'] = [dict(id='video:1', title='Live', state='running', live=True),
+                             dict(id='video:2', title='Movie', state='running'),
+                             dict(id='video:3', title='Render', state='failed', rendering=True,
+                                  burnCodec='hevc', burnEncoder='hevc_qsv')]
+        devices = dict(codecs={'hevc_qsv':'hevc', 'hevc_nvenc':'hevc', 'h264_qsv':'h264'}, nodes=[
+            dict(id=name, name=name, online=True, speeds={name: 20})
+            for name in ('hevc_qsv', 'hevc_nvenc', 'h264_qsv')])
+        actions = []
+        def record(route):
+            actions.append(route.request.post_data_json)
+            route.fulfill(json={})
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel='chrome')
+            page = browser.new_page(viewport={'width': 375, 'height': 768})
+            page.route('**/api/overview', lambda r: r.fulfill(json=snapshot))
+            page.route('**/api/nodes', lambda r: r.fulfill(json=devices))
+            page.route('**/api/task-action', record)
+            page.goto(self.origin)
+            page.click('#tab-tasks')
+            page.get_by_role('button', name='全部暂停', exact=True).click()
+            page.get_by_text('已跳过 1 项', exact=False).wait_for()
+            self.assertEqual(actions, [{'task':'video:2', 'action':'pause'}])
+            page.get_by_role('button', name='更换处理设备', exact=True).click()
+            page.get_by_role('button', name='hevc_qsv').wait_for()
+            for name in ('hevc_nvenc', 'h264_qsv'):
+                self.assertEqual(page.get_by_role('button', name=name).count(), 0)
+            page.once('dialog', lambda dialog: dialog.accept())
+            with page.expect_response('**/api/task-action'):
+                page.get_by_role('button', name='hevc_qsv').click()
+            self.assertEqual(actions[-1], {'task':'video:3', 'action':'resume', 'device':'hevc_qsv'})
+            browser.close()
+
     def test_browser_download(self):
         from playwright.sync_api import sync_playwright
 
@@ -153,6 +190,7 @@ def main(archive):
             sys.exit('Unexpected executable version')
         suite = unittest.TestSuite(PortableTest(name) for name in (
             'test_missing_notices_are_rejected', 'test_startup_and_static_assets', 'test_browser_download',
+            'test_browser_pause_and_retry_routes',
             'test_browser_request_checks', 'test_loopback_download_and_history', 'test_shared_origin_and_retrieval',
             'test_terminal_interrupt'))
         if not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful():
