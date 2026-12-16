@@ -141,7 +141,9 @@ function renderShare(job, card) {
       }));
       else row.append(element('span', entry.isDir ? '文件夹' : bytes(entry.size), 'muted'));
     });
-    list.replaceChildren(...Array.from(rows.children));
+    const fragment = document.createDocumentFragment();
+    while (rows.firstChild) fragment.append(rows.firstChild);
+    list.replaceChildren(fragment);
     if (!visible.length) list.append(element('p', query ? '没有匹配项' : '这个文件夹没有可列出的文件。', 'metadata'));
     list.scrollTop = 0;
     only.hidden = !query;
@@ -170,9 +172,10 @@ function renderShare(job, card) {
       state.warning = error.message;
     } finally {
       state.searching = false;
-      show();
+      state.show();
     }
   });
+  state.show = show;
   card.append(toolbar, status, crumb, list, summary, stage, controls);
   show();
 }

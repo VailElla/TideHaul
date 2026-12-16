@@ -377,9 +377,9 @@ function historyActions(card, item) {
     }));
     const sections = libraryData.sections.filter(s => s.kind === (item.kind || 'video'));
     const target = choose({'':'不分区', ...Object.fromEntries(sections.map(s => [s.id, s.name]))}, item.section_id ?? '', '分区');
-    controls.append(target, action('移至分区', () => libraryAction('move', {id, section:Number(target.value) || null})),
-      action('删除记录', () => libraryAction('delete', {id})));
+    controls.append(target, action('移至分区', () => libraryAction('move', {id, section:Number(target.value) || null})));
   }
+  controls.append(action('删除记录', () => libraryAction('delete', {id})));
   card.append(controls);
 }
 function renderLibrary(result) {

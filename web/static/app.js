@@ -331,6 +331,8 @@ async function refresh() {
   get('result-count').textContent = result.jobs.length || '';
   get('task-count').textContent = result.tasks.length || '';
   Object.assign(settings, result.display);
+  const activeShares = new Set(result.jobs.filter(job => job.kind === 'share').map(job => job.id));
+  for (const key of shareViews.keys()) if (!activeShares.has(key)) shareViews.delete(key);
   showJobs(result.jobs.map(job => job.videos ? {...job, display:result.display} : job));
   showTasks(result.tasks);
   renderLibrary(result);

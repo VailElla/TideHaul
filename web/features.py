@@ -130,7 +130,10 @@ class Features(Updates):
         elif cmd == 'move':
             (db.move_parses if parse else db.move)([row], section)
         elif cmd == 'delete':
-            (db.delete_parse if parse else db.delete)(row)
+            if not parse and isinstance(row, str) and row.startswith('pan:'):
+                db.delete_pan(row[4:])
+            else:
+                (db.delete_parse if parse else db.delete)(row)
         elif cmd == 'clear':
             (db.clear_parses if parse else db.clear)()
         elif cmd == 'details':
