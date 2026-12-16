@@ -87,8 +87,8 @@ class Settings:
     notify_sound: bool = True     # 全部下载完成时提示音
     open_dir_when_done: bool = False
     save_danmaku: bool = False    # 下 B站 视频时要不要弹幕。2.8 起默认不要（以前默认下成弹幕版，#32）；老用户存过的设置不变
-    burn_danmaku: bool = True     # 另外生成弹幕画进视频的高帧率「弹幕版」，任何播放器都流畅
-    danmaku_fps: int = 60
+    burn_danmaku: bool = False     # 另外生成弹幕画进视频的高帧率「弹幕版」，任何播放器都流畅
+    danmaku_fps: int = 0  # 0：跟随原片（含可变帧率）
     danmaku_area: int = 75        # 弹幕显示范围（DANMAKU_AREAS）
     danmaku_4k_60: bool = True    # 4K 及以上的视频，弹幕版最高 60 帧（4K 120 帧软件编码极慢，很多设备硬件解码不了）
     keep_original: bool = False   # 生成弹幕版后是否保留原视频和外挂弹幕

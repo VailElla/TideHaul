@@ -7,6 +7,7 @@
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/accounts.css">
   <script src="/app.js" defer></script>
+  <script src="/features.js" defer></script>
   <script src="/accounts.js" defer></script>
 </head>
 <body>
@@ -33,6 +34,10 @@
           <button id="parse" type="submit" class="primary">开始解析</button>
         </div>
       </form>
+      <div id="quick" class="row-actions"></div>
+      <div id="tools" class="row-actions"></div>
+      <input id="file-import" hidden type="file" multiple accept="image/*,.torrent,.txt,.url">
+      <dialog id="options"><div class="item-heading"><h2>设置</h2><form method="dialog"><button class="secondary">关闭</button></form></div><div id="preferences"></div></dialog>
     </section>
     <section class="workspace" aria-label="解析与下载">
       <div class="tabs" role="tablist" aria-label="工作区">
@@ -42,7 +47,11 @@
       </div>
       <div id="results" class="panel" role="tabpanel" aria-labelledby="tab-results" tabindex="0"><p class="empty">解析结果会显示在这里。</p></div>
       <div id="tasks" class="panel" role="tabpanel" aria-labelledby="tab-tasks" tabindex="0" hidden></div>
-      <div id="history" class="panel" role="tabpanel" aria-labelledby="tab-history" tabindex="0" hidden></div>
+      <div id="history" class="panel" role="tabpanel" aria-labelledby="tab-history" tabindex="0" hidden>
+        <div class="row-actions"><select id="library-kind" aria-label="历史类型"><option value="downloads">下载历史</option><option value="parses">解析历史</option></select>
+        <select id="sections" aria-label="分区"></select><input id="search" type="search" aria-label="搜索历史" placeholder="标题、链接、作者或平台"></div>
+        <div class="row-actions" id="library-tools"></div><div id="records"></div>
+      </div>
     </section>
     <p id="notice" class="notice" role="status" hidden></p>
     <footer><span id="directory"></span><span id="pan-status"></span></footer>

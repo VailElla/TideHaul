@@ -883,6 +883,7 @@ class QualityOption:
     streams: list = field(default_factory=list)   # [(format_id, 预估大小)]
     convert: str = ''      # 下载后转换成：mp3 / flac（音频）、gif（X 的动图）
     limit: int = 0         # 存成 GIF 时压到多少字节以内，0 = 不压
+    pinned_codec: str = ''
 
 
 _STD_RES = (144, 240, 360, 480, 540, 576, 720, 1080, 1440, 2160, 4320)
@@ -907,6 +908,16 @@ def codec_family(vcodec):
 
 
 _HINT_VCODEC = {'H.265': 'hvc1', 'H.264': 'avc1', 'AV1': 'av01', 'VP9': 'vp09'}
+
+
+def check_source(option, info):
+    if not option.pinned_codec:
+        return
+    fid = option.streams[0][0]
+    stream = next((f for f in info.get('formats') or [info] if f.get('format_id') == fid), None)
+    if not stream or codec_family(stream.get('vcodec')) != option.pinned_codec or short_side(stream) != option.res:
+        name = _CODEC_LABEL.get(option.pinned_codec, option.pinned_codec)
+        raise ValueError(f'视频源已不提供所选的 {name} 格式（ID {fid}），请重新解析后选择')
 
 
 def _apply_sniff_hint(info, extra):
@@ -1116,7 +1127,7 @@ def gif_options(info):
                       format=fid, kind='video', res=res, size=size, streams=streams)]
 
 
-def build_options(info, codec_pref='compat', merge_audio=None, hdr=True):
+def build_options(info, codec_pref='compat', merge_audio=None, hdr=True, *, native=False):
     """merge_audio：限制哪些音轨可以和视频合并（手机版：MP4 只能配 AAC）；所有音轨仍会列在「仅音频」里。
     hdr=False：不列 HDR / 杜比视界版本（设置里关掉「解析 HDR 版本」）。"""
     if info.get('vd_gallery'):
@@ -1173,10 +1184,16 @@ def build_options(info, codec_pref='compat', merge_audio=None, hdr=True):
             note, level = f['format_note'], f['quality']
         key = (f.get('quality') or 0, 0, '', '') if tiered else (res, level, '' if dr == 'SDR' else dr, note)
         groups.setdefault(key, []).append(f)
-    groups = {k: pick_format(fs, codec_pref, duration) for k, fs in groups.items()}
+    tiers = groups
+    groups = {k: pick_format(fs, codec_pref, duration) for k, fs in tiers.items()}
+    if native:
+        # Keep upstream's auto choice and ordering intact. Expose each actual source stream,
+        # including different bitrates of the same family, under its original tier.
+        groups = {(*key, str(f['format_id'])): f for key, choices in tiers.items() for f in choices
+                  if codec_family(f.get('vcodec')) and f.get('format_id') and not f.get('has_drm')}
 
     options = []
-    for (_, fps_tag, dr, _note), f in sorted(
+    for (_, fps_tag, dr, _note, *_), f in sorted(
             groups.items(), key=lambda kv: (kv[0][0], kv[0][1], bool(kv[0][2]), kv[0][3]), reverse=True):
         fam = codec_family(f.get('vcodec'))
         res = short_side(f)
@@ -1219,8 +1236,14 @@ def build_options(info, codec_pref='compat', merge_audio=None, hdr=True):
             parts.append(fmt_size(total) if total else '大小未知')
         if not _has_audio(f) and not best_audio:
             parts.append('无音轨')
+        if native:
+            parts.append(f'ID {fid}')
+            tag += '-' + _CODEC_LABEL.get(fam, fam) + '-' + re.sub(r'[^a-zA-Z0-9_.-]', '_', str(fid))
         options.append(QualityOption(label=' · '.join(parts), tag=tag.replace(' ', ''), format=selector,
-                                     kind='video', res=res, size=total, streams=streams))
+                                     kind='video', res=res, size=total, streams=streams,
+                                     pinned_codec=fam if native else ''))
+    if native:
+        return options
 
     # 仅音频：每条音轨都列出来（编码 · 码率 · 大小），无损 / 杜比放最前；同编码同码率的只留一个
     def audio_label(a, sz, ext=None):
@@ -1642,6 +1665,10 @@ class DownloadTask:
         self.save_subs = True
         self.save_danmaku = True
         self.danmaku_area = None
+        self.burn_danmaku = None
+        self.danmaku_fps = None
+        self.keep_original = None
+        self.original_ready = False
         self.sidecars = []
         self.extras = []
         self.subs_embedded = False  # 字幕已经放进视频文件里了
@@ -1668,9 +1695,13 @@ class DownloadTask:
     def tag(self):
         """清晰度标签；片段任务带上起止时间（写进文件名、历史记录）。精确剪切的也写明：同一段已经有快速剪的，
         再下一份精确的是另一个文件，名字一样的话会被当成「已存在」，同时下还会互相覆盖"""
+        label = self.option.tag
+        if self.save_danmaku and self.burn_danmaku is not None and self.danmaku_area:
+            style = ('烧录' + (str(self.danmaku_fps) if self.danmaku_fps else '原帧率')) if self.burn_danmaku else '外挂'
+            label += f'] [{style} {self.danmaku_area}%'
         if not self.section:
-            return self.option.tag
-        return f'{self.option.tag}] [片段 {clip.label(self.section)}' + (' 精确' if self.precise else '')
+            return label
+        return f'{label}] [片段 {clip.label(self.section)}' + (' 精确' if self.precise else '')
 
     @property
     def active(self):
@@ -1988,6 +2019,8 @@ class DownloadManager:
             tmpl = os.path.join(platform_dir, tmpl)
         elif s.subfolder == 'platform_uploader':
             tmpl = os.path.join(platform_dir, '%(uploader,channel,creator|未知作者).40s', tmpl)
+        if (task.section or task.option.pinned_codec or task.danmaku_area) and '{quality}' not in FILENAME_TEMPLATES[s.filename_template][1]:
+            tmpl = tmpl.replace('.%(ext)s', ' [' + task.tag.replace('%', '%%') + '].%(ext)s')
         return os.path.join(task.out_dir, tmpl)
 
     def _build_opts(self, task, logger):
@@ -2060,7 +2093,7 @@ class DownloadManager:
     _LOCKED_RE = re.compile(r'WinError 32|being used by another process|另一个程序正在使用此文件', re.I)
 
     def _download(self, task):
-        task.stage, task.error, task._stream_progress = '', '', {}
+        task.stage, task.error, task.error_raw, task._stream_progress = '', '', '', {}
         task.speed, task.eta = 0, None
         task.recorded, task.ended, task.began = 0.0, False, _now_name()       # 中途重新解析、重试时名字不变，不会留下两份封面
         if task.option.kind == 'gallery':
@@ -2092,6 +2125,7 @@ class DownloadManager:
             t0 = time.monotonic()
             task._frag.next_round()      # 上一轮一直下不下来的分片，这一轮再不行就跳过（见 fragfix.py）
             try:
+                check_source(task.option, info)
                 with new_ydl(self._build_opts(task, logger)) as ydl:
                     task._expected_name = ydl.prepare_filename(info)
                     first_name = first_name or task._expected_name
@@ -2278,6 +2312,7 @@ class DownloadManager:
         except Exception as e:  # noqa: BLE001
             errors.append(e)
         task.speed, task.eta = 0, None
+        task.sidecars.extend(created)
         if task._stop:
             for _job, p in pending:         # 下了一半的那几张（图片小，下次从头下）
                 try:
@@ -2306,7 +2341,6 @@ class DownloadManager:
             task.error_raw = raw
             self.log('warning', f'[任务{task.id}] 图文有 {len(errors)} 个文件下载失败：{raw[:200]}')
             return
-        task.sidecars.extend(created)
         task.filepath = task._expected_name
         if len(jobs) == 1:      # 只有一个文件：扩展名可能按真实格式改过
             task.filepath = (created[0] if created else existing_variant(task.filepath, video=jobs[0][4])) \
@@ -2334,6 +2368,7 @@ class DownloadManager:
         if new.get('_type') == 'playlist' or not (new.get('formats') or new.get('url')):
             raise y.DownloadError(f'重新解析 {url} 没有拿到下载地址')
         new.update({k: old[k] for k in _IDENTITY_KEYS if k in old})
+        check_source(task.option, new)
         task.video.info = new
         return new
 
@@ -2373,7 +2408,9 @@ class DownloadManager:
         s = self.get_settings()
         info = task.video.info
         task.extras = []
-        task.sidecars = []
+        if task.option.kind != 'gallery':
+            task.sidecars = []
+        task.original_ready = False
         task.danmaku_xml = task.burned_path = ''
         if task.option.kind == 'image' or not task.filepath:
             return
@@ -2440,7 +2477,8 @@ class DownloadManager:
         except Exception as e:  # noqa: BLE001
             self.log('warning', f'[任务{task.id}] 弹幕转换失败：{e}')
             return
-        if s.burn_danmaku and task.option.kind == 'video':
+        burn = s.burn_danmaku if task.burn_danmaku is None else task.burn_danmaku
+        if burn and task.option.kind == 'video':
             self._burn_danmaku(task, base, s, ass)
         final_base = os.path.splitext(task.filepath)[0]
         task.danmaku_xml = self._stash_danmaku_xml(xml, final_base, task.section, task.overwrite)
@@ -2538,7 +2576,7 @@ class DownloadManager:
         ff = os.path.join(ffmpeg_dir() or '', 'ffmpeg.exe' if os.name == 'nt' else 'ffmpeg')
         if not os.path.isfile(ff):
             return
-        fps = s.danmaku_fps if s.danmaku_fps in (60, 120) else 60
+        fps = s.danmaku_fps if task.danmaku_fps is None else task.danmaku_fps
         if fps > 60 and s.danmaku_4k_60:
             # 4K 120 帧：软件编码非常慢，而且生成的是 H.264 Level 6，很多手机、电视的硬件解码器放不了
             fmt = next((f for f in task.video.info.get('formats') or []
@@ -2547,7 +2585,9 @@ class DownloadManager:
                 fps = 60
                 self.log('info', f'[任务{task.id}] 4K 视频的弹幕版按 60 帧生成：4K 120 帧编码非常慢，生成的文件很多手机、电视也放不了'
                                  '（想要 120 帧可以在 设置 → 字幕与弹幕 里关掉「4K 视频的弹幕版最高 60 帧」）')
-        task.stage = f'弹幕版{fps}帧'
+        rate = f'{fps}帧' if fps else '原帧率'
+        task.original_ready = True
+        task.stage = f'弹幕版 · {rate}'
         self.on_update(task)
         last = [0.0]
 
@@ -2555,7 +2595,7 @@ class DownloadManager:
             now = time.monotonic()
             if now - last[0] >= 0.3:
                 last[0] = now
-                task.stage = f'弹幕版{fps}帧 {p * 100:.0f}%'
+                task.stage = f'弹幕版 · {rate} {p * 100:.0f}%'
                 self.on_update(task)
         t0 = time.monotonic()
         try:
@@ -2568,15 +2608,17 @@ class DownloadManager:
                 return
             task.burned_path = out
             task.extras.append('burned')
-            self.log('info', f'[任务{task.id}] 已生成弹幕版（{fps}帧，用时 {time.monotonic() - t0:.0f} 秒）→ '
+            self.log('info', f'[任务{task.id}] 已生成弹幕版（{rate}，用时 {time.monotonic() - t0:.0f} 秒）→ '
                              f'{os.path.basename(out)}')
-            if not s.keep_original:
+            keep = s.keep_original if task.keep_original is None else task.keep_original
+            if not keep and not task.option.pinned_codec:
                 os.remove(task.filepath)
                 task.filepath = out
         except InterruptedError:
             raise yt().DownloadCancelled()
         except Exception as e:  # noqa: BLE001 - 弹幕版失败不影响原视频
-            self.log('warning', f'[任务{task.id}] 生成弹幕版失败：{e}')
+            task.note = f'生成弹幕版失败：{e}'
+            self.log('warning', f'[任务{task.id}] {task.note}')
 
     DANMAKU_DIR = '弹幕数据'
 

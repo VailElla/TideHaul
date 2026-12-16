@@ -40,7 +40,7 @@ from web.server import Downloads
 
 class DownloadTest(unittest.TestCase):
     def test_paused_video_is_reused(self):
-        option = SimpleNamespace(format='mp4', tag='720p', size=1024)
+        option = core.QualityOption('720p', '720p', 'mp4', 'video', size=1024)
         video = core.ParsedVideo('https://example.invalid/video.mp4', {}, 'Test video', 'Web', 1, '', [option])
         task = core.DownloadTask(video, option, 'unused')
         task.status = core.PAUSED
@@ -65,7 +65,7 @@ class DownloadTest(unittest.TestCase):
 
     def test_shutdown_waits_for_final_callback_and_leaves_queue_paused(self):
         started, saving, release, closed = (threading.Event() for _ in range(4))
-        option = SimpleNamespace(format='mp4', tag='720p', size=1024)
+        option = core.QualityOption('720p', '720p', 'mp4', 'video', size=1024)
         video = core.ParsedVideo('https://example.invalid/video.mp4', {}, 'Test video', 'Web', 1, '', [option])
         running = core.DownloadTask(video, option, 'unused')
         queued = core.DownloadTask(video, option, 'unused')

@@ -258,7 +258,7 @@ def _has_cover(ffprobe, video):
         return False
 
 
-def burn(ffmpeg, video, ass_file, out_path, fps=60, duration=None, on_progress=None, should_stop=None):
+def burn(ffmpeg, video, ass_file, out_path, fps=0, duration=None, on_progress=None, should_stop=None):
     """把 ASS 弹幕按 fps 帧率画进视频；被取消时抛 InterruptedError。"""
     work = _work_dir(out_path)
     try:
@@ -271,7 +271,8 @@ def burn(ffmpeg, video, ass_file, out_path, fps=60, duration=None, on_progress=N
         maps = ['-map', '0:v:0', '-map', '0:a?'] + (
             ['-map', '0:v:1', '-c:v:1', 'copy', '-disposition:v:1', 'attached_pic'] if has_cover else [])
         cmd = [ffmpeg, '-hide_banner', '-v', 'error', '-y', '-i', os.path.abspath(video), *maps,
-               '-filter:v:0', f'fps={fps},ass=dm.ass',
+               '-filter:v:0', (f'fps={fps},' if fps else '') + 'ass=dm.ass',
+               *([] if fps else ['-fps_mode:v:0', 'passthrough']),
                *_encoder_args(ffprobe, os.path.abspath(video), fps),
                '-c:a', 'copy', '-movflags', '+faststart', '-progress', 'pipe:1', '-nostats', tmp_out]
         proc = subprocess.Popen(cmd, cwd=work, stdout=subprocess.PIPE, stderr=subprocess.PIPE,

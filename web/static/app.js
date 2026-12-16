@@ -19,6 +19,7 @@ function element(tag, text, css) {
 
 function notify(text, error = false) {
   const notice = get('notice');
+  (document.querySelector('dialog[open]') || document.body).append(notice);
   notice.textContent = text;
   notice.classList.toggle('error', error);
   notice.hidden = false;
@@ -90,34 +91,7 @@ function renderVideo(video, job, index) {
     if (!video.locked) variant.append(element('p', '没有可下载的格式', 'metadata'));
     return variant;
   }
-  const row = element('div', '', 'quality');
-  const select = document.createElement('select');
-  select.setAttribute('aria-label', video.title + '的下载格式');
-  for (const [i, option] of video.options.entries()) {
-    const node = element('option', option.label);
-    node.value = String(i);
-    select.append(node);
-  }
-  row.append(select);
-  const area = document.createElement('select');
-  if (video.danmaku) {
-    area.setAttribute('aria-label', video.title + '的弹幕范围');
-    for (const percent of [0, 10, 25, 50, 75, 100]) {
-      area.append(new Option(percent ? `弹幕 ${percent}%` : '不下载弹幕', percent));
-    }
-    area.value = '75';
-    row.append(area);
-  }
-  row.append(action('下载', async () => {
-    const body = {job: job.id, video: index, quality: Number(select.value)};
-    if (video.danmaku) body.danmakuArea = Number(area.value);
-    const result = await request('/api/download-video', body);
-    if (result.existing === 'paused') notify('任务已暂停，可在下载列表中继续');
-    else notify(result.existing ? '任务已在下载列表中' : '已加入下载队列');
-    selectTab('tasks', true);
-    await refresh();
-  }, true));
-  variant.append(row);
+  videoControls(variant, video, job, index);
   return variant;
 }
 
@@ -146,19 +120,18 @@ function renderPlaylist(playlist, job) {
   const container = document.createElement('details');
   container.open = true;
   container.append(element('summary', playlist.title + ' · ' + playlist.entries.length + ' 项'));
+  if (playlist.sources?.length) {
+    const sources = choose(Object.fromEntries(playlist.sources.map(s => [s.key, s.label])), playlist.source, '选择列表');
+    container.append(sources, action('切换列表', () => call('collection', {job, source: sources.value})));
+  }
+  if (playlist.lazy) container.append(action('获取列表', () => call('collection', {job})));
   if (playlist.entries.length) {
-    const list = pickList(playlist.entries);
-    const buttons = element('div', '', 'row-actions');
-    buttons.append(action('解析所选视频', async () => {
+    const list = pickList(playlist.entries.map((e, i) => ({...e, id: String(i)})));
+    container.append(pickTools(list), list, row(action('解析所选视频', async () => {
       const picked = selected(list);
       if (!picked.length) throw new Error('请先勾选视频');
-      if (playlist.entries[0].url) await parseText(picked.join('\n'));
-      else {
-        await request('/api/parse', {job, playlist: picked.map(Number)});
-        await refresh();
-      }
-    }, true));
-    container.append(list, buttons);
+      await call('parse', {job, playlist: picked.map(Number)});
+    }, true)));
   }
   return container;
 }
@@ -202,6 +175,7 @@ function renderJob(job) {
   const card = element('article', '', 'item');
   if (job.state === 'ready') {
     if (job.kind === 'share') renderShare(job, card);
+    else if (job.kind !== 'video') renderExtra(card, job);
     else {
       for (const [i, video] of (job.videos || []).entries()) card.append(renderVideo(video, job, i));
       if (job.playlist) card.append(renderPlaylist(job.playlist, job.id));
@@ -223,6 +197,7 @@ function renderJob(job) {
       card.append(row);
     }
   }
+  jobActions(card, job);
   return card;
 }
 
@@ -246,21 +221,39 @@ function renderTask(task) {
     progress.value = Math.min(1, fraction);
     progress.setAttribute('aria-label', '下载进度');
     card.append(progress);
-    const counter = [Math.floor(progress.value * 100) + '%'];
+    const counter = [];
+    if (task.state === 'merging') {
+      const burn = /([0-9.]+)%/.exec(task.stage);
+      if (burn) progress.value = Number(burn[1]) / 100;
+      else progress.removeAttribute('value');
+    } else if (task.live) {
+      progress.removeAttribute('value');
+      counter.push(`已录制 ${Math.floor(task.recorded || 0)} 秒`);
+    } else counter.push(Math.floor(progress.value * 100) + '%');
     if (task.downloaded) counter.push(bytes(task.downloaded) + (task.size > 0 ? ' / ' + bytes(task.size) : ''));
     if (task.speed) counter.push(bytes(task.speed) + '/s');
     if (task.stage) counter.push(task.stage);
+    if (task.eta) counter.push(`剩余 ${Math.round(task.eta)} 秒`);
     card.append(element('p', counter.join(' · '), 'metadata'));
   }
+  if (task.note || task.retry) card.append(element('p', task.note || task.retry, 'metadata'));
+  if (task.raw) card.append(disclosure('原始报错', task.raw));
+  appendOutputs(card, task);
   if (task.error) card.append(element('p', task.error, 'metadata error'));
   const buttons = element('div', '', 'row-actions');
-  if (task.download) buttons.append(retrieval(task));
+  if (task.original) {
+    const original = retrieval({...task, download:task.original});
+    original.textContent = '先保存原片';
+    buttons.append(original);
+  }
+  if (task.download) { buttons.append(retrieval(task)); window.appendPreview?.(buttons,task); }
+  window.appendPanBatch?.(card,task);
   const controls = {
     queued: [['暂停', 'pause'], ['取消', 'cancel']],
-    running: [['暂停', 'pause'], ['取消', 'cancel']],
+    running: [[task.live ? '结束并保存' : '暂停', 'pause'], ['取消', 'cancel']],
     paused: [['继续', 'resume'], ['取消', 'cancel']],
     failed: [['重试', 'resume']],
-    canceled: [['重试', 'resume']]
+    done: [], completed: [], exists: [], canceled: [['重试', 'resume']]
   };
   for (const [label, command] of controls[task.state] || []) {
     buttons.append(action(label, async () => {
@@ -268,6 +261,8 @@ function renderTask(task) {
       await refresh();
     }));
   }
+  if (!['queued', 'running', 'merging'].includes(task.state)) buttons.append(action('移出队列', () => call('task-action', {task: task.id, action: 'remove'})));
+  if (task.url) buttons.append(action('重新解析', () => parseText(task.url)));
   if (buttons.childElementCount) card.append(buttons);
   return card;
 }
@@ -280,8 +275,11 @@ function renderHistory(item) {
   if (item.download) {
     const buttons = element('div', '', 'row-actions');
     buttons.append(retrieval(item));
+    window.appendPreview?.(buttons,item);
     card.append(buttons);
   }
+  historyActions(card, item);
+  appendOutputs(card, item);
   return card;
 }
 
@@ -321,7 +319,7 @@ function listView(panel, render, empty) {
 
 const showJobs = listView(get('results'), renderJob, '解析结果会显示在这里。');
 const showTasks = listView(get('tasks'), renderTask, '下载任务会显示在这里。');
-const showHistory = listView(get('history'), renderHistory, '已下载的文件会显示在这里。');
+const showHistory = listView(get('records'), renderHistory, '已下载的文件会显示在这里。');
 
 async function refresh() {
   const sequence = ++refreshSequence;
@@ -330,16 +328,20 @@ async function refresh() {
   appliedSequence = sequence;
   get('service').classList.add('online');
   get('service').textContent = 'v' + result.version + (result.shared ? ' · 局域网共享' : ' · 本机运行中');
-  get('folder').hidden = Boolean(result.shared);
+  get('folder').hidden = false;
+  get('folder').textContent = result.shared ? '浏览成品' : '打开下载目录';
+  get('folder').dataset.shared = String(result.shared);
   get('sharing').hidden = !result.shared;
   get('directory').textContent = result.directory || '成品可在队列或历史中保存到此设备';
   const modules = [result.panError || '网盘引擎已就绪', result.ffmpeg ? '' : 'FFmpeg 未就绪'];
   get('pan-status').textContent = modules.filter(Boolean).join(' · ');
   get('result-count').textContent = result.jobs.length || '';
   get('task-count').textContent = result.tasks.length || '';
-  showJobs(result.jobs);
+  Object.assign(settings, result.display);
+  showJobs(result.jobs.map(job => job.videos ? {...job, display:result.display} : job));
   showTasks(result.tasks);
-  showHistory(result.history);
+  renderLibrary(result);
+  trackTasks(result.tasks);
 }
 
 async function poll() {
@@ -399,8 +401,9 @@ get('paste').addEventListener('click', async () => {
     notify('请长按输入框粘贴，或使用 Ctrl+V（macOS 用 ⌘V）', true);
   }
   source.focus();
+  if (source.value && settings.auto_parse_clipboard) get('parse-form').requestSubmit();
 });
 get('folder').addEventListener('click', () => {
+  if (get('folder').dataset.shared === 'true') { selectTab('history', true); return; }
   request('/api/open-folder', {}).catch(error => notify(error.message, true));
 });
-poll();
