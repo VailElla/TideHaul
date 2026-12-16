@@ -1667,6 +1667,8 @@ class DownloadTask:
         self.danmaku_area = None
         self.burn_danmaku = None
         self.danmaku_fps = None
+        self.burn_device, self.burn_encoder = 'local', 'auto'
+        self.burn_pending = None
         self.keep_original = None
         self.original_ready = False
         self.sidecars = []
@@ -1906,6 +1908,7 @@ def fetch_file(ydl, urls, headers, dest, on_bytes=None, should_stop=None, chunk=
 
 
 class DownloadManager:
+    renderer = None
     def __init__(self, get_settings, on_update, log):
         self.get_settings = get_settings
         self.on_update = on_update      # 回调(task)，在下载线程中调用
@@ -2096,6 +2099,9 @@ class DownloadManager:
         task.stage, task.error, task.error_raw, task._stream_progress = '', '', '', {}
         task.speed, task.eta = 0, None
         task.recorded, task.ended, task.began = 0.0, False, _now_name()       # 中途重新解析、重试时名字不变，不会留下两份封面
+        if task.burn_pending and self.renderer:
+            self._render_pending(task)
+            return
         if task.option.kind == 'gallery':
             return self._download_gallery(task)
         if not task.live:
@@ -2164,6 +2170,9 @@ class DownloadManager:
                 if task.option.convert == 'gif':
                     self._make_gif(task)
                 self._download_extras(task, logger)
+                if task.burn_pending and self.renderer:
+                    self._render_pending(task)
+                    return
                 self._finish(task, logger.already_downloaded and not (resumed or locked or reparsed))
                 return
             except y.DownloadCancelled:
@@ -2478,7 +2487,8 @@ class DownloadManager:
             self.log('warning', f'[任务{task.id}] 弹幕转换失败：{e}')
             return
         burn = s.burn_danmaku if task.burn_danmaku is None else task.burn_danmaku
-        if burn and task.option.kind == 'video':
+        deferred = burn and task.option.kind == 'video' and self.renderer is not None
+        if burn and task.option.kind == 'video' and not deferred:
             self._burn_danmaku(task, base, s, ass)
         final_base = os.path.splitext(task.filepath)[0]
         task.danmaku_xml = self._stash_danmaku_xml(xml, final_base, task.section, task.overwrite)
@@ -2489,6 +2499,8 @@ class DownloadManager:
                 return
             task.sidecars.append(base + '.danmaku.ass')
             task.extras.append('danmaku')
+            if deferred:
+                task.burn_pending = {'video': task.filepath, 'ass': task.sidecars[-1]}
             self.log('info', f'[任务{task.id}] 已保存弹幕 {n} 条 → {os.path.basename(base)}.danmaku.ass')
 
     # MKV 不嵌：它的封面是附件，重新封装后会变成一条普通的画面轨道（合并出来的都是 MP4，MKV 只有个别网站直接给）
@@ -2568,6 +2580,29 @@ class DownloadManager:
             self.log('warning', f'[任务{task.id}] 没删掉转换前的 MP4：{e}')
         task.stage = ''
 
+    def _render_pending(self, task):
+        """Retry just the render, never use a pre-existing video or ASS found by filename."""
+        task.status, task.note, task.stage = MERGING, '', '准备弹幕版'
+        task.filepath = task.burn_pending['video']
+        settings = self.get_settings()
+        ass = task.burn_pending['ass']
+        base = os.path.splitext(task.filepath)[0]
+        try:
+            self.renderer.check_inputs(task)
+            task.original_ready = True
+            self.on_update(task)
+            self._burn_danmaku(task, base, settings, ass)
+            if not task.burned_path:
+                raise RuntimeError(task.note or '未生成弹幕版，请检查同名文件与 FFmpeg')
+            task.burn_pending = None
+            self._finish(task)
+        except Exception as exc:
+            if task._stop or isinstance(exc, InterruptedError):
+                task.status = CANCELED if task._stop == 'cancel' else PAUSED
+            else:
+                task.status, task.error = FAILED, str(exc)
+            task.stage = ''
+
     def _burn_danmaku(self, task, base, s, ass):
         """生成「弹幕版」：弹幕画进视频并升到 60/120 帧，VLC 等任何播放器里都和网页版一样顺滑。"""
         out = f'{base} [弹幕版].mp4'
@@ -2601,12 +2636,22 @@ class DownloadManager:
         t0 = time.monotonic()
         try:
             dur = (task.section[1] - task.section[0]) if task.section else task.video.info.get('duration')
-            staged = os.path.join(os.path.dirname(ass), 'burned.mp4')
-            danmaku.burn(ff, task.filepath, ass, staged, fps=fps,
-                         duration=dur, on_progress=progress,
-                         should_stop=lambda: bool(task._stop))
-            if not self._publish_extra(staged, out, task.overwrite):
-                return
+            def update(stage):
+                task.stage = f'{rate} · {stage}'
+                self.on_update(task)
+            with tempfile.TemporaryDirectory(dir=os.path.dirname(ass), prefix='.render-') as tmp:
+                staged = os.path.join(tmp, 'burned.mp4')
+                if self.renderer:
+                    self.renderer.render(task, ass, staged, fps, update)
+                    self.renderer.check_inputs(task)
+                else:
+                    danmaku.burn(ff, task.filepath, ass, staged, fps=fps,
+                                 duration=dur, on_progress=progress,
+                                 should_stop=lambda: bool(task._stop))
+                if task._stop:
+                    raise InterruptedError()
+                if not self._publish_extra(staged, out, task.overwrite):
+                    return
             task.burned_path = out
             task.extras.append('burned')
             self.log('info', f'[任务{task.id}] 已生成弹幕版（{rate}，用时 {time.monotonic() - t0:.0f} 秒）→ '
@@ -2616,8 +2661,12 @@ class DownloadManager:
                 os.remove(task.filepath)
                 task.filepath = out
         except InterruptedError:
+            if self.renderer:
+                raise
             raise yt().DownloadCancelled()
         except Exception as e:  # noqa: BLE001 - 弹幕版失败不影响原视频
+            if self.renderer:
+                raise
             task.note = f'生成弹幕版失败：{e}'
             self.log('warning', f'[任务{task.id}] {task.note}')
 

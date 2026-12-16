@@ -50,7 +50,7 @@ def slim_info(info, option):
 def _snapshot(tasks):
     items = []
     for t in tasks:
-        if t.status not in UNFINISHED or t.live:        # 直播不能接着录：录到的部分已经是能放的文件了
+        if (t.status not in UNFINISHED and not (t.burn_pending and t.status == core.FAILED)) or t.live:        # 直播不能接着录：录到的部分已经是能放的文件了
             continue
         v = t.video
         slim = getattr(t, '_slim_info', None)
@@ -61,8 +61,10 @@ def _snapshot(tasks):
                       'duration': v.duration, 'uploader': v.uploader, 'locked': v.locked},
             'option': asdict(t.option),
             'out_dir': t.out_dir, 'save_cover': t.save_cover, 'save_subs': t.save_subs,
+            'burn_device': t.burn_device, 'burn_encoder': t.burn_encoder,
+            'burn_pending': dict(t.burn_pending, xml=t.danmaku_xml) if t.burn_pending and 'marks' in t.burn_pending else None,
             'danmaku_fps': t.danmaku_fps, 'keep_original': t.keep_original,
-            'burn_danmaku': t.burn_danmaku, 'sidecars': t.sidecars if t.option.kind == 'gallery' else [],
+            'burn_danmaku': t.burn_danmaku, 'sidecars': t.sidecars if t.option.kind == 'gallery' or t.burn_pending else [],
             'danmaku_area': t.danmaku_area, 'cloud': getattr(t, 'cloud', False),
             'save_danmaku': t.save_danmaku, 'overwrite': t.overwrite, 'section': t.section, 'precise': t.precise,
             'pick': list(t.pick) if t.pick else None,
@@ -163,6 +165,11 @@ def load():
             video.options = [option]
             t = core.DownloadTask(video, option, it['out_dir'], save_cover=it.get('save_cover', False))
             t.save_subs = it.get('save_subs', True)
+            t.burn_device = it.get('burn_device', 'local')
+            t.burn_encoder = it.get('burn_encoder', 'auto')
+            t.burn_pending = it.get('burn_pending')
+            if t.burn_pending:
+                t.filepath, t.danmaku_xml = t.burn_pending['video'], t.burn_pending['xml']
             t.danmaku_fps = it.get('danmaku_fps')
             t.keep_original = it.get('keep_original')
             t.burn_danmaku = it.get('burn_danmaku')
