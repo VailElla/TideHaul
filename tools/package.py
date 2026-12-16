@@ -70,6 +70,8 @@ def main():
     for doc in ('LICENSE', 'README.md', 'RELEASING.md'):
         shutil.copyfile(ROOT / doc, bundle / doc)
     shutil.copyfile(ROOT / 'web/README.md', bundle / 'WEB.md')
+    for guide in ('ACCOUNTS.md', 'PARITY.md'):
+        shutil.copyfile(ROOT / 'web' / guide, bundle / guide)
     notices(bundle / 'THIRD-PARTY.txt')
     archive = Path(shutil.make_archive(str(ROOT / 'dist' / name), 'zip' if os.name == 'nt' else 'gztar',
                                        root_dir=staging, base_dir=APP_NAME))
