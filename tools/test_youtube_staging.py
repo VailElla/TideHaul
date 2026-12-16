@@ -1,0 +1,149 @@
+"""Offline checks for YouTube metadata selection and owned subtitle staging."""
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+_state = tempfile.TemporaryDirectory()
+unittest.addModuleCleanup(_state.cleanup)
+os.environ['TIDEHAUL_DATA_ROOT'] = _state.name
+from app import core
+from app.config import Settings
+
+
+class YouTubeStagingTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(dir=_state.name)
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.settings = Settings(save_subs=True, embed_subs=False)
+        self.manager = core.DownloadManager(lambda: self.settings, mock.Mock(), mock.Mock())
+        self.addCleanup(self.manager.shutdown)
+        self.url = 'https://www.youtube.com/watch?v=example1234'
+        self.info = {'id': 'v', 'title': 'clip', 'ext': 'mp4', 'extractor_key': 'Youtube',
+                     'webpage_url': self.url, 'subtitles': {'en': [{'ext': 'srt', 'data': 'caption'}]}}
+        option = core.QualityOption('Video', '1080p', '137+140', 'video')
+        video = core.ParsedVideo(self.url, self.info, 'clip', 'YouTube', 30, '', [option])
+        self.task = core.DownloadTask(video, option, str(self.folder))
+        self.target = self.folder / 'clip.mp4'
+        self.sub = self.folder / 'clip.en.srt'
+        self.task._expected_name = str(self.target)
+        self.ydl = mock.Mock(cookiejar=[])
+
+    def test_metadata_avoids_unselected_hls_and_keeps_fallback(self):
+        parser = core.Parser(lambda: self.settings, mock.Mock())
+        self.addCleanup(parser.pool.shutdown)
+        self.addCleanup(parser.slow.shutdown)
+        with mock.patch.object(core, 'extract', return_value=self.info) as extract, \
+                mock.patch.object(core, 'ensure_js_runtime'), mock.patch.object(core, 'site_cookies_fresh'), \
+                mock.patch.object(parser, '_make', return_value=mock.Mock(options=[])):
+            for url in ('https://example.invalid/video', self.url):
+                parser._run(url, mock.Mock(), mock.Mock(), None, probe=False)
+                opts = extract.call_args.args[0]
+                if url != self.url:
+                    self.assertNotIn('format', opts)
+        self.assertEqual(self.manager._build_opts(self.task, core._Logger())['format'], '137+140')
+        video = dict(format_id='137', ext='mp4', protocol='https', vcodec='avc1', acodec='none')
+        audio = dict(format_id='140', ext='m4a', protocol='https', vcodec='none', acodec='mp4a')
+        hls = dict(video, format_id='616', protocol='m3u8_native', acodec='mp4a', __needs_testing=True)
+        with core.probe_ydl(opts) as ydl, mock.patch.object(ydl, 'dl', return_value=(True, True)) as dl:
+            choices = [audio, video, hls]
+            self.assertEqual(ydl._select_formats(choices, ydl.format_selector)[0]['format_id'], '137+140')
+            self.assertEqual(len(choices), 3)
+            dl.assert_not_called()
+            self.assertEqual(ydl._select_formats([hls], ydl.format_selector)[0]['format_id'], '616')
+            self.assertTrue(dl.called)
+
+    def test_only_enabled_vod(self):
+        for obj, attr, value in [(self.task, 'save_subs', False), (self.task, 'section', (1, 2)),
+                                 (self.settings, 'save_subs', False), (self.settings, 'sub_langs', 'all'),
+                                 (self.settings, 'cookie_mode', 'file'), (self.task.option, 'kind', 'audio')]:
+            with self.subTest(attr=attr), mock.patch.object(obj, attr, value):
+                self.assertIsNone(self.manager._prefetch_subtitles(self.task, self.info, self.ydl))
+        with mock.patch.object(self.ydl, 'cookiejar', [mock.Mock(domain='.youtube.com')]):
+            self.assertIsNone(self.manager._prefetch_subtitles(self.task, self.info, self.ydl))
+        for info in (dict(self.info, extractor_key='Generic'), dict(self.info, subtitles={}),
+                     dict(self.info, subtitles={'danmaku': [{}], 'en': [{}]})):
+            self.assertIsNone(self.manager._prefetch_subtitles(self.task, info, self.ydl))
+
+    def simulate(self, result, fetch):
+        with mock.patch.object(core, 'new_ydl') as new, mock.patch.object(self.manager, '_fetch_extras', side_effect=fetch) as sub:
+            ydl = new.return_value.__enter__.return_value
+            ydl.prepare_filename.return_value = str(self.target)
+            ydl.process_ie_result.side_effect = result
+            self.manager._download(self.task)
+            self.assertEqual(sub.call_count, 1)
+
+    def test_stage_then_publish_without_clobber(self):
+        ready = threading.Event()
+        def fetch(stem, *_):
+            Path(stem + '.en.srt').write_text('fresh')
+            ready.set()
+        def result(*a, **kw):
+            self.assertTrue(ready.wait(3))
+            self.assertFalse(self.sub.exists())
+            self.target.write_bytes(b'video')
+            return {'filepath': str(self.target)}
+        self.simulate(result, fetch)
+        self.assertEqual(self.task.status, core.DONE, self.task.error)
+        self.assertEqual(self.sub.read_text(), 'fresh')
+        self.assertEqual(self.task.sidecars, [str(self.sub)])
+        self.assertFalse(list(self.folder.glob('.extras-*')))
+
+    def test_staged_subtitle_respects_existing_attachment(self):
+        self.sub.write_text('owned')
+
+        def fetch(stem, *_):
+            Path(stem + '.en.srt').write_text('fresh')
+
+        def result(*a, **kw):
+            self.target.write_bytes(b'video')
+            return {'filepath': str(self.target)}
+
+        self.simulate(result, fetch)
+        self.assertEqual(self.task.status, core.DONE, self.task.error)
+        self.assertEqual(self.sub.read_text(), 'owned')
+        self.assertFalse(self.task.sidecars)
+        self.assertFalse(list(self.folder.glob('.extras-*')))
+
+    def test_cancel_does_not_wait_or_publish(self):
+        release, started = threading.Event(), threading.Event()
+        waited = threading.Event()
+        def fetch(stem, *_):
+            started.set()
+            if not release.wait(4):
+                waited.set()
+            Path(stem + '.en.srt').write_text('discard')
+        def cancel(*a, **kw):
+            self.assertTrue(started.wait(3))
+            self.task._stop = 'cancel'
+            raise core.yt().DownloadCancelled()
+        try:
+            self.simulate(cancel, fetch)
+            self.assertEqual(self.task.status, core.CANCELED)
+        finally:
+            release.set()
+            self.manager.shutdown()
+        self.assertFalse(list(self.folder.glob('.extras-*')))
+        self.assertFalse(self.sub.exists())
+        self.assertFalse(waited.is_set())
+
+    def test_failure_preserves_existing_subtitle_and_video(self):
+        self.sub.write_text('owned')
+        def result(*a, **kw):
+            self.target.write_bytes(b'video')
+            return {'filepath': str(self.target)}
+        self.simulate(result, OSError('no captions'))
+        self.assertEqual(self.task.status, core.DONE, self.task.error)
+        self.assertEqual(self.sub.read_text(), 'owned')
+        self.assertEqual(self.target.read_bytes(), b'video')
+        self.assertFalse(self.task.sidecars)
+        self.assertFalse(list(self.folder.glob('.extras-*')))
+
+
+if __name__ == '__main__':
+    unittest.main()

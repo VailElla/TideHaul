@@ -14,7 +14,7 @@ import time
 import types
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 
 
@@ -1508,6 +1508,10 @@ class Parser:
         opts = base_options(settings, logger)
         opts['extract_flat'] = 'in_playlist'
         opts['writesubtitles'] = True      # 只取字幕/弹幕列表，不会下载
+        if _NEEDS_JS_RE.match(url) and not extra:
+            # 这里只要完整清单。默认占位选流有时会试下载一段未选中的 YouTube HLS；
+            # 优先让 yt-dlp 用 HTTPS 直链作占位，没直链时仍走常规选择和可用性检查。
+            opts['format'] = 'bv[protocol=https]+ba[protocol=https]/b[protocol=https]/bv*+ba/b'
         if extra.get('headers'):
             # 防盗链的网站要看 Referer / Origin：这些请求头会被 yt-dlp 记进每个格式里，下载时也带着
             opts['http_headers'] = dict(extra['headers'])
@@ -1918,6 +1922,7 @@ class DownloadManager:
         self._closing = False
         self._active = 0
         self._running = 0
+        self._sub_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='captions')
 
     # 队列控制 ----------------------------------------------------------
     def add(self, task):
@@ -1976,6 +1981,7 @@ class DownloadManager:
                 elif task.status == RUNNING and not task._stop:
                     task._stop = 'finish' if task.live else 'pause'
             self._lock.wait_for(lambda: self._active == 0)
+        self._sub_pool.shutdown(wait=True, cancel_futures=True)
 
     def _schedule(self):
         limit = self.get_settings().max_concurrent
@@ -2128,6 +2134,8 @@ class DownloadManager:
                 self.on_update(task)
         logger.on_retry = on_retry
         while True:
+            pending = None
+            prefetch = not (resumed or locked or reparsed or first_name)
             t0 = time.monotonic()
             task._frag.next_round()      # 上一轮一直下不下来的分片，这一轮再不行就跳过（见 fragfix.py）
             try:
@@ -2146,6 +2154,8 @@ class DownloadManager:
                     job = copy.deepcopy(info)
                     for host in pick_fast_urls(job, [fid for fid, _ in task.option.streams], ydl):
                         self.log('info', f'[任务{task.id}] 已选用较快的下载节点 {host}')
+                    if prefetch and not task._stop:
+                        pending = self._prefetch_subtitles(task, info, ydl)
                     result = ydl.process_ie_result(job, download=True)
                 path = (result.get('requested_downloads') or [{}])[0].get('filepath') or result.get('filepath')
                 if path:
@@ -2169,7 +2179,7 @@ class DownloadManager:
                         self.log('info', f'[任务{task.id}] 已修正 X 视频文件里的一处格式错误（不改的话安卓手机的相册放不了）')
                 if task.option.convert == 'gif':
                     self._make_gif(task)
-                self._download_extras(task, logger)
+                self._download_extras(task, logger, pending)
                 if task.burn_pending and self.renderer:
                     self._render_pending(task)
                     return
@@ -2196,6 +2206,11 @@ class DownloadManager:
                     self.log('warning', f'[任务{task.id}] 封面嵌入失败（视频已下载）：{e}')
                     self._finish(task)
                     return
+            finally:
+                if pending:
+                    # 取消或重新解析不等待字幕连接；写入结束后才清理本轮的私有目录。
+                    pending.future.cancel()
+                    pending.future.add_done_callback(lambda _, folder=pending.folder: folder.cleanup())
             text = str(error)
             # 文件被别的程序短暂占着（杀毒软件在检查刚写完的文件之类）：等一下再试，已经下好的部分不会重下
             if locked < 2 and self._LOCKED_RE.search(text):
@@ -2412,7 +2427,44 @@ class DownloadManager:
                 return False
         return True
 
-    def _download_extras(self, task, logger):
+    @staticmethod
+    def _fetch_extras(stem, s, info, option, logger, human, autos, want_dm):
+        opts = base_options(s, logger)
+        opts.update({
+            'skip_download': True, 'writesubtitles': True, 'writeautomaticsub': bool(autos),
+            'subtitleslangs': human + autos + (['danmaku'] if want_dm else []),
+            'subtitlesformat': 'srt/best', 'ignoreerrors': True, 'overwrites': True,
+            'format': option.format,
+            'outtmpl': {'default': stem.replace('%', '%%') + '.%(ext)s'},
+        })
+        with new_ydl(opts) as ydl:
+            ydl.process_ie_result(copy.deepcopy(fix_hls_subs(ydl, info, human, option)), download=True)
+
+    def _prefetch_subtitles(self, task, info, ydl):
+        """仅为 YouTube 点播预取已选字幕。先存到本轮独立目录，成片成功后才按原规则发布。"""
+        if info.get('extractor_key') != 'Youtube' or task.live or task.section or task.option.kind != 'video' \
+                or not task.save_subs or has_danmaku(info):
+            return None
+        s = self.get_settings()
+        if not s.save_subs or s.sub_langs == 'all' or s.cookie_mode != 'none' or _site_cookies(ydl, _YT_LOGIN):
+            return None
+        human, autos = pick_subtitles(info, s.sub_langs)
+        if not (human or autos):
+            return None
+        try:
+            folder = tempfile.TemporaryDirectory(dir=os.path.dirname(task._expected_name), prefix='.extras-')
+        except OSError:
+            return None  # 下载目录还未建立，沿用成片后的串行路径
+        try:
+            future = self._sub_pool.submit(
+                self._fetch_extras, os.path.join(folder.name, 'media'), copy.copy(s), info,
+                task.option, _Logger(self.log, f'[任务{task.id}] '), human, autos, False)
+        except RuntimeError:
+            folder.cleanup()
+            return None
+        return types.SimpleNamespace(folder=folder, future=future, languages=(human, autos))
+
+    def _download_extras(self, task, logger, pending=None):
         """字幕和弹幕单独下载：失败只记警告，不影响已经下好的视频。"""
         s = self.get_settings()
         info = task.video.info
@@ -2433,19 +2485,15 @@ class DownloadManager:
         base = os.path.splitext(task.filepath)[0]
         try:
             # 每次只处理本次下载的文件，不以下载目录里同名的 XML/ASS 判断成功。
-            with tempfile.TemporaryDirectory(dir=os.path.dirname(base), prefix='.extras-') as folder:
+            reuse = pending and not want_dm and pending.languages == (human, autos)
+            with (nullcontext(pending.folder.name) if reuse else
+                  tempfile.TemporaryDirectory(dir=os.path.dirname(base), prefix='.extras-')) as folder:
                 stem = os.path.join(folder, 'media')
-                opts = base_options(s, logger)
-                opts.update({
-                    'skip_download': True, 'writesubtitles': True, 'writeautomaticsub': bool(autos),
-                    'subtitleslangs': human + autos + (['danmaku'] if want_dm else []),
-                    'subtitlesformat': 'srt/best', 'ignoreerrors': True, 'overwrites': True,
-                    'format': task.option.format,
-                    'outtmpl': {'default': stem.replace('%', '%%') + '.%(ext)s'},
-                })
                 try:
-                    with new_ydl(opts) as ydl:
-                        ydl.process_ie_result(copy.deepcopy(fix_hls_subs(ydl, info, human, task.option)), download=True)
+                    if reuse:
+                        pending.future.result()
+                    else:
+                        self._fetch_extras(stem, s, info, task.option, logger, human, autos, want_dm)
                 except Exception as e:  # noqa: BLE001
                     self.log('warning', f'[任务{task.id}] 字幕/弹幕下载失败：{e}')
                     return
