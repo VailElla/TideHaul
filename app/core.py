@@ -2418,6 +2418,7 @@ class DownloadManager:
                         subs.append((lang, target))
                         task.extras.append(lang)
                         self.log('info', f'[任务{task.id}] 已保存字幕：{sub_name(lang, lang in autos)}')
+                subs.sort(key=lambda pair: (human + autos).index(pair[0]))
                 if subs and s.embed_subs and task.option.kind == 'video':
                     self._embed_subs(task, subs, autos)
                 if not task.subs_embedded:

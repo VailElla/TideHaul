@@ -1,0 +1,240 @@
+"""Web adapters for upstream settings, library, collections and import/export tools.
+
+Do not import app modules using config.DATA before the launcher selects the instance.
+"""
+import base64
+import hashlib
+import threading
+from pathlib import Path
+
+from . import files
+
+
+PREFERENCES = '''max_concurrent fragment_threads connections filename_template codec_preference proxy
+    save_cover embed_cover subfolder show_hdr douyin_live save_subs sub_langs embed_subs save_danmaku
+    burn_danmaku danmaku_fps danmaku_area danmaku_4k_60 keep_original auto_parse_clipboard notify_done
+    notify_sound open_dir_when_done theme nickname show_tips dark_oled font_scale side_font_scale
+    font_latin font_cjk font_serif library_view preset core_channel hotkey'''.split()
+PAN_PREFS = ('maxConcurrent', 'connsPerTask', 'speedLimitKB', 'maxAutoRetries', 'proxy')
+
+
+class Features:
+    def preferences(self, body):
+        from app import config, core_update
+        with self.lock:
+            fields = body.get('values', {})
+            for name in PREFERENCES:
+                if name in fields:
+                    setattr(self.settings, name, fields[name])
+            if 'yt_api_key' in fields:
+                self.settings.yt_api_key = fields['yt_api_key']
+            if fields:
+                self.settings.save()
+                vars(self.settings).update(vars(config.Settings.load()))
+                self.manager._schedule()
+            values = {k: getattr(self.settings, k) for k in PREFERENCES}
+        pan = {}
+        if self.pan_version:
+            pan = self.pan.call('getSettings')
+            if body.get('pan'):
+                pan.update({k: body['pan'][k] for k in PAN_PREFS if k in body['pan']})
+                self.pan.call('saveSettings', settings=pan)
+                pan = self.pan.call('getSettings')
+        choices = {'codec_preference': config.CODEC_PREFERENCES, 'subfolder': config.SUBFOLDER_MODES,
+                   'filename_template': {key: v[0] for key, v in config.FILENAME_TEMPLATES.items()},
+                   'sub_langs': config.SUB_LANG_MODES, 'danmaku_area': config.DANMAKU_AREAS}
+        return {'values': values, 'choices': choices, 'pan': {k: pan[k] for k in PAN_PREFS if k in pan},
+                'keySet': bool(self.settings.yt_api_key), 'current': core_update.current_version(),
+                'pending': core_update.pending_version()}
+
+    def core_action(self, body):
+        from app import core_update
+        with self.update_lock:
+            channel = self.settings.core_channel
+            if body['action'] == 'reset':
+                core_update.reset_frozen()
+                return {'message': '重启服务后恢复内置版本'}
+            if body['action'] == 'update':
+                old, new, restart = core_update.update_frozen(channel=channel)
+                return {'message': f'{old} → {new}' + ('，重启服务后生效' if restart else '')}
+            return {'message': '最新解析内核：' + core_update.latest_version(channel=channel)[0]}
+
+    def library(self, body):
+        from app import details, help_guide
+        db, cmd = self.history, body.get('action')
+        parse = body.get('parse')
+        row, section = body.get('id'), body.get('section')
+        if cmd == 'help':
+            return {'groups': help_guide.groups('pc')}
+        if cmd == 'create':
+            db.create_section(body['title'], kind=body['kind'])
+        elif cmd == 'rename-section':
+            db.update_section(section, name=body['title'])
+        elif cmd == 'delete-section':
+            db.delete_section(section)
+        elif cmd == 'rename':
+            (db.rename_parse if parse else db.rename)(row, body['title'])
+        elif cmd == 'move':
+            (db.move_parses if parse else db.move)([row], section)
+        elif cmd == 'delete':
+            (db.delete_parse if parse else db.delete)(row)
+        elif cmd == 'clear':
+            (db.clear_parses if parse else db.clear)()
+        elif cmd == 'details':
+            rec = next(r for r in db.recent(limit=-1) if r['id'] == row)
+            return {'text': details.as_text(rec['title'], details.rows(rec, db.details([row])[row]))}
+        return {}
+
+    def record_outputs(self, owner, paths):
+        for path in set(filter(None, paths)):
+            try:
+                info = files.inspect_file(self.folder, path)
+            except (OSError, ValueError):
+                continue
+            self.history.add_output(owner, path, files.fingerprint(info), info.st_size)
+
+    def outputs(self, owner):
+        return [{'name': Path(path).name, 'size': size, 'download': f'/api/files/output/{fid}'}
+                for fid, path, mark, size in self.history.outputs(owner)
+                if mark == files.identity(self.folder, path, size)]
+
+    def collection_view(self, job_id, col):
+        with self.lock:
+            job = self.jobs[job_id]
+            job['collection'] = col
+            self.update(job_id, playlist={
+                'title': col.get('title') or col.get('kind') or '播放列表', 'lazy': bool(col.get('lazy') and not col.get('entries')),
+                'sources': [{'key': s['key'], 'label': s.get('label') or s['title']} for s in col.get('sources', [])],
+                'source': col.get('source'), 'entries': [
+                    {'url': e['url'], 'title': e.get('title') or e['url']} for e in col.get('entries', [])]})
+
+    def collection(self, body):
+        from app import bili_lists, collection
+        if body.get('mine'):
+            col = bili_lists.my_collection(self.settings.proxy)
+            with self.lock:
+                job_id = self.new_job('video', '')
+                self.update(job_id, state='ready')
+        else:
+            job = self.get_job(body, 'video', ready=True)
+            job_id, col = body['job'], job['collection'].copy()
+            if 'source' in body:
+                bili_lists.switch(col, body['source'], self.settings.proxy)
+            else:
+                collection.load_lazy(col, lambda url: self.parser._flat(url, self.settings))
+        self.collection_view(job_id, col)
+        return {'job': job_id}
+
+    def import_file(self, body):
+        from app import config, qr_import
+        data = base64.b64decode(body['data'])
+        if body['kind'] == 'qr':
+            import zxingcpp
+            frame = zxingcpp.ImageView(data, body['width'], body['height'], zxingcpp.ImageFormat.Lum)
+            text, message, _ = qr_import.explain(list(dict.fromkeys(b.text.strip() for b in zxingcpp.read_barcodes(frame))))
+            if not text:
+                raise ValueError(message)
+            return dict(self.submit({'text': text}), message=message)
+        folder = Path(config.DATA) / 'torrents'
+        folder.mkdir(exist_ok=True)
+        path = folder / (hashlib.sha256(data).hexdigest() + '.torrent')
+        path.write_bytes(data)
+        return self.open_torrent(path)
+
+    def open_torrent(self, path):
+        link = self.pan.call('detect', text=str(path))['shares'][0]
+        with self.lock:
+            job_id = self.new_job('share', str(path), link=link)
+            self.workers.submit(self.open_share, job_id)
+        return {'ids': [job_id]}
+
+    def retry_job(self, body):
+        job = self.jobs[body['job']]
+        view = job['view']
+        if view['kind'] == 'share' and 'link' in job:
+            self.update(view['id'], state='pending', error='')
+            self.workers.submit(self.open_share, view['id'])
+            return {'ids': [view['id']]}
+        return self.submit({'text': view['url']})
+
+    def background(self, kind, url, run):
+        with self.lock:
+            stop = threading.Event()
+            job_id = self.new_job(kind, url, stop=stop)
+
+        def work():
+            try:
+                self.update(job_id, state='ready', **run(job_id, stop))
+            except Exception as exc:
+                self.update(job_id, state='error', error=str(exc))
+        self.workers.submit(work)
+        return {'job': job_id}
+
+    def sniff(self, body):
+        from app import page_sniff
+        if 'resource' in body:
+            job = self.get_job(body, 'sniff', ready=True)
+            res, cookies = job['resources'][body['resource']]
+            with self.lock:
+                new_id = self.new_job('video', res.url)
+                self.submit_video(new_id, res.url, extra=page_sniff.extra_for(res, cookies))
+            return {'job': new_id}
+        url = body['url']
+
+        def find(job_id, stop):
+            cookies, resources, errors, title = {}, [], [], ''
+            if not body.get('dynamic'):
+                try:
+                    title, resources = page_sniff.sniff_static(url, log=self.core_log)
+                except page_sniff.SniffError as exc:
+                    errors.append(str(exc))
+            if not resources and not stop.is_set():
+                self.update(job_id, status='正在后台打开网页并尝试播放…')
+                try:
+                    sn, cookies = page_sniff.sniff_dynamic(url, stopped=stop.is_set, log=self.core_log)
+                    resources = sn.resources
+                except Exception as exc:
+                    errors.append(str(exc))
+            if not resources:
+                raise ValueError('\n'.join(errors) or '网页里没有找到视频')
+            resources = page_sniff.ordered(resources)
+            self.jobs[job_id]['resources'] = [(r, cookies.get(r.key, [])) for r in resources]
+            return {'title': title or url, 'resources': [{'label': page_sniff.describe(r), 'url': r.url,
+                    'protected': r.protected, 'size': r.size} for r in resources], 'note': '\n'.join(errors)}
+        return self.background('sniff', url, find)
+
+    def export_comments(self, body):
+        from app import comments
+        url = body['url']
+
+        def fetch(job_id, stop):
+            def progress(info):
+                self.update(job_id, status=f"{info['stage']} · 主评论 {info['main']} · 回复 {info['sub']} · 图片 {info['media']}")
+            opts = comments.Options.from_dict(body.get('options'))
+            opts.out_root, opts.embed = str(self.folder / '评论'), True
+            result = comments.Fetcher(opts, self.settings.proxy, progress, stop, self.settings,
+                                      self.settings.yt_api_key).fetch(url)
+            comments.remember(result, url)
+            title = result.meta.get('title') or url
+            outputs = list(result.files.values())
+            row_id = self.history.add_record('comments:' + url, title, '评论', '', url, '评论', result.out_dir,
+                                             sum(Path(p).stat().st_size for p in outputs))
+            owner = f'video:{row_id}'
+            self.record_outputs(owner, outputs)
+            return {'title': title, 'outputs': self.outputs(owner), 'note': '\n'.join([*result.notes, result.stopped]),
+                    'status': f'主评论 {result.n_main} · 回复 {result.n_sub}'}
+        return self.background('comments', url, fetch)
+
+    def close_job(self, body):
+        job_id = body['job']
+        with self.lock:
+            job = self.jobs[job_id]
+            if 'stop' in job:
+                job['stop'].set()
+            if job['view']['state'] == 'pending':
+                job['discard'] = not body.get('stop')
+            else:
+                del self.jobs[job_id]
+        if 'session' in job:
+            self.pan.call('closeShare', sessionId=job['session'])
+        return {}

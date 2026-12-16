@@ -47,7 +47,8 @@ class DownloadTest(unittest.TestCase):
         downloads = Downloads.__new__(Downloads)
         downloads.lock = threading.RLock()
         downloads.core, downloads.store = core, task_store
-        downloads.settings = SimpleNamespace(danmaku_area=75, download_dir='unused')
+        downloads.settings = SimpleNamespace(danmaku_area=75, save_danmaku=False, save_cover=False,
+                                             save_subs=True, download_dir='unused')
         downloads.manager = Mock(tasks=[task])
         downloads.jobs = {'1': {'view': {'kind': 'video', 'state': 'ready'}, 'videos': [video]}}
         body = {'job': '1', 'video': 0, 'quality': 0}

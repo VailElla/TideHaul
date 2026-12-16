@@ -18,13 +18,14 @@ from pathlib import Path
 
 from app import APP_NAME, APP_VERSION
 from . import files
+from .features import Features
 from .access import public_origin
 from .pan import PanEngine, PanError
 
 
 ROOT = Path(__file__).resolve().parent.parent
 STATIC = Path(__file__).with_name('static')
-BARE_PAN_HOSTS = r'(?:pan|yun)\.baidu\.com|pan\.quark\.cn|mega\.(?:nz|co\.nz|io)'
+BARE_PAN_HOSTS = r'(?:pan|yun)\.baidu\.com|pan\.quark\.cn|mega\.(?:nz|co\.nz|io)|(?:www\.)?mypikpak\.(?:com|net)'
 LINK_TEXT = re.compile(
     rf'''(?:https?://|magnet:\?|\b(?:{BARE_PAN_HOSTS})/)[^\s"'<>，。；！？、（）【】《》「」]+''', re.I)
 PAN_LINK = re.compile(
@@ -32,6 +33,7 @@ PAN_LINK = re.compile(
     r'(?:123pan\.(?:com|cn)|123(?:684|865|912|592)\.com)/|https?://[^?#]+\.torrent(?:[?#]|$)', re.I)
 CONTENT = {
     '/': ('index.html', 'text/html; charset=utf-8'),
+    '/features.js': ('features.js', 'text/javascript; charset=utf-8'),
     '/app.js': ('app.js', 'text/javascript; charset=utf-8'),
     '/style.css': ('style.css', 'text/css; charset=utf-8'),
 }
@@ -81,9 +83,10 @@ class InputError(ValueError):
     pass
 
 
-class Downloads:
+class Downloads(Features):
     def __init__(self, download_dir, pan_binary):
-        from app import core, task_store
+        from app import core, task_store, core_update
+        core_update.install_override()
         from app.config import DATA, Settings, ffmpeg_dir
         from app.history import History
 
@@ -103,6 +106,7 @@ class Downloads:
             self.pan_version = ''
             self.pan_error = str(exc)
         self.lock = threading.RLock()
+        self.update_lock = threading.Lock()
         self.sequence = count(1)
         self.jobs = {}
         self.task_status = {}
@@ -127,21 +131,30 @@ class Downloads:
             if task.status in (self.core.DONE, self.core.EXISTS) and task.filepath:
                 mark = files.identity(self.folder, task.filepath, task.total)
                 self.records[task.id] = self.history.add(task, artifact=mark, existing=task.status == self.core.EXISTS)
+                if task.status == self.core.DONE:
+                    paths = [*task.sidecars, task.danmaku_xml, task.burned_path]
+                    if task.save_cover and task._covers is not None:
+                        paths.extend(self.manager._cover_files(task) - task._covers)
+                    self.record_outputs(f'video:{self.records[task.id]}', (p for p in paths if p != task.filepath))
             self.store.save_async(list(self.manager.tasks))
 
     def overview(self):
         with self.lock:
-            jobs = [job['view'] for job in reversed(self.jobs.values())]
-            history = self.history.recent(limit=100)
+            jobs = [job['view'] for job in reversed(self.jobs.values()) if not job.get('discard')]
+            history = self.history.recent(limit=-1)
+            outputs = {}
             links = {}
             for row in history:
                 mark = row.pop('artifact')
+                row_id = row['id']
+                outputs[row_id] = row['outputs'] = self.outputs(f'video:{row_id}')
                 if mark and mark == files.identity(self.folder, row['filepath'], row['size']):
                     links[row['id']] = row['download'] = f"/api/files/video/{row['id']}"
             tasks = []
             for task in reversed(self.manager.tasks):
                 view = self.video_task(task)
                 row_id = self.records.get(task.id)
+                view['outputs'] = outputs.get(row_id, [])
                 if task.status in (self.core.DONE, self.core.EXISTS) and row_id in links:
                     view['download'] = links[row_id]
                 tasks.append(view)
@@ -162,7 +175,8 @@ class Downloads:
             else:
                 self.pan_error = ''
         history.sort(key=lambda item: item['ts'], reverse=True)
-        return {'version': APP_VERSION, 'jobs': jobs, 'tasks': tasks, 'history': history[:100], 'directory': str(self.folder),
+        return {'version': APP_VERSION, 'jobs': jobs, 'tasks': tasks, 'history': history,
+                'parses': self.history.parses(limit=-1), 'sections': self.history.sections(), 'directory': str(self.folder),
                 'ffmpeg': self.ffmpeg, 'pan': self.pan_version, 'panError': self.pan_error}
 
     def pan_completed(self, item):
@@ -180,6 +194,9 @@ class Downloads:
         return None
 
     def artifact(self, path):
+        output = re.fullmatch(r'/api/files/output/([0-9]+)', path)
+        if output:
+            return self.history.output(output[1])
         video = re.fullmatch(r'/api/files/video/([1-9][0-9]{0,17})', path)
         if video:
             return self.history.artifact(video[1])
@@ -195,14 +212,18 @@ class Downloads:
         return {'id': f'video:{task.id}', 'title': task.video.title, 'detail': task.option.label,
                 'platform': task.video.platform, 'state': task.status, 'stage': task.stage,
                 'downloaded': task.downloaded, 'size': task.total, 'speed': task.speed,
-                'progress': task.progress, 'error': task.error, 'file': Path(task.filepath).name}
+                'progress': task.progress, 'error': task.error, 'raw': task.error_raw, 'file': Path(task.filepath).name,
+                'live': task.live, 'recorded': task.recorded, 'note': task.note, 'retry': task.retry,
+                'url': task.video.url, 'filepath': task.filepath, 'eta': task.eta, 'extras': task.extras}
 
     @staticmethod
     def pan_task(task):
         return {'id': 'pan:' + task['id'], 'title': task['name'], 'detail': '网盘 / 种子',
                 'platform': task['provider'], 'state': task['status'], 'stage': task['phase'],
                 'downloaded': task['downloaded'], 'size': task['size'], 'speed': task['speed'],
-                'error': task['error'], 'file': Path(task['filePath']).name}
+                'error': task['error'], 'file': Path(task['filePath']).name, 'filepath': task['filePath'],
+                'eta': task.get('eta'), 'conns': task.get('conns'), 'verified': task.get('verified'),
+                'needLogin': task.get('needLogin'), 'retryAt': task.get('retryAt')}
 
     def submit(self, body):
         text = body.get('text')
@@ -217,6 +238,7 @@ class Downloads:
                 text = '\n'.join(entries[i]['url'] for i in picked)
         if not isinstance(text, str) or not text.strip():
             raise InputError('请粘贴要解析的链接')
+        text = self.core.unwrap_links(text)
         shares, unknown = [], []
         candidates = [match.group().rstrip('.,;:!?)]}>') for match in LINK_TEXT.finditer(text)]
         pan_urls = list(dict.fromkeys(url for url in candidates if PAN_LINK.match(url)))
@@ -237,15 +259,15 @@ class Downloads:
                 shares = [link for link in detected['shares']
                           if (link['provider'], (link.get('extra') or {}).get('kind')) != ('torrent', 'file')]
                 unknown = detected['unknown']
-                urls = detected['direct']
+                urls = [u for u in urls if not PAN_LINK.match(u)]
         if not (urls or shares or unknown):
-            raise InputError('没有找到可识别的链接')
+            raise InputError(self.core.no_link_reason(text) or '没有找到可识别的链接')
         with self.lock:
             ids = []
             for url in urls:
                 job_id = self.new_job('video', url)
                 ids.append(job_id)
-                self.submit_video(job_id, url)
+                self.submit_video(job_id, url, probe='playlist' not in body)
             for link in shares:
                 job_id = self.new_job('share', link['url'], link=link)
                 ids.append(job_id)
@@ -267,25 +289,44 @@ class Downloads:
             job = self.jobs[job_id]
             job['view'] = dict(job['view'], **fields)
 
-    def submit_video(self, job_id, source):
+    def submit_video(self, job_id, source, probe=True, extra=None):
+        from app import comments, details, history, help_guide
+
         def on_result(_url, video):
             with self.lock:
                 job = self.jobs[job_id]
                 videos = job['videos']
                 videos.append(video)
+                human, auto = self.core.pick_subtitles(video.info, self.settings.sub_langs)
+                url = video.info.get('webpage_url') or video.url
                 result = {'title': video.title, 'platform': video.platform, 'duration': video.duration,
-                          'uploader': video.uploader, 'locked': video.locked,
-                          'danmaku': self.core.has_danmaku(video.info) and self.settings.save_danmaku,
-                          'options': [{'label': opt.label, 'size': opt.size} for opt in video.options]}
+                          'url': url, 'uploader': video.uploader, 'locked': video.locked,
+                          'live': bool(video.info.get('is_live')), 'cover': bool(video.info.get('thumbnail')),
+                          'danmaku': self.core.has_danmaku(video.info), 'comments': comments.supported(url),
+                          'subtitles': [self.core.sub_name(k, k in auto) for k in human + auto],
+                          'gallery': [{k: item[k] for k in ('i', 'width', 'height', 'live')}
+                                      for item in self.core.gallery_items(video.info)],
+                          'options': [{'label': opt.label, 'size': opt.size, 'kind': opt.kind,
+                                       'res': opt.res, 'convert': opt.convert} for opt in video.options]}
+                result['details'] = details.as_text(video.title, details.rows(result, details.collect(video.info)))
+                self.history.add_parse('video', history.video_key(video.info), video.title, video.platform,
+                                       video.uploader, url, self.core.short_summary(video.info, video.options))
                 self.update(job_id, videos=[*job['view'].get('videos', []), result])
+                if video.collection:
+                    self.collection_view(job_id, video.collection)
 
         def on_expand(_url, collection):
-            entries = [{'url': item['url'], 'title': item.get('title') or item['url']}
-                       for item in collection.get('entries') or []]
-            self.update(job_id, playlist={'title': collection.get('title') or '播放列表', 'entries': entries})
+            self.collection_view(job_id, collection)
+            self.history.add_parse('video', collection.get('pkey') or 'list:' + source,
+                                   collection.get('title') or source, collection.get('platform') or '',
+                                   collection.get('uploader') or '', source, collection.get('kind', ''),
+                                   len(collection.get('entries') or []))
 
-        def on_error(_url, message, _raw):
-            self.update(job_id, error=message)
+        def on_error(_url, why, raw):
+            self.update(job_id, error=why.text, raw=raw, action=why.act, site=why.site,
+                        help=help_guide.find(why.help, 'pc') if why.help else '')
+            if why.act == 'sniff' and not extra:
+                self.sniff({'url': source})
 
         def on_done(future):
             if future.cancelled():
@@ -300,7 +341,8 @@ class Downloads:
                 else:
                     self.update(job_id, state='error', error=result.get('error') or '没有找到可下载的格式')
 
-        future = self.parser.submit(source, on_result, on_error, on_expand, probe=False,
+        future = self.parser.submit(source, on_result, on_error, on_expand, probe=probe, extra=extra,
+                                    wanted=lambda: not self.jobs[job_id].get('discard'),
                                     on_status=lambda _url, status: self.update(job_id, status=status))
         future.add_done_callback(on_done)
 
@@ -316,6 +358,8 @@ class Downloads:
                 with self.lock:
                     self.jobs[job_id].update(session=result['sessionId'], entries={'': result['entries'] or []})
                     note = result['downloadNote']
+                    self.history.add_parse('pan', f"{link['provider']}:{link['id']}", result['title'],
+                                           result['providerName'], '', link['url'], count=len(result['entries'] or []))
                     self.update(job_id, state='ready', title=result['title'], platform=result['providerName'],
                                 dirs=[], entries=result['entries'] or [], note=note, error='')
         except PanError as exc:
@@ -376,14 +420,18 @@ class Downloads:
             if len(entries) != len(ids):
                 raise InputError('文件列表已经变化，请重新勾选')
             session = job['session']
+        if body.get('check'):
+            sizes = [item['size'] for item in entries if not item['isDir']]
+            return self.pan.call('stageNote', sessionId=session, sizes=sizes, folders=len(entries) - len(sizes))
+        subfolder = job['view']['platform'] if self.settings.subfolder != 'none' else '网盘'
         result = self.pan.call('addShareTasks', timeout=90, sessionId=session, entries=entries,
-                               saveDir=str(self.folder / '网盘'))
+                               saveDir=str(self.folder / subfolder))
         return {'added': len(result['added']), 'errors': result['errors']}
 
     def download_video(self, body):
         from app.config import DANMAKU_AREAS
 
-        area = body.get('danmakuArea', self.settings.danmaku_area)
+        area = body.get('danmakuArea', self.settings.danmaku_area if self.settings.save_danmaku else 0)
         if type(area) is not int or area not in (0, *DANMAKU_AREAS):
             raise InputError('请选择有效的弹幕范围')
         with self.lock:
@@ -395,25 +443,37 @@ class Downloads:
             if type(quality) is not int or not 0 <= quality < len(video.options):
                 raise InputError('请选择要下载的格式')
             option = video.options[quality]
+            section = body.get('section')
+            if section is not None:
+                start, end = map(float, section)
+                if not 0 <= start < end or (video.duration and end > video.duration):
+                    raise InputError('请填写有效的片段时间')
+                section = (start, end)
+            precise = bool(body.get('precise') and section)
+            pick = tuple(sorted(set(body['pick']))) if body.get('pick') else None
             duplicate = next((task for task in self.manager.tasks if task.status in self.store.UNFINISHED
+                              and task.section == section and task.precise == precise and task.pick == pick
                               and task.video.url == video.url and task.video.title == video.title
                               and task.option.format == option.format and task.option.tag == option.tag), None)
             if duplicate:
                 return {'task': f'video:{duplicate.id}', 'existing': duplicate.status}
-            task = self.core.DownloadTask(video, option, self.settings.download_dir)
+            task = self.core.DownloadTask(video, option, self.settings.download_dir, self.settings.save_cover)
+            task.section, task.precise, task.pick = section, precise, pick
+            task.save_subs = self.settings.save_subs
+            task.overwrite = bool(body.get('overwrite'))
             task.save_danmaku = area != 0
             task.danmaku_area = area or None
             self.manager.add(task)
             return {'task': f'video:{task.id}'}
 
     def task_action(self, body):
-        actions = {'pause', 'resume', 'cancel'}
+        actions = {'pause', 'resume', 'cancel', 'remove'}
         action, identifier = body.get('action'), body.get('task')
         if not isinstance(action, str) or action not in actions or not isinstance(identifier, str):
             raise InputError('下载任务操作无效')
         kind, _, task_id = identifier.partition(':')
         if kind == 'pan':
-            if action == 'cancel':
+            if action in ('remove', 'cancel'):
                 self.pan.call('removeMany', ids=[task_id], deleteFile=False)
             else:
                 self.pan.call(action, id=task_id)
@@ -423,6 +483,8 @@ class Downloads:
                 raise InputError('下载任务不存在')
             with self.lock:
                 getattr(self.manager, action)(task)
+                if action == 'remove':
+                    self.store.save_async(list(self.manager.tasks))
         return {}
 
     def open_folder(self, _body):
@@ -445,9 +507,13 @@ class Downloads:
         try:
             self.pan.close()
         finally:
+            for job in list(self.jobs.values()):
+                if 'stop' in job:
+                    job['stop'].set()
             self.workers.shutdown(cancel_futures=True)
             self.manager.shutdown()
             self.parser.pool.shutdown(cancel_futures=True)
+            self.parser.slow.shutdown(cancel_futures=True)
             self.store.save(list(self.manager.tasks))
 
 
@@ -455,6 +521,15 @@ class Handler(BaseHTTPRequestHandler):
     server_version = f'{APP_NAME}/{APP_VERSION}'
     timeout = 5  # Bound idle sockets while the server waits for request handlers to exit.
     post_routes = {
+        '/api/preferences': 'preferences',
+        '/api/core': 'core_action',
+        '/api/library': 'library',
+        '/api/collection': 'collection',
+        '/api/import': 'import_file',
+        '/api/retry': 'retry_job',
+        '/api/sniff': 'sniff',
+        '/api/comments': 'export_comments',
+        '/api/close': 'close_job',
         '/api/parse': 'submit',
         '/api/share-password': 'share_password',
         '/api/share-dir': 'share_dir',
@@ -570,9 +645,9 @@ class Handler(BaseHTTPRequestHandler):
             data = getattr(self.server.downloads, route)(body)
         except InputError as exc:
             self.respond(400, {'error': str(exc)})
-        except (PanError, ValueError, RecursionError) as exc:
+        except (PanError, ValueError, RecursionError, KeyError, TypeError, IndexError) as exc:
             self.respond(400, {'error': str(exc)})
-        except (OSError, subprocess.SubprocessError) as exc:
+        except Exception as exc:
             log.exception('Local operation failed')
             self.respond(500, {'error': str(exc)})
         else:

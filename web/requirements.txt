@@ -1,1 +1,2 @@
 -r ../requirements.txt
+zxing-cpp==3.2.2

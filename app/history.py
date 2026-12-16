@@ -15,10 +15,11 @@ import sqlite3
 import threading
 import time
 
+from . import details
 from .config import DATA
 
 DB_PATH = os.path.join(DATA, 'history.db')
-SCHEMA = 7
+SCHEMA = 8
 VIDEO, PAN = 'video', 'pan'
 
 # 内置分区：(平台键, 名称, 图标, 类别)；记录里的平台名 → 平台键
@@ -68,9 +69,12 @@ class History:
             return
         cols = {r[1] for r in self.conn.execute('PRAGMA table_info(downloads)')}
         for col, typ in (('section_id', 'INTEGER'), ('custom_title', 'TEXT'), ('kind', "TEXT DEFAULT 'video'"),
-                         ('count', 'INTEGER DEFAULT 0'), ('artifact', 'TEXT')):
+                         ('count', 'INTEGER DEFAULT 0'), ('artifact', 'TEXT'), ('meta', 'TEXT')):
             if col not in cols:
                 self.conn.execute(f'ALTER TABLE downloads ADD COLUMN {col} {typ}')
+        self.conn.execute('''CREATE TABLE IF NOT EXISTS outputs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, filepath TEXT NOT NULL,
+            artifact TEXT NOT NULL, size INTEGER NOT NULL, UNIQUE(owner, filepath))''')
         self.conn.execute('''CREATE TABLE IF NOT EXISTS pan_artifacts (
             task_id TEXT PRIMARY KEY, filepath TEXT NOT NULL, artifact TEXT NOT NULL)''')
         self.conn.execute('''CREATE TABLE IF NOT EXISTS sections (
@@ -121,10 +125,11 @@ class History:
             pass
         count = len(v.info.get('vd_gallery') or []) if task.option.kind == 'gallery' else 0
         return self.add_record(video_key(v.info), v.title, v.platform, v.uploader, v.info.get('webpage_url') or v.url,
-                               task.tag, task.filepath, size, count=count, artifact=artifact, existing=existing)
+                               task.tag, task.filepath, size, count=count, meta=details.collect(v.info, task.option),
+                               artifact=artifact, existing=existing)
 
     def add_record(self, vkey, title, platform, uploader, url, quality, filepath, size, kind=VIDEO, count=0,
-                   artifact=None, existing=False):
+                   artifact=None, existing=False, meta=None):
         """写一条下载记录，返回记录 ID（手机版的 filepath 是系统分配的 content:// 地址）。
         同一个视频 / 分享之前放进过哪个分区、改过名字，新记录沿用；否则按平台放进内置分区。"""
         with self._lock:
@@ -143,13 +148,41 @@ class History:
             else:
                 section, custom = self._platform_section(platform), None
             # 同一视频同一清晰度只留最新一条
+            self.conn.execute("DELETE FROM outputs WHERE owner IN (SELECT 'video:'||id FROM downloads "
+                              'WHERE vkey=? AND quality=?)', (vkey, quality))
             self.conn.execute('DELETE FROM downloads WHERE vkey=? AND quality=?', (vkey, quality))
             cur = self.conn.execute(
                 'INSERT INTO downloads (vkey, title, platform, uploader, url, quality, filepath, size, ts, section_id, '
-                'custom_title, kind, count, artifact) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                (vkey, title, platform, uploader, url, quality, filepath, size, time.time(), section, custom, kind, count, artifact))
+                'custom_title, kind, count, artifact, meta) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                (vkey, title, platform, uploader, url, quality, filepath, size, time.time(), section, custom, kind, count, artifact,
+                 details.dumps(meta)))
             self.conn.commit()
             return cur.lastrowid
+
+    def details(self, row_ids):
+        """这些记录的详细信息：{记录 ID: {…}}（见 details.collect；旧版本下载的是空的）。列表里不带它：简介可能很长。"""
+        ids = [int(i) for i in row_ids]
+        out = {}
+        with self._lock:
+            for k in range(0, len(ids), 500):           # SQLite 一条语句里的参数有上限
+                part = ids[k:k + 500]
+                out.update(self.conn.execute(f'SELECT id, meta FROM downloads WHERE id IN ({",".join("?" * len(part))})', part).fetchall())
+        return {i: details.loads(m) for i, m in out.items()}
+
+    def add_output(self, owner, path, mark, size):
+        with self._lock:
+            self.conn.execute('INSERT OR REPLACE INTO outputs(owner, filepath, artifact, size) VALUES (?,?,?,?)',
+                              (owner, str(path), mark, size))
+            self.conn.commit()
+
+    def outputs(self, owner):
+        with self._lock:
+            return self.conn.execute('SELECT id, filepath, artifact, size FROM outputs WHERE owner=? ORDER BY filepath',
+                                     (owner,)).fetchall()
+
+    def output(self, file_id):
+        with self._lock:
+            return self.conn.execute('SELECT filepath, artifact FROM outputs WHERE id=?', (file_id,)).fetchone()
 
     def record_pan_artifact(self, task_id, filepath, mark):
         with self._lock:
@@ -258,11 +291,13 @@ class History:
 
     def delete(self, row_id):
         with self._lock:
+            self.conn.execute('DELETE FROM outputs WHERE owner=?', (f'video:{int(row_id)}',))
             self.conn.execute('DELETE FROM downloads WHERE id=?', (row_id,))
             self.conn.commit()
 
     def clear(self):
         with self._lock:
+            self.conn.execute("DELETE FROM outputs WHERE owner LIKE 'video:%'")
             self.conn.execute('DELETE FROM downloads')
             self.conn.commit()
 
