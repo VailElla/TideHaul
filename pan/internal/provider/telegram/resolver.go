@@ -21,16 +21,14 @@ import (
 // 每个文件最多同时用几条连接（每个数据中心一共 filePoolSize 条，几个文件同时下载时分着用）。
 const connsPerFile = 8
 
-// 读一块（最多 1MB）最多等多久：网络里有「半死」的连接时请求会一直没有回音，超时后换一个请求重试，
-// 不用等下载引擎 30 秒的卡死检测。
-const partTimeout = 20 * time.Second
-
 // 一块读得比这慢就记一条日志（排查网络问题用）。
 const slowPart = 8 * time.Second
 
 // 每次请求的大小：Telegram 规定最大 1MB，offset 是 4KB 的倍数，一次请求不能跨过 1MB 的整数倍位置。
+// 网络慢时用小一点的（见 lane.adapt）。
 const (
 	partMax   = 1 << 20
+	partMin   = 64 << 10
 	partAlign = 4 << 10
 )
 
@@ -100,7 +98,7 @@ func (r *Resolver) Resolve(ctx context.Context, raw json.RawMessage, refresh boo
 				m.dropClientAsync()
 				return nil, engine.Permanent(errors.New("Telegram 登录已失效：重新登录后点「继续」"))
 			}
-			if tgerr.Is(err, "CHANNEL_PRIVATE", "CHANNEL_INVALID", "CHAT_ID_INVALID", "PEER_ID_INVALID") {
+			if tgerr.Is(err, "CHANNEL_PRIVATE", "CHANNEL_INVALID", "CHAT_ID_INVALID", "PEER_ID_INVALID", "USER_ID_INVALID") {
 				return nil, engine.Permanent(friendly(err))
 			}
 			return nil, friendly(err)
@@ -130,7 +128,7 @@ func (r *Resolver) Resolve(ctx context.Context, raw json.RawMessage, refresh boo
 		if err != nil {
 			return nil, friendly(err)
 		}
-		return &fileReader{ctx: ctx, m: m, api: tg.NewClient(inv), loc: loc, size: out.Size, dc: dc,
+		return &fileReader{ctx: ctx, m: m, api: tg.NewClient(inv), loc: loc, size: out.Size, dc: dc, lane: m.lane(dc),
 			pos: offset - offset%partAlign, skip: int(offset % partAlign), end: end}, nil
 	}
 	return out, nil
@@ -141,6 +139,7 @@ type fileReader struct {
 	ctx  context.Context
 	m    *Manager
 	dc   int
+	lane *lane
 	api  *tg.Client
 	loc  *tg.InputDocumentFileLocation
 	size int64
@@ -151,10 +150,10 @@ type fileReader struct {
 	eof  bool
 }
 
-// partLimit 返回从 pos 开始这一块可以读多少：不超过 1MB，是 4KB 的 2 的幂倍，而且不跨过下一个 1MB 边界。
-func partLimit(pos int64) int {
+// partLimit 返回从 pos 开始这一块可以读多少：不超过 want（1MB 的 1/2ⁿ），而且不跨过下一个 1MB 边界。
+func partLimit(pos, want int64) int {
 	room := partMax - int(pos%partMax)
-	l := partMax
+	l := int(want)
 	for l > room {
 		l >>= 1
 	}
@@ -164,27 +163,42 @@ func partLimit(pos int64) int {
 	return l
 }
 
+// part 是一次请求的结果：要了 limit 字节（文件末尾给得少一点）。
+type part struct {
+	file  tg.UploadFileClass
+	limit int
+}
+
 func (r *fileReader) Read(p []byte) (int, error) {
 	for len(r.buf) == 0 {
 		if r.eof || r.pos >= r.end || (r.size > 0 && r.pos >= r.size) {
 			return 0, io.EOF
 		}
-		limit := partLimit(r.pos)
-		start := time.Now()
-		pctx, cancel := context.WithTimeout(r.ctx, partTimeout)
-		res, err := r.api.UploadGetFile(pctx, &tg.UploadGetFileRequest{Location: r.loc, Offset: r.pos, Limit: limit})
-		cancel()
-		if took := time.Since(start); took > slowPart || (err != nil && r.ctx.Err() == nil) {
-			log.Printf("Telegram 下载：DC%d 第 %d MB 起的 %d KB 用了 %.1f 秒（%v）", r.dc, r.pos>>20, limit>>10, took.Seconds(),
+		pos := r.pos
+		res, took, cold, err := laneDo(r.ctx, r.lane, func(ctx context.Context) (part, error) {
+			limit := partLimit(pos, r.lane.part.Load())
+			f, err := r.api.UploadGetFile(ctx, &tg.UploadGetFileRequest{Location: r.loc, Offset: pos, Limit: limit})
+			return part{f, limit}, err
+		})
+		if r.ctx.Err() != nil {
+			return 0, r.ctx.Err()
+		}
+		timedOut := errors.Is(err, context.DeadlineExceeded)
+		if took > slowPart || err != nil {
+			log.Printf("Telegram 下载：DC%d 第 %d MB 起的 %d KB 用了 %.1f 秒（%v）", r.dc, pos>>20, res.limit>>10, took.Seconds(),
 				errText(err))
 		}
+		if timedOut || (err == nil && !cold) {
+			r.lane.adapt(res.limit, took, timedOut)
+		}
+		if timedOut {
+			return 0, fmt.Errorf("Telegram 服务器 %.0f 秒没有回应，换一个请求重试", took.Seconds()) // 下载引擎会马上重试
+		}
 		if err != nil {
-			if r.ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
-				return 0, errors.New("Telegram 服务器 20 秒没有回应，换一个请求重试") // 下载引擎会马上重试
-			}
 			return 0, r.mapErr(err)
 		}
-		f, ok := res.(*tg.UploadFile)
+		limit := res.limit
+		f, ok := res.file.(*tg.UploadFile)
 		if !ok {
 			return 0, engine.Permanent(errors.New("Telegram 要求从 CDN 下载这个文件，暂不支持"))
 		}

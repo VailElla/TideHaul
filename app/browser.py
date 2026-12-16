@@ -1,7 +1,7 @@
-"""内置浏览器：独立配置的 Edge（没有就用 Chrome）+ Chrome DevTools 协议（CDP）。
+"""内置浏览器：独立配置的 Edge / Chrome / Brave + Chrome DevTools 协议（CDP）。
 
-不内嵌浏览器内核（QtWebEngine 会让安装包大 100 MB 以上），而是用电脑上已有的 Edge / Chrome，
-给它一个只属于本软件的配置目录（TIDEHAUL_DATA_ROOT\\browser），通过 CDP 和它说话：
+不内嵌浏览器内核（QtWebEngine 会让安装包大 100 MB 以上），而是用电脑上已有的浏览器，
+给它一个只属于本软件的配置目录（%APPDATA%\\VideoDownloader\\browser，见 profile_dir），通过 CDP 和它说话：
 - 网站登录：在这个浏览器窗口里登录网站，再让浏览器把它自己解密好的 Cookie 交出来
   （新版 Chrome / Edge 的 Cookie 加了密，从外面读不出来；这样就绕开了）。
 - 网页资源嗅探：页面真正播放视频时监听网络请求（见 sniffer.py）。
@@ -14,14 +14,22 @@
 """
 import json
 import os
+import shutil
 import subprocess
+import sys
 import threading
 import time
 
 from .config import DATA
 
 PROFILE_DIR = os.path.join(DATA, 'browser')
-_PORT_FILE = os.path.join(PROFILE_DIR, 'DevToolsActivePort')
+_OWNER = 'vd_browser.txt'           # 配置目录里记着它是哪个浏览器的
+# 能用的浏览器（都是 Chromium 内核，开窗口、读 Cookie 的办法一样），排在前面的优先
+_KNOWN = (('Edge', 'msedge.exe', r'Microsoft\Edge\Application\msedge.exe'),
+          ('Chrome', 'chrome.exe', r'Google\Chrome\Application\chrome.exe'),
+          ('Brave', 'brave.exe', r'BraveSoftware\Brave-Browser\Application\brave.exe'))
+NAMES = tuple(k[0] for k in _KNOWN)
+NOT_FOUND = '没有找到 Edge、Chrome 或 Brave 浏览器'
 
 
 class BrowserError(RuntimeError):
@@ -46,24 +54,87 @@ def _app_path(exe):
     return None
 
 
-def find_browser():
-    """电脑上的 Edge（优先）或 Chrome：返回 (路径, 名字)；都没有返回 (None, '')。"""
+_prefer = ''                # 设置 → 网络与登录 里选的浏览器（空 = 自动，按 _KNOWN 的顺序）
+
+
+def prefer(name):
+    global _prefer
+    _prefer = name if name in NAMES else ''
+
+
+def installed():
+    """电脑上装了哪些：[(名字, 路径)]，优先的在前面。"""
+    if sys.platform == 'darwin':
+        apps = {'Edge': 'Microsoft Edge', 'Chrome': 'Google Chrome', 'Brave': 'Brave Browser'}
+        return [(name, path) for name, app in apps.items()
+                if (path := next((p for root in ('/Applications', os.path.expanduser('~/Applications'))
+                                  if os.access(p := f'{root}/{app}.app/Contents/MacOS/{app}', os.X_OK)), None))]
+    if os.name != 'nt':
+        apps = {'Edge': ('microsoft-edge', 'microsoft-edge-stable'),
+                'Chrome': ('google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser'),
+                'Brave': ('brave-browser', 'brave')}
+        return [(name, path) for name, commands in apps.items()
+                if (path := next((shutil.which(cmd) for cmd in commands if shutil.which(cmd)), None))]
     env = os.environ.get
     roots = [env('ProgramFiles(x86)'), env('ProgramFiles'), env('LOCALAPPDATA')]
-    cands = [('msedge.exe', 'Edge', r'Microsoft\Edge\Application\msedge.exe'),
-             ('chrome.exe', 'Chrome', r'Google\Chrome\Application\chrome.exe')]
-    for exe, name, rel in cands:
-        path = _app_path(exe)
+    out = []
+    for name, exe, rel in _KNOWN:
+        path = _app_path(exe) or next((p for p in (os.path.join(r, rel) for r in roots if r) if os.path.isfile(p)), None)
         if path:
-            return path, name
-        for root in roots:
-            if root and os.path.isfile(os.path.join(root, rel)):
-                return os.path.join(root, rel), name
-    return None, ''
+            out.append((name, path))
+    return out
+
+
+def find_browser(name=''):
+    """要用的浏览器：返回 (路径, 名字)；一个都没有返回 (None, '')。
+    name：指定用哪个；不指定用设置里选的。那个没装（卸载了）就用第一个装了的。"""
+    have = installed()
+    want = name or _prefer
+    for n, path in have:
+        if n == want:
+            return path, n
+    return (have[0][1], have[0][0]) if have else (None, '')
 
 
 def available():
-    return os.name == 'nt' and bool(find_browser()[0])
+    return bool(find_browser()[0])
+
+
+def owner():
+    """PROFILE_DIR 这个目录是哪个浏览器的；还没用过返回空的。以前的版本没有记：自动挑的 Edge，没有 Edge 才是 Chrome。"""
+    try:
+        with open(os.path.join(PROFILE_DIR, _OWNER), encoding='utf-8') as f:
+            return f.read().strip()
+    except OSError:
+        pass
+    if not os.path.isdir(os.path.join(PROFILE_DIR, 'Default')):
+        return ''
+    return next((n for n, _ in installed() if n in ('Edge', 'Chrome')), 'Edge')
+
+
+def profile_dir(name=''):
+    """这个浏览器用的配置目录。每个浏览器一个：Cookie 是浏览器自己加密的，换一个浏览器打开同一个目录，
+    里面的登录全都读不出来。第一个用的那个浏览器放在 browser（以前只有这一个目录），别的放在 browser-chrome 这样的目录。"""
+    name = name or find_browser()[1]
+    return PROFILE_DIR if owner() in ('', name) else f'{PROFILE_DIR}-{name.lower()}'
+
+
+def used(name=''):
+    """这个浏览器在我们的配置目录里用过没有（没用过就没有登录信息可读）。"""
+    return os.path.isdir(os.path.join(profile_dir(name), 'Default'))
+
+
+def _make_profile(name):
+    path = profile_dir(name)
+    os.makedirs(path, exist_ok=True)
+    mark = os.path.join(path, _OWNER)
+    if not os.path.exists(mark):
+        try:
+            with open(mark, 'w', encoding='utf-8') as f:
+                f.write(name)
+        except OSError:
+            pass
+    return path
 
 
 # ---------------------------------------------------------------- CDP 连接
@@ -152,24 +223,29 @@ class Cdp:
 
 # ---------------------------------------------------------------- 浏览器进程
 class Browser:
-    """一个用独立配置目录启动的浏览器进程 + 它的 CDP 连接。"""
+    """一个用独立配置目录启动的浏览器进程 + 它的 CDP 连接。name：用哪个浏览器（不写用设置里选的）。
+    profile：用别的配置目录（不写用登录的那个）；extra：另外加的启动参数。"""
 
-    def __init__(self, headless=False, url='about:blank'):
-        exe, self.name = find_browser()
+    def __init__(self, headless=False, url='about:blank', name='', profile='', extra=()):
+        exe, self.name = find_browser(name)
         if not exe:
-            raise BrowserError('没有找到 Edge 或 Chrome 浏览器')
-        os.makedirs(PROFILE_DIR, exist_ok=True)
+            raise BrowserError(NOT_FOUND)
+        if profile:
+            os.makedirs(profile, exist_ok=True)
+        else:
+            profile = _make_profile(self.name)
+        self._port_file = os.path.join(profile, 'DevToolsActivePort')
         try:
-            os.remove(_PORT_FILE)           # 上次留下的端口号已经没用了
+            os.remove(self._port_file)      # 上次留下的端口号已经没用了
         except OSError:
             pass
         self.headless = headless
-        args = [exe, f'--user-data-dir={PROFILE_DIR}',
+        args = [exe, f'--user-data-dir={profile}',
                 '--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1',     # 随机端口，只听本机
                 '--no-first-run', '--no-default-browser-check', '--disable-background-mode']
         if headless:
             args += ['--headless=new', '--disable-gpu', '--mute-audio']
-        args.append(url)
+        args += [*extra, url]
         # 这个进程在软件的 Job 里：软件退出（包括崩溃）时它跟着结束，不会留下开着调试端口的浏览器
         self.proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                      stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
@@ -183,7 +259,7 @@ class Browser:
         t0 = time.monotonic()
         while time.monotonic() - t0 < timeout:
             try:
-                with open(_PORT_FILE, encoding='utf-8') as f:
+                with open(self._port_file, encoding='utf-8') as f:
                     lines = f.read().split('\n')
                 if len(lines) >= 2 and lines[0].strip().isdigit() and lines[1].strip():
                     return f'ws://127.0.0.1:{int(lines[0])}{lines[1].strip()}'
@@ -234,12 +310,15 @@ class Browser:
             self.cdp.close()
         except AttributeError:
             pass
+        if self.proc.poll() is None and os.name != 'nt':
+            self.proc.kill()
+            self.proc.wait()
         if self.proc.poll() is None:
             # 浏览器是多进程的：连它启动的子进程一起结束
             subprocess.run(['taskkill', '/F', '/T', '/PID', str(self.proc.pid)], capture_output=True,
                            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         try:
-            os.remove(_PORT_FILE)
+            os.remove(self._port_file)
         except OSError:
             pass
 
@@ -252,11 +331,19 @@ class Browser:
 _NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
 
+_plain = None
+
+
 def profile_processes():
-    """用这个配置目录运行着的浏览器进程：[(进程号, 是不是主进程)]。"""
+    """用我们的配置目录（profile_dir，几个浏览器的开头都一样）运行着的浏览器进程：[(进程号, 是不是主进程)]。
+    后台打开网页用的（webpage.py，browser-page-…）不算：它没有窗口，自己会关。"""
+    if os.name != 'nt':
+        return [(_plain.pid, True)] if _plain and _plain.poll() is None else []
     needle = PROFILE_DIR.replace("'", "''")
-    ps = ("Get-CimInstance Win32_Process -Filter \"Name='msedge.exe' OR Name='chrome.exe'\" | "
-          f"Where-Object {{ $_.CommandLine -and $_.CommandLine.Contains('{needle}') }} | "
+    names = ' OR '.join(f"Name='{k[1]}'" for k in _KNOWN)
+    ps = (f"Get-CimInstance Win32_Process -Filter \"{names}\" | "
+          f"Where-Object {{ $_.CommandLine -and $_.CommandLine.Contains('{needle}') -and "
+          f"-not $_.CommandLine.Contains('{needle}-page-') }} | "
           "ForEach-Object { '{0} {1}' -f $_.ProcessId, ($(if ($_.CommandLine -match '--type=') { 0 } else { 1 })) }")
     try:
         out = subprocess.run(['powershell', '-NoProfile', '-Command', ps], capture_output=True, text=True,
@@ -271,16 +358,16 @@ def profile_processes():
     return rows
 
 
-def open_plain(url):
+def open_plain(url, name=''):
     """用普通方式（没有调试端口、没有自动化标记）在软件自己的配置里打开一个浏览器窗口。"""
-    exe, _name = find_browser()
+    exe, name = find_browser(name)
     if not exe:
-        raise BrowserError('没有找到 Edge 或 Chrome 浏览器')
-    close_window()                      # 这个配置目录同一时间只能有一个浏览器：先关掉嗅探 / 刷新开着的
+        raise BrowserError(NOT_FOUND)
+    close_window()                      # 一个配置目录同一时间只能有一个浏览器：先关掉嗅探 / 刷新开着的
     if profile_processes():
         close_plain()
-    os.makedirs(PROFILE_DIR, exist_ok=True)
-    subprocess.Popen([exe, f'--user-data-dir={PROFILE_DIR}', '--no-first-run', '--no-default-browser-check',
+    global _plain
+    _plain = subprocess.Popen([exe, f'--user-data-dir={_make_profile(name)}', '--no-first-run', '--no-default-browser-check',
                       '--disable-background-mode', url],
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -292,6 +379,15 @@ def plain_open():
 
 def close_plain(timeout=10):
     """关掉登录用的浏览器：先像点窗口的 × 一样正常关闭（这样 Cookie 会写回磁盘），关不掉再强制结束。"""
+    if os.name != 'nt':
+        if _plain and _plain.poll() is None:
+            _plain.terminate()
+            try:
+                _plain.wait(timeout)
+            except subprocess.TimeoutExpired:
+                _plain.kill()
+                _plain.wait()
+        return
     procs = profile_processes()
     for pid, main in procs:
         if main:
@@ -311,15 +407,18 @@ _lock = threading.RLock()
 _window = None          # 用户看得见的那个浏览器窗口（登录 / 嗅探时开着）
 
 
-def window(url='about:blank'):
-    """打开（或者复用已经开着的）浏览器窗口，在新标签页里打开 url。返回 (Browser, targetId)。"""
+def window(url='about:blank', name=''):
+    """打开（或者复用已经开着的）浏览器窗口，在新标签页里打开 url。返回 (Browser, targetId)。
+    name：用哪个浏览器（不写用设置里选的）；开着的是别的浏览器时先关掉它。"""
     global _window
     with _lock:
         if _window is not None and _window.alive:
-            return _window, _window.open_tab(url)
-        if _window is not None:
+            if _window.name == find_browser(name)[1]:
+                return _window, _window.open_tab(url)
+            _window.close()
+        elif _window is not None:
             _window.kill()
-        _window = Browser(headless=False, url=url)
+        _window = Browser(headless=False, url=url, name=name)
         pages = _window.pages()
         return _window, (pages[0]['targetId'] if pages else None)
 
@@ -338,17 +437,23 @@ def close_window():
         b.close()
 
 
-def read_cookies():
-    """读出内置浏览器里的全部 Cookie：窗口正开着就直接问它；没开就在后台无界面地启动一下，读完立即退出。"""
+def read_cookies(name=''):
+    """读出内置浏览器里的全部 Cookie：窗口正开着就直接问它；没开就在后台无界面地启动一下，读完立即退出。
+    name：读哪个浏览器的（不写是设置里选的那个）；它已经卸载了、或者从来没用它登录过，返回空的。"""
     with _lock:
+        if _plain and _plain.poll() is None:
+            raise BrowserError('请先完成网站登录，关闭专用浏览器窗口')
+        have = find_browser(name)[1]
+        if name and have != name:
+            return []
         b = current_window()
-        if b is not None:
+        if b is not None and b.name == have:
             return b.cookies()
-        if not os.path.isdir(os.path.join(PROFILE_DIR, 'Default')):
-            return []           # 从来没用内置浏览器登录过
+        if not used(have):
+            return []
         for attempt in (1, 2):
             try:
-                b = Browser(headless=True)
+                b = Browser(headless=True, name=have)
                 break
             except BrowserError:
                 if attempt == 2:

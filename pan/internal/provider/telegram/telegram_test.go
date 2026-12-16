@@ -27,6 +27,10 @@ func TestParseLink(t *testing.T) {
 		{"https://t.me/joinchat/AbCdEfGhIjKl", true, Link{Invite: "AbCdEfGhIjKl", URL: "https://t.me/+AbCdEfGhIjKl"}},
 		{"tg://resolve?domain=durov&post=9", true, Link{Username: "durov", Post: 9, URL: "https://t.me/durov/9"}},
 		{"tg://privatepost?channel=42&post=3", true, Link{Channel: 42, Post: 3, URL: "https://t.me/c/42/3"}},
+		{"https://t.me/file_bot?start=aB3_-x=", true, Link{Username: "file_bot", Start: "aB3_-x=", URL: "https://t.me/file_bot?start=aB3_-x="}},
+		{"tg://resolve?domain=file_bot&start=abc", true, Link{Username: "file_bot", Start: "abc", URL: "https://t.me/file_bot?start=abc"}},
+		{"https://t.me/file_bot?start=不对", true, Link{Username: "file_bot", URL: "https://t.me/file_bot"}},
+		{"tg://saved", true, Link{Saved: true, URL: "tg://saved"}},
 		{"https://t.me/addstickers/abc", false, Link{}},
 		{"https://t.me/share/url?url=x", false, Link{}},
 		{"https://t.me/", false, Link{}},
@@ -46,6 +50,9 @@ func TestFindLinks(t *testing.T) {
 	if len(links) != 2 || links[0].Post != 0 || links[1].Post != 3894 {
 		t.Fatalf("FindLinks = %+v", links)
 	}
+	if l := FindLinks("tg://saved"); len(l) != 1 || !l[0].Saved {
+		t.Fatalf("收藏夹的链接没认出来：%+v", l)
+	}
 	if HasLink("https://www.youtube.com/watch?v=x") {
 		t.Fatal("YouTube 链接不应该算 Telegram 链接")
 	}
@@ -53,7 +60,7 @@ func TestFindLinks(t *testing.T) {
 
 func TestPartLimit(t *testing.T) {
 	for _, pos := range []int64{0, 4096, 12288, 65536, 524288, 1<<20 - 4096, 1<<20 + 12288, 37 << 20} {
-		l := int64(partLimit(pos))
+		l := int64(partLimit(pos, partMax))
 		if l%partAlign != 0 || partMax%l != 0 || l > partMax {
 			t.Fatalf("pos %d: limit %d 不合规", pos, l)
 		}
@@ -61,7 +68,7 @@ func TestPartLimit(t *testing.T) {
 			t.Fatalf("pos %d: limit %d 跨过了 1MB 边界", pos, l)
 		}
 	}
-	if partLimit(0) != partMax || partLimit(5<<20) != partMax {
+	if partLimit(0, partMax) != partMax || partLimit(5<<20, partMax) != partMax || partLimit(5<<20, partMin) != partMin {
 		t.Fatal("对齐的位置应该一次读 1MB")
 	}
 }

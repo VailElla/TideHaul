@@ -1,8 +1,11 @@
 package queue
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -14,7 +17,9 @@ import (
 	"testing"
 	"time"
 
+	"pandl/internal/account"
 	"pandl/internal/config"
+	"pandl/internal/engine"
 	"pandl/internal/provider/direct"
 )
 
@@ -322,6 +327,112 @@ func TestPermanentFailureNoAutoRetry(t *testing.T) {
 	got, _ := m.Get(v.ID)
 	if got.RetryAt != 0 || got.Error == "" {
 		t.Fatalf("404 不应该自动重试，且应有错误信息：%+v", got)
+	}
+}
+
+// refuseLogin 是登录失效了的网盘：取下载地址、清理残留时都说失效。
+type refuseLogin struct{ err error }
+
+func (r refuseLogin) Resolve(context.Context, json.RawMessage, bool) (*engine.Source, error) {
+	return nil, r.err
+}
+func (r refuseLogin) Sweep(context.Context, []json.RawMessage) error { return r.err }
+
+// 没登录、登录失效造成的失败要标出来（界面据此给「登录」按钮），失效的还要告诉外壳；重试时标记要去掉
+func TestNeedLogin(t *testing.T) {
+	var mu sync.Mutex
+	told := map[string]int{}
+	dataDir := t.TempDir()
+	m, err := New(Options{DataDir: dataDir, Defaults: config.Defaults(t.TempDir()), Events: newRecorder(),
+		OnExpired: func(p string) { mu.Lock(); told[p]++; mu.Unlock() }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Register("gone", refuseLogin{engine.Permanent(fmt.Errorf("某网盘%w", account.ErrExpired))})
+	m.Register("none", refuseLogin{engine.Permanent(account.NeedLogin(errors.New("先登录")))})
+	m.Register("full", refuseLogin{engine.Permanent(errors.New("空间不够"))})
+	m.Start()
+	count := func(p string) int { mu.Lock(); defer mu.Unlock(); return told[p] }
+	waitFor(t, "清理残留时发现登录失效", func() bool { return count("gone") == 1 })
+	ids := map[string]string{}
+	for _, p := range []string{"gone", "none", "full"} {
+		v, err := m.Add(AddRequest{Provider: p, Source: json.RawMessage(`{}`), Name: p + ".bin", Size: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids[p] = v.ID
+	}
+	for p, want := range map[string]bool{"gone": true, "none": true, "full": false} {
+		waitFor(t, p+" 失败", func() bool { return status(m, ids[p]) == StatusFailed })
+		if v, _ := m.Get(ids[p]); v.NeedLogin != want || v.Error == "" || v.RetryAt != 0 {
+			t.Errorf("%s：%+v", p, v)
+		}
+	}
+	waitFor(t, "下载失败时告诉外壳", func() bool { return count("gone") == 2 })
+	if count("none")+count("full") != 0 {
+		t.Errorf("只有失效的才要告诉外壳：%v", told)
+	}
+	m.Close()
+
+	// 重新打开：标记还在；登录好了再试，成不成都不能留着旧标记
+	m2 := newManager(t, dataDir, t.TempDir(), newRecorder(), nil)
+	defer m2.Close()
+	if v, _ := m2.Get(ids["none"]); !v.NeedLogin {
+		t.Error("重启以后还要知道是因为没登录")
+	}
+	m2.Register("none", refuseLogin{engine.Permanent(errors.New("别的错"))})
+	if err := m2.Resume(ids["none"]); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "重试后失败", func() bool { v, _ := m2.Get(ids["none"]); return v.Error == "别的错" })
+	if v, _ := m2.Get(ids["none"]); v.NeedLogin {
+		t.Error("这次不是登录的问题了")
+	}
+}
+
+// deadDrive 是连不上的网盘：清理临时文件、扫残留都一直等，直到被取消。
+type deadDrive struct{ asked chan string }
+
+func (d deadDrive) Resolve(context.Context, json.RawMessage, bool) (*engine.Source, error) {
+	return nil, engine.Permanent(errors.New("连不上"))
+}
+func (d deadDrive) wait(ctx context.Context, what string) error {
+	d.asked <- what
+	<-ctx.Done()
+	return ctx.Err()
+}
+func (d deadDrive) Sweep(ctx context.Context, _ []json.RawMessage) error { return d.wait(ctx, "sweep") }
+func (d deadDrive) Finish(ctx context.Context, _ json.RawMessage) error  { return d.wait(ctx, "finish") }
+
+// 连不上网盘时退出软件：不能干等后台清理（以前要等 1～2 分钟，界面等不及会强行结束引擎）；没清完的留着，也不算一次失败
+func TestCloseWhileDriveUnreachable(t *testing.T) {
+	old := closeGrace
+	closeGrace = 200 * time.Millisecond
+	defer func() { closeGrace = old }()
+	dataDir := t.TempDir()
+	m, err := New(Options{DataDir: dataDir, Defaults: config.Defaults(t.TempDir()), Events: newRecorder()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := deadDrive{asked: make(chan string, 8)}
+	m.Register("dead", d)
+	m.cleanups = []Cleanup{{Provider: "dead", Source: json.RawMessage(`{}`)}}
+	m.Start()
+	if a, b := <-d.asked, <-d.asked; a == b {
+		t.Fatalf("启动时应该清理一次、扫一次残留：%s %s", a, b)
+	}
+	t0 := time.Now()
+	m.Close()
+	if took := time.Since(t0); took > 2*time.Second {
+		t.Fatalf("退出用了 %v", took)
+	}
+	m2, err := New(Options{DataDir: dataDir, Defaults: config.Defaults(t.TempDir()), Events: newRecorder()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m2.Close()
+	if len(m2.cleanups) != 1 || m2.cleanups[0].Tries != 0 {
+		t.Fatalf("没清完的要留到下次：%+v", m2.cleanups)
 	}
 }
 

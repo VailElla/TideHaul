@@ -10,10 +10,18 @@ import (
 	"net/http"
 )
 
+// Output identifies one selected member of a completed directory download.
+// Paths are relative to the final task directory, not the staging directory.
+type Output struct {
+	Path string `json:"path"`
+	Size int64  `json:"size"`
+}
+
 // Source 描述一个可下载的地址，由平台适配器提供。
 type Source struct {
-	URL    string
-	Header http.Header
+	Manifest []Output
+	URL      string
+	Header   http.Header
 	// Open 不为 nil 时下载不走 HTTP：每条连接调用它，拿到从 offset 开始的数据（end 是这条连接负责的这一段的结尾，
 	// 读到 end 就够了；流可以比 end 多给，多出的部分不会写入）。Telegram 用：文件要通过它的接口一块一块地读。
 	// 用 Open 时 Size 必须已知。
@@ -28,6 +36,10 @@ type Source struct {
 	NoRange bool
 	// MaxConns 是平台建议的最大连接数，0 表示不限制。
 	MaxConns int
+	// ReconnectSlow 为 true 表示服务器对每条连接先给高速、几秒后限速（有用户反馈夸克非会员是这样：先 4～6 MB/s，
+	// 几秒后掉到 250 KB/s，暂停一下再继续又快几秒）：发现一条连接从高速掉下来，就断开重连；重连也快不起来时换一次下载地址。
+	// 只在「先快后慢」时触发（见 slowWatch），一直慢的不会反复重连。
+	ReconnectSlow bool
 	// MaxChunk 是单次请求允许的最大字节数（例如百度网页版下载地址每次最多 4MB），0 表示不限制。
 	// 设置后每条连接会按这个大小连续发多次请求。
 	MaxChunk int64

@@ -13,6 +13,9 @@ type Captcha struct {
 	Image    string `json:"image"`
 }
 
+// ErrCaptchaRefresh：用户看不清这张图，要换一张（不算答错）。
+var ErrCaptchaRefresh = errors.New("换一张验证码")
+
 type CaptchaHandler func(context.Context, Captcha) (string, error)
 type captchaHandlerKey struct{}
 
@@ -23,27 +26,18 @@ func WithCaptchaHandler(ctx context.Context, handler CaptchaHandler) context.Con
 	return context.WithValue(ctx, captchaHandlerKey{}, handler)
 }
 
-// RequireCaptchaHandler allows providers to fail before fetching a challenge in non-interactive mode.
-func RequireCaptchaHandler(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if _, ok := ctx.Value(captchaHandlerKey{}).(CaptchaHandler); !ok {
-		return Permanent(errors.New("百度要求输入验证码，请使用支持验证码输入的桌面版本重试"))
-	}
-	return nil
-}
-
 // AskCaptcha 只请求人工输入，不识别或绕过平台验证码。无交互外壳时立即报错。
 func AskCaptcha(ctx context.Context, challenge Captcha) (string, error) {
-	if err := RequireCaptchaHandler(ctx); err != nil {
+	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	handler := ctx.Value(captchaHandlerKey{}).(CaptchaHandler)
-	ReportPhase(ctx, "等待输入验证码")
-	code, err := handler(ctx, challenge)
-	if err == nil {
-		ReportPhase(ctx, "正在验证验证码")
+	if handler, ok := ctx.Value(captchaHandlerKey{}).(CaptchaHandler); ok {
+		ReportPhase(ctx, "等待输入验证码")
+		code, err := handler(ctx, challenge)
+		if err == nil {
+			ReportPhase(ctx, "正在验证验证码")
+		}
+		return code, err
 	}
-	return code, err
+	return "", Permanent(errors.New("百度要求输入验证码，请使用支持验证码输入的桌面版本重试"))
 }

@@ -151,3 +151,60 @@ footer {
   [role="tab"] { flex: 1; font-size: .875rem; padding: 3px; justify-content: center; flex-wrap: wrap; gap: 3px; }
   .count { overflow-wrap: anywhere; }
 }
+
+/* The same controls are used on narrow LAN screens and on the host. */
+#options { width: min(44rem,96vw); max-height: 90dvh; border: 1px solid var(--line); border-radius: 14px; color: var(--ink); }
+#options::backdrop { background: #10192775; }
+#options .item-heading { align-items: center; }
+#options .item-heading h2 { font-size: 1.15rem; }
+#preferences details { padding: .55rem 0; border-top: 1px solid var(--line); }
+#preferences label { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .45rem; margin-top: .7rem; }
+#preferences input:not([type=checkbox]), #preferences select, .row-actions select { min-width: 0; max-width: 100%; border-radius: 7px; border: 1px solid var(--line); color: inherit; background-color: inherit; min-height: 39px; padding: .45rem; }
+#quick label, .row-actions label { font-size: .9rem; max-width: 100%; }
+#quick label { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.row-actions input[type=checkbox], #preferences input[type=checkbox] { accent-color: var(--accent); min-height: 0; width: 1.1rem; height: 1.1rem; vertical-align: middle; }
+.row-actions input[type=number] { width: 6rem; }
+.row-actions > *, .quality > *, details, .variant, .item { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.file-link { display: inline-flex; flex-wrap: wrap; text-decoration: none; font-size: .9rem; }
+.metadata, .notice { white-space: pre-wrap; overflow-wrap: anywhere; }
+.notice { z-index: 10; max-height: 55vh; overflow: auto; }
+#records { margin-top: 14px; }
+#records.grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,19rem),1fr)); gap: 12px; }
+#records.grid .item { margin-top: 0; }
+.compact .hint:not(#sharing) { display: none; }
+.dark { color-scheme: dark; --ink:#ededf7; --muted:#c4c6cf; --line:#3c4044; --accent:#077b74; --accent-strong:#7ce2ce; --accent-bg:#1b4143; --error:#ff9db8; --surface:#182123; background:#101718; color:var(--ink); }
+.dark.oled { background:#000; --surface:#090909; }
+.dark :is(.topbar,.composer,.workspace,dialog,.account-dialog,textarea,.secondary,select,input,option) { background:var(--surface); border-color:var(--line); color:var(--ink); }
+.dark .secondary:hover { background:#2a383b; }
+.dark .primary:hover { color:#101718; }
+@media (max-width: 600px) {
+  .form-actions, .tabs, .top-actions, .topbar-inner { flex-wrap: wrap; }
+  .row-actions select, .item select, .row-actions input, .quality select { font-size: 16px; }
+  .quality { display: grid; grid-template-columns: minmax(0,1fr); }
+  .badge { white-space: normal; overflow-wrap: anywhere; }
+  .top-actions { gap: 5px; }
+}
+
+.photo { display: block; max-height: 65vh; max-width: 100%; margin: .75rem auto; cursor: zoom-out; }
+
+.share-controls, .share-controls span, .share-list { min-width: 0; overflow-wrap: anywhere; }
+.share-controls input[type=search] { flex: 1 1 14rem; min-width: 0; max-width: 100%; }
+.share-list .pick-row label { min-height: 42px; }
+.share-list .pick-row .muted { flex-shrink: 0; }
+.share-list .pick-row button { min-height: 44px; }
+.file-preview {
+  padding: 16px; width: min(92vw, 58rem); max-height: 90dvh; overflow: auto;
+  color: inherit; border: 1px solid var(--line); border-radius: 14px;
+}
+.file-preview::backdrop { background: #101420a8; }
+.file-preview .item-heading { margin-bottom: 12px; overflow-wrap: anywhere; }
+.file-preview img, .file-preview video, .file-preview audio { display: block; width: 100%; max-height: 70dvh; object-fit: contain; }
+.file-preview pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+#node-panel { width: min(620px, 94vw); overflow-wrap: anywhere; }
+#node-pair input { display: block; width: 100%; margin: 10px 0; }
+.burn-devices { flex-basis: 100%; min-width: 0; }
+.burn-devices select { max-width: 100%; }
+#avatar, .avatar-editor { border-radius: 50%; }
+.avatar-editor { display: block; max-width: 100%; height: auto; cursor: grab; touch-action: none; }
+.avatar-editor:active { cursor: grabbing; }

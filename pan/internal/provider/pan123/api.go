@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+
+	"pandl/internal/account"
+	"pandl/internal/engine"
 )
 
 // 接口地址（测试时替换）。
@@ -22,6 +25,13 @@ type apiResp struct {
 	Message string          `json:"message"`
 	Data    json.RawMessage `json:"data"`
 }
+
+// errExpired：保存的登录已经失效。
+var errExpired = engine.Permanent(fmt.Errorf("123云盘%w", account.ErrExpired))
+
+// loginGone 判断错误码是不是「没有登录」：令牌过期了，或者在别处退出了登录。
+// 查账号时 123 给 401；取下载地址、列文件、转存时给 20101（「未登录」）。
+func loginGone(code int) bool { return code == 401 || code == 20101 }
 
 // call 调用 123 接口。body 不为 nil 时用 POST 发 JSON；token 不为空时带上登录令牌。
 func call(ctx context.Context, client *http.Client, method, url string, body any, token string) (*apiResp, error) {

@@ -50,7 +50,9 @@ def slim_info(info, option):
 def _snapshot(tasks):
     items = []
     for t in tasks:
-        if t.status not in UNFINISHED:
+        # 已取得原片的烧录任务可重试，直到用户明确移出队列。直播不能接着录。
+        pending = t.burn_pending and 'marks' in t.burn_pending
+        if t.live or (t.status not in UNFINISHED and not (pending and t.status in (core.FAILED, core.CANCELED))):
             continue
         v = t.video
         slim = getattr(t, '_slim_info', None)
@@ -60,9 +62,19 @@ def _snapshot(tasks):
             'video': {'url': v.url, 'info': slim[1], 'title': v.title, 'platform': v.platform,
                       'duration': v.duration, 'uploader': v.uploader, 'locked': v.locked},
             'option': asdict(t.option),
+            'expected_name': t._expected_name, 'owned_partials': t._owned_partials.copy(),
+            'covers': sorted(t._covers) if t._covers is not None else None,
             'out_dir': t.out_dir, 'save_cover': t.save_cover, 'save_subs': t.save_subs,
-            'danmaku_area': t.danmaku_area, 'save_danmaku': t.save_danmaku, 'overwrite': t.overwrite, 'section': t.section, 'precise': t.precise,
+            'burn_device': t.burn_device, 'burn_encoder': t.burn_encoder,
+            'burn_pending': dict(t.burn_pending, xml=t.danmaku_xml) if pending else None,
+            'danmaku_fps': t.danmaku_fps, 'keep_original': t.keep_original,
+            'burn_danmaku': t.burn_danmaku, 'burn_codec': t.burn_codec, 'gallery_marks': t.gallery_marks.copy(),
+            'sidecars': list(t.sidecars) if t.option.kind == 'gallery' or t.burn_pending else [],
+            'danmaku_area': t.danmaku_area, 'cloud': getattr(t, 'cloud', False),
+            'save_danmaku': t.save_danmaku, 'overwrite': t.overwrite, 'section': t.section, 'precise': t.precise,
+            'pick': list(t.pick) if t.pick else None,
             'progress': t.progress, 'downloaded': t.downloaded, 'total': t.total,
+            'skipped': t._frag.dump(),              # 跳过了哪几片：下完以后要告诉用户缺了多少
         })
     return items
 
@@ -157,17 +169,36 @@ def load():
             option = core.QualityOption(**opt)
             video.options = [option]
             t = core.DownloadTask(video, option, it['out_dir'], save_cover=it.get('save_cover', False))
+            t._expected_name = it.get('expected_name', '')
+            t._owned_partials = it.get('owned_partials', {})
+            t._covers = set(it['covers']) if it.get('covers') is not None else None
             t.save_subs = it.get('save_subs', True)
+            t.burn_device = it.get('burn_device', 'local')
+            t.burn_encoder = it.get('burn_encoder', 'auto')
+            t.burn_codec = it.get('burn_codec', 'h264')
+            if t.burn_codec not in core.CODECS:
+                continue
+            t.burn_pending = it.get('burn_pending')
+            if t.burn_pending:
+                t.filepath, t.danmaku_xml = t.burn_pending['video'], t.burn_pending['xml']
+            t.danmaku_fps = it.get('danmaku_fps')
+            t.keep_original = it.get('keep_original')
+            t.burn_danmaku = it.get('burn_danmaku')
+            t.sidecars = it.get('sidecars', [])
+            t.gallery_marks = it.get('gallery_marks', {})
             t.danmaku_area = it.get('danmaku_area')
+            t.cloud = it.get('cloud', False)
             t.save_danmaku = it.get('save_danmaku', True)
             t.overwrite = it.get('overwrite', False)
             t.section = tuple(it['section']) if it.get('section') else None
             t.precise = it.get('precise', False)
+            t.pick = tuple(it['pick']) if it.get('pick') else None
             t.progress = it.get('progress', 0.0)
             t.downloaded = it.get('downloaded', 0)
             t.total = it.get('total', 0)
+            t._frag.load(it.get('skipped'))
             t.status = core.PAUSED
             tasks.append(t)
-        except (KeyError, TypeError):
+        except (KeyError, TypeError, ValueError):
             continue
     return tasks

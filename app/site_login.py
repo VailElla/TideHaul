@@ -15,8 +15,10 @@ import time
 from dataclasses import dataclass
 from urllib.parse import urlparse
 
-from . import browser, secure_store
+from . import browser, login_check, secure_store
 from .config import DATA
+from .login_check import main_domain
+from .login_check import match as _match
 
 COOKIE_DIR = os.path.join(DATA, 'cookies')
 META_PATH = os.path.join(COOKIE_DIR, 'sites.json')
@@ -31,31 +33,29 @@ class Site:
     url: str                # 登录页
     domains: tuple          # 这些域名（及其子域名）的 Cookie 都属于这个网站
     names: tuple = ()       # 出现在主域名上就说明已经登录的 Cookie（空 = 认不出来，由用户点「完成」）
+    use: str = ''           # 拿来做什么用的（网站本身不是要下载的那个）：登录窗口里说明一下，设置里写在名字后面
 
 
-# 常用网站。YouTube 的登录在 google.com 上完成，再跳回 youtube.com：两个域名的 Cookie 都要。
-SITES = [
-    Site('youtube.com', 'YouTube',
-         'https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F',
-         ('youtube.com', 'google.com'), ('LOGIN_INFO', 'SAPISID', '__Secure-3PAPISID')),
-    Site('tiktok.com', 'TikTok', 'https://www.tiktok.com/login', ('tiktok.com',), ('sessionid',)),
-    Site('x.com', 'X', 'https://x.com/i/flow/login', ('x.com', 'twitter.com'), ('auth_token',)),
-    Site('instagram.com', 'Instagram', 'https://www.instagram.com/accounts/login/', ('instagram.com',), ('sessionid',)),
-    Site('vimeo.com', 'Vimeo', 'https://vimeo.com/log_in', ('vimeo.com',), ('vimeo',)),
-    Site('facebook.com', 'Facebook', 'https://www.facebook.com/login', ('facebook.com',), ('c_user',)),
-    Site('twitch.tv', 'Twitch', 'https://www.twitch.tv/login', ('twitch.tv',), ('auth-token',)),
-    Site('nicovideo.jp', 'niconico', 'https://account.nicovideo.jp/login', ('nicovideo.jp',), ('user_session',)),
-    Site('weibo.com', '微博', 'https://weibo.com/login.php', ('weibo.com', 'weibo.cn', 'sina.com.cn'), ('SUB',)),
-    Site('xiaohongshu.com', '小红书', 'https://www.xiaohongshu.com/explore', ('xiaohongshu.com',), ('web_session',)),
-    Site('douyin.com', '抖音', 'https://www.douyin.com/', ('douyin.com',), ('sessionid',)),
-    Site('reddit.com', 'Reddit', 'https://www.reddit.com/login/', ('reddit.com',), ('reddit_session',)),
-]
-COMMON = ('youtube.com', 'tiktok.com', 'x.com', 'instagram.com', 'vimeo.com')     # 设置页里固定列出的
+# 常用网站的登录页。名字、域名、「已登录」的 Cookie 写在 login_check.SITES 里
+SITES = [Site(key, login_check.SITES[key][0], url, *login_check.SITES[key][1:], use) for key, url, use in (
+    ('youtube.com', 'https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F', ''),
+    ('tiktok.com', 'https://www.tiktok.com/login', ''),
+    ('x.com', 'https://x.com/i/flow/login', ''),
+    ('instagram.com', 'https://www.instagram.com/accounts/login/', ''),
+    ('vimeo.com', 'https://vimeo.com/log_in', ''),
+    ('facebook.com', 'https://www.facebook.com/login', ''),
+    ('twitch.tv', 'https://www.twitch.tv/login', ''),
+    ('nicovideo.jp', 'https://account.nicovideo.jp/login', ''),
+    ('weibo.com', 'https://weibo.com/login.php', ''),
+    ('xiaohongshu.com', 'https://www.xiaohongshu.com/explore', ''),
+    ('douyin.com', 'https://www.douyin.com/', ''),
+    ('reddit.com', 'https://www.reddit.com/login/', ''),
+    # 微信视频号要借腾讯元宝的网页来解析（extractors.WeixinChannelsIE）
+    ('tencent.com', 'https://yuanbao.tencent.com/', '解析视频号用'),
+)]
+_CHANNELS_RE = re.compile(r'https?://(?:weixin\.qq\.com/sph/|channels\.weixin\.qq\.com/)', re.I)
+COMMON = ('youtube.com', 'tiktok.com', 'x.com', 'instagram.com', 'vimeo.com', 'tencent.com')      # 设置页里固定列出的
 _BY_KEY = {s.key: s for s in SITES}
-# 两段式的公共后缀（example.co.uk 的主域名是三段）
-_SUFFIX2 = {'co.uk', 'org.uk', 'ac.uk', 'com.cn', 'net.cn', 'org.cn', 'com.hk', 'com.tw', 'co.jp', 'ne.jp', 'or.jp',
-            'co.kr', 'com.au', 'com.br', 'com.sg', 'co.in', 'com.mx', 'com.tr', 'com.ru'}
-
 _lock = threading.RLock()
 _refresh_lock = threading.Lock()     # 同时只让一个线程去读浏览器，其余的等它读完（读完就是新的了，不用再读）
 _meta = None
@@ -79,19 +79,6 @@ def _save_meta():
     with open(tmp, 'w', encoding='utf-8') as f:
         json.dump(_meta, f, ensure_ascii=False)
     os.replace(tmp, META_PATH)
-
-
-def main_domain(host):
-    """www.m.example.com → example.com"""
-    parts = (host or '').lower().strip('.').split('.')
-    if len(parts) >= 3 and '.'.join(parts[-2:]) in _SUFFIX2:
-        return '.'.join(parts[-3:])
-    return '.'.join(parts[-2:]) if len(parts) >= 2 else (host or '').lower()
-
-
-def _match(host, domain):
-    host = (host or '').lower().lstrip('.')
-    return host == domain or host.endswith('.' + domain)
 
 
 def get(key):
@@ -128,6 +115,8 @@ def for_host(host):
 
 
 def for_url(url):
+    if _CHANNELS_RE.match(url or ''):
+        return _BY_KEY['tencent.com']
     try:
         return for_host(urlparse(url).hostname or '')
     except ValueError:
@@ -182,8 +171,21 @@ def has_login(site, cookies):
     return any(c.get('name') in site.names and c.get('value') and _match(c.get('domain'), site.key) for c in cookies)
 
 
-def save(site, cookies):
-    """把浏览器 Cookie 里属于这个网站的加密保存。返回保存了多少条。"""
+def browser_of(key):
+    """这个网站是用哪个浏览器登录的（以前的版本没有记：那时只有一个配置目录）。没登录过返回空的。"""
+    with _lock:
+        info = _load_meta()['sites'].get(key)
+    return (info.get('browser') or browser.owner()) if info else ''
+
+
+def browser_for(url):
+    """打开 url 用哪个浏览器：登录过的网站用登录它的那个（登录信息在里面），别的用设置里选的（返回空的）。"""
+    site = for_url(url)
+    return browser_of(site.key) if site and logged_in(site.key) else ''
+
+
+def save(site, cookies, name=''):
+    """把浏览器 Cookie 里属于这个网站的加密保存。name：从哪个浏览器读的。返回保存了多少条。"""
     mine = of_site(site, cookies)
     with _lock:
         meta = _load_meta()
@@ -191,7 +193,7 @@ def save(site, cookies):
             return 0
         secure_store.save_cookies(path_of(site.key), [_to_cookie(c) for c in mine])
         meta['sites'][site.key] = {'name': site.name, 'url': site.url, 'domains': list(site.domains),
-                                   'saved': time.time(), 'count': len(mine)}
+                                   'saved': time.time(), 'count': len(mine), 'browser': name or browser_of(site.key)}
         _save_meta()
     return len(mine)
 
@@ -210,13 +212,24 @@ def refresh(force=False):
         keys = due() if not force else due()
         if not keys:
             return False            # 等锁的时候别的线程已经读过了
-        cookies = browser.read_cookies()        # 要一两秒：不占着状态锁，界面线程查登录状态不会被卡住
+        read, error = {}, None
+        for name in dict.fromkeys(browser_of(k) for k in keys):     # 不同网站可能是用不同浏览器登录的
+            try:
+                read[name] = browser.read_cookies(name)     # 要一两秒：不占着状态锁，界面线程查登录状态不会被卡住
+            except browser.BrowserError as e:
+                error = e
+        if error and not read:
+            raise error
         with _lock:
             _load_meta()['read'] = time.time()
             for key in keys:
-                site = get(key)
-                if site and of_site(site, cookies):
-                    save(site, cookies)    # 浏览器里已经没有这个网站的 Cookie（被清掉了）时保留上次的，不清空
+                site, name = get(key), browser_of(key)
+                new = read.get(name) or ()
+                if not site or not of_site(site, new):
+                    continue                        # 浏览器里已经没有这个网站的 Cookie（被清掉了）：保留上次的，不清空
+                if site.names and not has_login(site, new) and login_check.login_cookies(key, secure_store.load_cookies(path_of(key))):
+                    continue                        # 只是登录的那一条没了：上次的可能还有效，也留着（真的失效了 login_check 会说）
+                save(site, new, name)
             _save_meta()
     return True
 
@@ -231,19 +244,20 @@ def ensure_fresh(url, force=False):
 
 def logout(site):
     """退出登录：删掉保存的 Cookie，并把内置浏览器里这个网站的 Cookie 也清掉（下次登录从头来）。"""
+    name = browser_of(site.key)
     with _lock:
         secure_store.remove(path_of(site.key))
         secure_store.forget(path_of(site.key))
         meta = _load_meta()
         meta['sites'].pop(site.key, None)
         _save_meta()
-    if not browser.available() or not os.path.isdir(os.path.join(browser.PROFILE_DIR, 'Default')):
+    if not browser.available() or browser.find_browser(name)[1] != name or not browser.used(name):
         return
     b = browser.current_window()
-    own = b is None
+    own = b is None or b.name != name
     try:
         if own:
-            b = browser.Browser(headless=True)
+            b = browser.Browser(headless=True, name=name)
         pages = b.pages()
         if not pages:
             return

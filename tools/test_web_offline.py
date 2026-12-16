@@ -29,25 +29,54 @@ sys.path.insert(0, str(ROOT))
 _state = tempfile.TemporaryDirectory()
 unittest.addModuleCleanup(_state.cleanup)
 os.environ['TIDEHAUL_DATA_ROOT'] = _state.name
+os.environ["NO_PROXY"] = os.environ["no_proxy"] = "127.0.0.1,localhost,::1"
 
 from app import APP_VERSION, core, task_store
 from app.history import History
 from web import files
-from web.access import public_origin, shared_view
+from web.access import public_origin
 from web.pan import PanEngine, PanError
 from web.server import Downloads
 
 
 class DownloadTest(unittest.TestCase):
+    def test_done_and_links_are_published_together(self):
+        from app.config import Settings
+        with tempfile.TemporaryDirectory() as folder:
+            d = Downloads.__new__(Downloads)
+            d.lock, d.folder, d.core = threading.RLock(), Path(folder), core
+            d.history, d.settings = History(':memory:'), Settings()
+            self.addCleanup(d.history.conn.close)
+            d.pan_version, d.pan_error, d.ffmpeg = '', '', False
+            d.jobs, d.records, d.originals, d.task_status = {}, {}, {}, {}
+            d.accounts, d.store = Mock(), Mock()
+            opt = core.QualityOption('Video', '720p', 'mp4', 'video')
+            task = core.DownloadTask(core.ParsedVideo('https://example.invalid/movie', {}, 'movie', 'Web', 5, '', [opt]), opt, folder)
+            d.manager = Mock(tasks=[task])
+            task.filepath = str(d.folder / 'movie.mp4')
+            Path(task.filepath).write_bytes(b'owned video')
+            task.status = core.RUNNING
+            d.task_changed(task)
+            core.DownloadManager._finish(task)
+            self.assertEqual(d.overview()['tasks'][0]['state'], core.MERGING)
+            d.task_changed(task)
+            snapshot = d.overview()
+            self.assertEqual(snapshot['tasks'][0]['state'], core.DONE)
+            for key in ['tasks', 'history']:
+                record = d.artifact(snapshot[key][0]['download'])
+                self.assertEqual(Path(record[0]).read_bytes(), b'owned video')
+
     def test_paused_video_is_reused(self):
-        option = SimpleNamespace(format='mp4', tag='720p', size=1024)
+        from app.config import Settings
+        option = core.QualityOption('720p', '720p', 'mp4', 'video', size=1024)
         video = core.ParsedVideo('https://example.invalid/video.mp4', {}, 'Test video', 'Web', 1, '', [option])
         task = core.DownloadTask(video, option, 'unused')
         task.status = core.PAUSED
         downloads = Downloads.__new__(Downloads)
         downloads.lock = threading.RLock()
         downloads.core, downloads.store = core, task_store
-        downloads.settings = SimpleNamespace(danmaku_area=75, download_dir='unused')
+        downloads.settings = Settings(danmaku_area=75, save_danmaku=False, save_cover=False,
+                                             save_subs=True, download_dir='unused')
         downloads.manager = Mock(tasks=[task])
         downloads.jobs = {'1': {'view': {'kind': 'video', 'state': 'ready'}, 'videos': [video]}}
         body = {'job': '1', 'video': 0, 'quality': 0}
@@ -64,7 +93,7 @@ class DownloadTest(unittest.TestCase):
 
     def test_shutdown_waits_for_final_callback_and_leaves_queue_paused(self):
         started, saving, release, closed = (threading.Event() for _ in range(4))
-        option = SimpleNamespace(format='mp4', tag='720p', size=1024)
+        option = core.QualityOption('720p', '720p', 'mp4', 'video', size=1024)
         video = core.ParsedVideo('https://example.invalid/video.mp4', {}, 'Test video', 'Web', 1, '', [option])
         running = core.DownloadTask(video, option, 'unused')
         queued = core.DownloadTask(video, option, 'unused')
@@ -220,19 +249,6 @@ class ArtifactTest(unittest.TestCase):
                       'http://host#token', 'http://host:0', 'http://host:65536', 'file://host', 'http://a,b'):
             with self.assertRaises(argparse.ArgumentTypeError):
                 public_origin(value)
-
-    def test_shared_view_redacts_provider_data(self):
-        url = 'https://example.invalid/?token=secret'
-        data = {'directory': 'secret', 'panError': 'secret',
-                'tasks': [{'title': url, 'file': 'secret', 'stage': 'secret', 'error': 'secret'}],
-                'history': [{'title': url, 'filepath': 'secret', 'url': url}],
-                'jobs': [{'kind': 'video', 'state': 'ready', 'url': url, 'status': 'secret', 'error': 'secret',
-                          'playlist': {'title': url, 'entries': [{'title': url, 'url': url}]},
-                          'videos': [{'title': url, 'locked': 'secret', 'raw': 'secret'}]},
-                         {'kind': 'share', 'state': 'ready', 'dirs': [], 'entries': [{'id': '123', 'path': 'secret'}]}]}
-        result = shared_view(data)
-        self.assertNotIn('secret', json.dumps(result))
-        self.assertEqual(result['jobs'][0]['playlist']['entries'][0]['id'], '0')
 
 
 class ProbeSocket(socket.socket):
@@ -564,9 +580,6 @@ class WebTest(unittest.TestCase):
 
         def overview():
             result = self.request('/api/overview', headers=headers)
-            if shared:
-                self.assertNotIn(b'private-sentinel', result)
-                self.assertNotIn(b'filepath', result)
             return json.loads(result)
 
         def wait_for(key, identifier, states):
@@ -581,10 +594,12 @@ class WebTest(unittest.TestCase):
         parsed = self.request('/api/parse', data={'text': url}, headers=headers)
         job = wait_for('jobs', json.loads(parsed)['ids'][0], {'ready', 'error'})
         self.assertEqual(job['state'], 'ready', job)
+        self.assertEqual(job['url'], url)
         body = {'job': job['id'], 'video': 0, 'quality': 0}
         added = self.request('/api/download-video', data=body, headers=headers)
         task = wait_for('tasks', json.loads(added)['task'], {'done', 'failed'})
         self.assertEqual(task['state'], 'done', task)
+        self.assertIn('download', task)
         if not shared:
             self.assertEqual((self.downloads / task['file']).read_bytes(), payload)
         for _ in range(50):
@@ -631,7 +646,7 @@ class WebTest(unittest.TestCase):
             self.request('/api/files/' + path, 404, headers=headers)
         overview = json.loads(self.request('/api/overview', headers=headers))
         self.assertTrue(overview['shared'])
-        self.assertNotIn('directory', overview)
+        self.assertEqual(Path(overview['directory']), self.downloads.resolve())
         self.exercise_download(headers, 'shared', shared=True)
 
     def test_distinct_ports_cannot_share_data(self):

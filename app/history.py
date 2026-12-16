@@ -15,23 +15,27 @@ import sqlite3
 import threading
 import time
 
+from . import details
 from .config import DATA
 
 DB_PATH = os.path.join(DATA, 'history.db')
-SCHEMA = 7
+SCHEMA = 12
 VIDEO, PAN = 'video', 'pan'
 
 # 内置分区：(平台键, 名称, 图标, 类别)；记录里的平台名 → 平台键
 BUILTIN_SECTIONS = [('bilibili', 'B站', 'brand_bilibili', VIDEO), ('x', 'X', 'brand_x', VIDEO),
                     ('youtube', 'YouTube', 'brand_youtube', VIDEO), ('douyin', '抖音', 'brand_douyin', VIDEO),
                     ('kuaishou', '快手', 'brand_kuaishou', VIDEO),
+                    ('channels', '视频号', 'brand_channels', VIDEO),         # 9：微信视频号（2.8.0）
                     ('baidu', '百度网盘', 'brand_baidupan', PAN), ('quark', '夸克网盘', 'brand_quark', PAN),
                     ('pan123', '123云盘', 'brand_123pan', PAN), ('mega', 'Mega', 'brand_mega', PAN),
                     ('telegram', 'Telegram', 'brand_telegram', PAN),       # 5：Telegram 频道（2.6.0）
-                    ('torrent', 'BT 种子', 'magnet', PAN)]                    # 6：磁力链接 / BT 种子（2.7.0）
+                    ('torrent', 'BT 种子', 'magnet', PAN),                    # 6：磁力链接 / BT 种子（2.7.0）
+                    ('pikpak', 'PikPak', 'brand_pikpak', PAN)]               # 7：PikPak 分享（2.8.0）
 PLATFORM_KEYS = {'B站': 'bilibili', 'B站番剧': 'bilibili', 'X': 'x', 'YouTube': 'youtube', '抖音': 'douyin', '快手': 'kuaishou',
+                 '视频号': 'channels',
                  '百度网盘': 'baidu', '夸克网盘': 'quark', '123云盘': 'pan123', 'Mega': 'mega', 'Telegram': 'telegram',
-                 'BT 种子': 'torrent'}
+                 'BT 种子': 'torrent', 'PikPak': 'pikpak'}
 
 _COLS = ('id', 'title', 'platform', 'uploader', 'url', 'quality', 'filepath', 'size', 'ts', 'section_id', 'orig_title',
          'kind', 'count', 'artifact')
@@ -68,11 +72,17 @@ class History:
             return
         cols = {r[1] for r in self.conn.execute('PRAGMA table_info(downloads)')}
         for col, typ in (('section_id', 'INTEGER'), ('custom_title', 'TEXT'), ('kind', "TEXT DEFAULT 'video'"),
-                         ('count', 'INTEGER DEFAULT 0'), ('artifact', 'TEXT')):
+                         ('count', 'INTEGER DEFAULT 0'), ('artifact', 'TEXT'), ('meta', 'TEXT')):
             if col not in cols:
                 self.conn.execute(f'ALTER TABLE downloads ADD COLUMN {col} {typ}')
+        self.conn.execute('''CREATE TABLE IF NOT EXISTS outputs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, filepath TEXT NOT NULL,
+            artifact TEXT NOT NULL, size INTEGER NOT NULL, UNIQUE(owner, filepath))''')
         self.conn.execute('''CREATE TABLE IF NOT EXISTS pan_artifacts (
             task_id TEXT PRIMARY KEY, filepath TEXT NOT NULL, artifact TEXT NOT NULL)''')
+        self.conn.execute('''CREATE TABLE IF NOT EXISTS pan_downloads (
+            task_id TEXT PRIMARY KEY, name TEXT NOT NULL, provider TEXT NOT NULL, size INTEGER NOT NULL,
+            finished INTEGER NOT NULL, verified TEXT, files INTEGER, hidden INTEGER DEFAULT 0)''')
         self.conn.execute('''CREATE TABLE IF NOT EXISTS sections (
             id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, icon TEXT, platform TEXT,
             builtin INTEGER DEFAULT 0, sort INTEGER DEFAULT 0, ts REAL)''')
@@ -89,6 +99,13 @@ class History:
             if key not in have:
                 self.conn.execute('INSERT INTO sections (name, icon, platform, builtin, sort, ts, kind) VALUES (?,?,?,1,?,?,?)',
                                   (name, icon, key, i, time.time(), kind))
+        pan_cols = {r[1] for r in self.conn.execute('PRAGMA table_info(pan_downloads)')}
+        if 'custom_title' not in pan_cols:
+            self.conn.execute('ALTER TABLE pan_downloads ADD COLUMN custom_title TEXT')
+        if 'section_id' not in pan_cols:
+            self.conn.execute('ALTER TABLE pan_downloads ADD COLUMN section_id INTEGER')
+            self.conn.execute('UPDATE pan_downloads SET section_id=(SELECT id FROM sections '
+                              'WHERE builtin=1 AND platform=pan_downloads.provider)')
         if ver < 1:
             # 以前的记录按平台归入内置分区（只在升级时做一次，之后用户「移出分区」的不会被放回去）
             for plat, key in PLATFORM_KEYS.items():
@@ -120,11 +137,15 @@ class History:
         except OSError:
             pass
         count = len(v.info.get('vd_gallery') or []) if task.option.kind == 'gallery' else 0
+        meta = details.collect(v.info, task.option)
+        if getattr(task, 'burned_path', '') and task.note:
+            meta['render'] = task.note
         return self.add_record(video_key(v.info), v.title, v.platform, v.uploader, v.info.get('webpage_url') or v.url,
-                               task.tag, task.filepath, size, count=count, artifact=artifact, existing=existing)
+                               task.tag, task.filepath, size, count=count, meta=meta,
+                               artifact=artifact, existing=existing)
 
     def add_record(self, vkey, title, platform, uploader, url, quality, filepath, size, kind=VIDEO, count=0,
-                   artifact=None, existing=False):
+                   artifact=None, existing=False, meta=None):
         """写一条下载记录，返回记录 ID（手机版的 filepath 是系统分配的 content:// 地址）。
         同一个视频 / 分享之前放进过哪个分区、改过名字，新记录沿用；否则按平台放进内置分区。"""
         with self._lock:
@@ -142,19 +163,112 @@ class History:
                 section, custom = prev
             else:
                 section, custom = self._platform_section(platform), None
-            # 同一视频同一清晰度只留最新一条
-            self.conn.execute('DELETE FROM downloads WHERE vkey=? AND quality=?', (vkey, quality))
+            # A gallery can be completed in several selections. Preserve already verified items,
+            # never grant access to other files a user happened to put in its directory.
+            row = self.conn.execute('SELECT id FROM downloads WHERE vkey=? AND quality=? AND filepath=?',
+                                    (vkey, quality, filepath)).fetchone()
+            if row:
+                if not existing:
+                    self.conn.execute('UPDATE downloads SET title=?,size=?,ts=?,count=?,artifact=?,meta=? WHERE id=?',
+                                      (title, size, time.time(), count, artifact, details.dumps(meta), row[0]))
+                    self.conn.commit()
+                return row[0]
             cur = self.conn.execute(
                 'INSERT INTO downloads (vkey, title, platform, uploader, url, quality, filepath, size, ts, section_id, '
-                'custom_title, kind, count, artifact) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                (vkey, title, platform, uploader, url, quality, filepath, size, time.time(), section, custom, kind, count, artifact))
+                'custom_title, kind, count, artifact, meta) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                (vkey, title, platform, uploader, url, quality, filepath, size, time.time(), section, custom, kind, count, artifact,
+                 details.dumps(meta)))
             self.conn.commit()
             return cur.lastrowid
 
-    def record_pan_artifact(self, task_id, filepath, mark):
+    def gallery_size(self, row, total):
+        with self._lock, self.conn:
+            self.conn.execute('UPDATE downloads SET size=? WHERE id=?', (total, row))
+
+    def details(self, row_ids):
+        """这些记录的详细信息：{记录 ID: {…}}（见 details.collect；旧版本下载的是空的）。列表里不带它：简介可能很长。"""
+        ids = [int(i) for i in row_ids]
+        out = {}
         with self._lock:
-            self.conn.execute('INSERT OR IGNORE INTO pan_artifacts VALUES (?,?,?)', (task_id, filepath, mark))
+            for k in range(0, len(ids), 500):           # SQLite 一条语句里的参数有上限
+                part = ids[k:k + 500]
+                out.update(self.conn.execute(f'SELECT id, meta FROM downloads WHERE id IN ({",".join("?" * len(part))})', part).fetchall())
+        return {i: details.loads(m) for i, m in out.items()}
+
+    def add_output(self, owner, path, mark, size):
+        with self._lock:
+            self.conn.execute('INSERT OR REPLACE INTO outputs(owner, filepath, artifact, size) VALUES (?,?,?,?)',
+                              (owner, str(path), mark, size))
             self.conn.commit()
+
+    def outputs(self, owner):
+        with self._lock:
+            return self.conn.execute('SELECT id, filepath, artifact, size FROM outputs WHERE owner=? ORDER BY filepath',
+                                     (owner,)).fetchall()
+
+    def output(self, file_id, pan=None):
+        with self._lock:
+            if pan is not None:
+                return self.conn.execute('SELECT filepath, artifact FROM outputs WHERE id=? AND owner=?',
+                                         (file_id, 'pan:' + pan)).fetchone()
+            return self.conn.execute("SELECT filepath, artifact FROM outputs WHERE id=? AND owner NOT LIKE 'pan:%'",
+                                     (file_id,)).fetchone()
+
+    def _save_pan_details(self, item):
+        # Persist display metadata independently of the engine's removable queue.
+        # A legacy artifact with no provider/name remains available in the queue.
+        if item.get('provider') and item.get('name'):
+            self.conn.execute('INSERT OR IGNORE INTO pan_downloads '
+                              '(task_id, name, provider, size, finished, verified, files, section_id) '
+                              'VALUES (?,?,?,?,?,?,?,(SELECT id FROM sections WHERE builtin=1 AND platform=?))',
+                              (item['id'], item['name'], item['provider'], item['size'], item['finishedAt'],
+                               item.get('verified'), item.get('files'), item['provider']))
+
+    def record_pan_artifact(self, item, mark, members=()):
+        # Commit metadata and all members together. Replayed events must never
+        # authorize replacement files, even for an initially missing member.
+        with self._lock, self.conn:
+            cursor = self.conn.execute('INSERT OR IGNORE INTO pan_artifacts VALUES (?,?,?)',
+                                       (item['id'], item['filePath'], mark))
+            if not cursor.rowcount:
+                return False
+            self._save_pan_details(item)
+            self.conn.executemany('INSERT OR IGNORE INTO outputs(owner, filepath, artifact, size) VALUES (?,?,?,?)',
+                                  [('pan:' + item['id'], *member) for member in members])
+            return True
+
+    def pan_downloads(self, task_id=None):
+        query = ('SELECT a.task_id, a.filepath, d.name, d.provider, d.size, d.finished, d.verified, d.files, d.hidden, d.custom_title, d.section_id '
+                 'FROM pan_artifacts a JOIN pan_downloads d USING(task_id)')
+        params = ()
+        if task_id is not None:
+            query += ' WHERE a.task_id=? AND d.hidden=0'
+            params = (task_id,)
+        with self._lock:
+            rows = self.conn.execute(query, params).fetchall()
+        keys = ('id', 'filePath', 'name', 'provider', 'size', 'finishedAt', 'verified', 'files', 'hidden', 'custom_title', 'section_id')
+        return {row[0]: dict(zip(keys, row), status='completed') for row in rows}
+
+    def retain_pan_details(self, item):
+        # Upgrade an already registered pre-v11 task: never create a new
+        # identity or discover files from a queue snapshot.
+        with self._lock, self.conn:
+            if self.conn.execute('SELECT 1 FROM pan_artifacts WHERE task_id=? AND filepath=?',
+                                 (item['id'], item['filePath'])).fetchone():
+                self._save_pan_details(item)
+
+    def rename_pan(self, task_id, title):
+        with self._lock, self.conn:
+            self.conn.execute('UPDATE pan_downloads SET custom_title=? WHERE task_id=?',
+                              (title.strip() or None, task_id))
+
+    def move_pan(self, task_id, section):
+        with self._lock, self.conn:
+            self.conn.execute('UPDATE pan_downloads SET section_id=? WHERE task_id=?', (section, task_id))
+
+    def delete_pan(self, task_id):
+        with self._lock, self.conn:
+            self.conn.execute('UPDATE pan_downloads SET hidden=1 WHERE task_id=?', (task_id,))
 
     def pan_artifact(self, task_id, filepath):
         with self._lock:
@@ -258,12 +372,15 @@ class History:
 
     def delete(self, row_id):
         with self._lock:
+            self.conn.execute('DELETE FROM outputs WHERE owner=?', (f'video:{int(row_id)}',))
             self.conn.execute('DELETE FROM downloads WHERE id=?', (row_id,))
             self.conn.commit()
 
     def clear(self):
         with self._lock:
+            self.conn.execute("DELETE FROM outputs WHERE owner LIKE 'video:%'")
             self.conn.execute('DELETE FROM downloads')
+            self.conn.execute('UPDATE pan_downloads SET hidden=1')
             self.conn.commit()
 
     # ------------------------------------------------------------ 分区
@@ -316,6 +433,8 @@ class History:
                 rows = self.conn.execute(f'SELECT id, platform FROM {table} WHERE section_id=?', (int(section_id),)).fetchall()
                 for rid, plat in rows:
                     self.conn.execute(f'UPDATE {table} SET section_id=? WHERE id=?', (self._platform_section(plat), rid))
+            self.conn.execute('UPDATE pan_downloads SET section_id=(SELECT id FROM sections WHERE builtin=1 '
+                              'AND platform=pan_downloads.provider) WHERE section_id=?', (int(section_id),))
             self.conn.execute('DELETE FROM sections WHERE id=?', (int(section_id),))
             self.conn.commit()
             return True

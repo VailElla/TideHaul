@@ -1,1 +1,5 @@
 -r ../requirements.txt
+segno==1.6.6
+pycryptodomex==3.24.2
+Send2Trash==2.2.0
+zxing-cpp==3.2.2

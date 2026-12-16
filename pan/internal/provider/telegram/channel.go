@@ -28,15 +28,20 @@ const maxScanItems = 50000
 // 每页条数（messages.search 一次最多 100 条）。
 const scanPage = 100
 
-// 查「我加入的频道」时最多读多少个对话。
+// 查「我的 Telegram 对话」时最多读多少个对话。
 const maxDialogs = 3000
 
-// 频道类型
+// 对话类型
 const (
 	kindChannel = "channel" // 频道
 	kindGroup   = "group"   // 超级群
 	kindChat    = "chat"    // 普通群
+	kindBot     = "bot"     // 和机器人的私聊
+	kindSaved   = "saved"   // 自己的收藏夹（Saved Messages）
 )
+
+// 收藏夹在界面里的名字，也是保存文件的文件夹名。
+const savedTitle = "收藏夹"
 
 // Events 由外壳实现（可选）：长时间扫描时报告进度。
 type Events interface {
@@ -83,18 +88,33 @@ type scanPos struct {
 func (s *chanSession) inputPeer() tg.InputPeerClass { return inputPeer(s.peer) }
 
 func inputPeer(p Peer) tg.InputPeerClass {
-	if p.Kind == kindChat {
+	switch p.Kind {
+	case kindChat:
 		return &tg.InputPeerChat{ChatID: p.ID}
+	case kindBot:
+		return &tg.InputPeerUser{UserID: p.ID, AccessHash: p.Hash}
+	case kindSaved:
+		return &tg.InputPeerSelf{}
 	}
 	return &tg.InputPeerChannel{ChannelID: p.ID, AccessHash: p.Hash}
+}
+
+// private 表示和机器人的私聊、收藏夹：只有自己看得到，里面的消息没有链接。
+func (p Peer) private() bool { return p.Kind == kindBot || p.Kind == kindSaved }
+
+// target 是链接指向的对话，和它的最新信息（标题、头像……）。
+type target struct {
+	Peer
+	chat tg.ChatClass // 频道、群组
+	user *tg.User     // 机器人
 }
 
 // OpenResult 是打开一个频道链接的结果。
 type OpenResult struct {
 	SessionID  string         `json:"sessionId"`
-	URL        string         `json:"url"` // 频道链接（公开频道 t.me/用户名，私有的 t.me/c/ID）
+	URL        string         `json:"url"` // 频道链接（公开频道、机器人 t.me/用户名，私有的 t.me/c/ID，收藏夹 tg://saved）
 	PeerID     int64          `json:"peerId"`
-	Kind       string         `json:"kind"` // channel / group / chat
+	Kind       string         `json:"kind"` // channel / group / chat / bot / saved
 	Title      string         `json:"title"`
 	Username   string         `json:"username,omitempty"`
 	About      string         `json:"about,omitempty"`
@@ -105,42 +125,48 @@ type OpenResult struct {
 	Post       int            `json:"post,omitempty"`
 	PostItems  []*Item        `json:"postItems,omitempty"` // 链接指向的那条消息里的文件（相册是几个）
 	PostError  string         `json:"postError,omitempty"`
+	Note       string         `json:"note,omitempty"` // 要提醒用户的话（比如机器人还没把文件发来），界面旁边放一个「重新打开」
 }
 
 // Open 打开一个频道链接：查出频道、各类文件的数量，链接指向某条消息时顺便读出这条消息里的文件。
 func (m *Manager) Open(ctx context.Context, l Link) (*OpenResult, error) {
 	var res *OpenResult
 	err := m.call(ctx, func(api *tg.Client) error {
-		p, chat, err := m.resolve(ctx, api, l)
+		t, err := m.resolve(ctx, api, l)
 		if err != nil {
 			return err
 		}
-		res = &OpenResult{PeerID: p.ID, Kind: p.Kind, Title: p.Title, Username: p.Username, Counts: map[string]int{}, Post: l.Post}
-		if p.Username != "" {
-			res.URL = "https://t.me/" + p.Username
-		} else {
-			res.URL = "https://t.me/c/" + strconv.FormatInt(p.ID, 10)
+		p := t.Peer
+		if p.private() {
+			l.Post = 0 // 私聊里的消息没有链接；消息号又是所有私聊共用的，照着读会读到别的对话里去
 		}
-		var photo *tg.ChatPhoto
-		switch c := chat.(type) {
+		res = &OpenResult{PeerID: p.ID, URL: p.url(), Kind: p.Kind, Title: p.Title, Username: p.Username,
+			Counts: map[string]int{}, Post: l.Post}
+		var photo tg.ChatPhotoClass
+		switch c := t.chat.(type) {
 		case *tg.Channel:
 			res.Noforwards = c.Noforwards
 			if v, ok := c.GetParticipantsCount(); ok {
 				res.Members = v
 			}
-			photo, _ = c.Photo.(*tg.ChatPhoto)
+			photo = c.Photo
 		case *tg.Chat:
 			res.Noforwards = c.Noforwards
 			res.Members = c.ParticipantsCount
-			photo, _ = c.Photo.(*tg.ChatPhoto)
+			photo = c.Photo
 		}
 		m.fullInfo(ctx, api, p, res)
-		if photo != nil {
-			res.Avatar = m.avatar(ctx, p, photo)
+		if ph, ok := photo.(*tg.ChatPhoto); ok {
+			res.Avatar = m.avatar(ctx, p, ph.PhotoID, ph.DCID, ph.StrippedThumb)
+		} else if t.user != nil {
+			if ph, ok := t.user.Photo.(*tg.UserProfilePhoto); ok {
+				res.Avatar = m.avatar(ctx, p, ph.PhotoID, ph.DCID, ph.StrippedThumb)
+			}
 		}
 		if err := m.counts(ctx, api, p, res); err != nil {
 			return err
 		}
+		res.Note = openNote(p, l, res.Counts)
 		sess := m.newSession(p, res.URL)
 		res.SessionID = sess.id
 		if l.Post > 0 {
@@ -158,9 +184,39 @@ func (m *Manager) Open(ctx context.Context, l Link) (*OpenResult, error) {
 	return res, nil
 }
 
-// resolve 找到链接对应的频道（ID 和 access_hash 会缓存起来）。
-func (m *Manager) resolve(ctx context.Context, api *tg.Client, l Link) (Peer, tg.ChatClass, error) {
+// openNote 是打开机器人、收藏夹时要提醒的话（不需要时是空的）。
+func openNote(p Peer, l Link, counts map[string]int) string {
+	files := 0
+	for _, n := range counts {
+		files += n
+	}
 	switch {
+	case p.Kind == kindBot && l.Start != "":
+		return "这是机器人的取件链接：先在 Telegram 里点开它、按「开始」，等机器人把文件发来，再点「重新打开」"
+	case p.Kind == kindBot && files == 0:
+		return "这个机器人还没有给你发过文件：先在 Telegram 里让它把文件发来，再点「重新打开」"
+	case p.Kind == kindSaved && files == 0:
+		return "收藏夹里还没有视频、音频或文件：在 Telegram 里把要下载的消息转发到收藏夹（Saved Messages），再点「重新打开」"
+	}
+	return ""
+}
+
+// url 是对话的链接。
+func (p Peer) url() string {
+	switch {
+	case p.Kind == kindSaved:
+		return SavedURL
+	case p.Username != "":
+		return "https://t.me/" + p.Username
+	}
+	return "https://t.me/c/" + strconv.FormatInt(p.ID, 10)
+}
+
+// resolve 找到链接对应的对话（ID 和 access_hash 会缓存起来）。
+func (m *Manager) resolve(ctx context.Context, api *tg.Client, l Link) (target, error) {
+	switch {
+	case l.Saved:
+		return target{Peer: m.savedPeer()}, nil
 	case l.Invite != "":
 		return m.resolveInvite(ctx, api, l.Invite)
 	case l.Username != "":
@@ -168,79 +224,76 @@ func (m *Manager) resolve(ctx context.Context, api *tg.Client, l Link) (Peer, tg
 	case l.Channel != 0:
 		return m.resolveChannelID(ctx, api, l.Channel)
 	}
-	return Peer{}, nil, errors.New("链接里没有频道信息")
+	return target{}, errors.New("链接里没有频道信息")
 }
 
-func (m *Manager) resolveUsername(ctx context.Context, api *tg.Client, name string) (Peer, tg.ChatClass, error) {
+func (m *Manager) savedPeer() Peer {
+	p := Peer{Kind: kindSaved, Title: savedTitle}
+	if u := m.store.user(); u != nil {
+		p.ID = u.ID
+	}
+	return p
+}
+
+func (m *Manager) resolveUsername(ctx context.Context, api *tg.Client, name string) (target, error) {
 	if p, ok := m.store.peer(peerNameKey(name)); ok {
-		// 缓存里有：再确认一下（顺便拿到最新的标题和头像），用 ID 查不受用户名查询的次数限制
-		if chat, err := m.fetchChat(ctx, api, p); err == nil {
-			if np, ok := peerFromChat(chat); ok {
-				m.store.putPeers(np)
-				return np, chat, nil
-			}
+		if t, err := m.fetch(ctx, api, p); err == nil {
+			return t, nil
 		}
 	}
 	m.resolveMu.Lock()
 	defer m.resolveMu.Unlock()
 	r, err := api.ContactsResolveUsername(ctx, &tg.ContactsResolveUsernameRequest{Username: name})
 	if err != nil {
-		return Peer{}, nil, err
+		return target{}, err
 	}
 	switch pp := r.Peer.(type) {
 	case *tg.PeerChannel:
 		for _, c := range r.Chats {
 			if np, ok := peerFromChat(c); ok && np.ID == pp.ChannelID {
 				m.store.putPeers(np)
-				return np, c, nil
+				return target{Peer: np, chat: c}, nil
 			}
 		}
 	case *tg.PeerUser:
 		for _, u := range r.Users {
-			if uu, ok := u.(*tg.User); ok && uu.ID == pp.UserID && uu.Bot {
-				return Peer{}, nil, errors.New("这是 Telegram 机器人，不是频道")
+			if np, ok := peerFromUser(u); ok && np.ID == pp.UserID {
+				m.store.putPeers(np)
+				return target{Peer: np, user: u.(*tg.User)}, nil
 			}
 		}
-		return Peer{}, nil, errors.New("这是 Telegram 用户，不是频道或群组")
+		return target{}, errors.New("这是 Telegram 用户，不是频道、群组或机器人。想下载私聊里的文件：在 Telegram 里把它转发到" +
+			"收藏夹（Saved Messages），再从「+ → 我的 Telegram 对话」里打开收藏夹")
 	case *tg.PeerChat:
 		for _, c := range r.Chats {
 			if np, ok := peerFromChat(c); ok && np.ID == pp.ChatID {
-				return np, c, nil
+				return target{Peer: np, chat: c}, nil
 			}
 		}
 	}
-	return Peer{}, nil, errors.New("没有找到这个频道")
+	return target{}, errors.New("没有找到这个频道")
 }
 
-func (m *Manager) resolveChannelID(ctx context.Context, api *tg.Client, id int64) (Peer, tg.ChatClass, error) {
+func (m *Manager) resolveChannelID(ctx context.Context, api *tg.Client, id int64) (target, error) {
 	if p, ok := m.store.peer(peerIDKey(id)); ok {
-		if chat, err := m.fetchChat(ctx, api, p); err == nil {
-			if np, ok := peerFromChat(chat); ok {
-				m.store.putPeers(np)
-				return np, chat, nil
-			}
+		if t, err := m.fetch(ctx, api, p); err == nil {
+			return t, nil
 		}
 	}
 	// 私有频道的链接里只有 ID，没有 access_hash：从「我加入的频道 / 群组」里找
 	if _, err := m.dialogs(ctx, api); err != nil {
-		return Peer{}, nil, err
+		return target{}, err
 	}
 	if p, ok := m.store.peer(peerIDKey(id)); ok {
-		chat, err := m.fetchChat(ctx, api, p)
-		if err != nil {
-			return Peer{}, nil, err
-		}
-		if np, ok := peerFromChat(chat); ok {
-			return np, chat, nil
-		}
+		return m.fetch(ctx, api, p)
 	}
-	return Peer{}, nil, errors.New("没有找到这个私有频道 / 群组：请确认这个 Telegram 账号已经加入了它")
+	return target{}, errors.New("没有找到这个私有频道 / 群组：请确认这个 Telegram 账号已经加入了它")
 }
 
-func (m *Manager) resolveInvite(ctx context.Context, api *tg.Client, hash string) (Peer, tg.ChatClass, error) {
+func (m *Manager) resolveInvite(ctx context.Context, api *tg.Client, hash string) (target, error) {
 	inv, err := api.MessagesCheckChatInvite(ctx, hash)
 	if err != nil {
-		return Peer{}, nil, err
+		return target{}, err
 	}
 	var chat tg.ChatClass
 	switch v := inv.(type) {
@@ -260,16 +313,43 @@ func (m *Manager) resolveInvite(ctx context.Context, api *tg.Client, hash string
 		if v.RequestNeeded {
 			msg += "，加入要管理员批准"
 		}
-		return Peer{}, nil, &friendlyError{msg: msg + "。请先在 Telegram 里点邀请链接加入，再回来解析", err: errors.New("not joined")}
+		return target{}, &friendlyError{msg: msg + "。请先在 Telegram 里点邀请链接加入，再回来解析", err: errors.New("not joined")}
 	default:
-		return Peer{}, nil, errors.New("邀请链接无效")
+		return target{}, errors.New("邀请链接无效")
 	}
 	p, ok := peerFromChat(chat)
 	if !ok {
-		return Peer{}, nil, errors.New(rpcMessages["CHANNEL_PRIVATE"])
+		return target{}, errors.New(rpcMessages["CHANNEL_PRIVATE"])
 	}
 	m.store.putPeers(p)
-	return p, chat, nil
+	return target{Peer: p, chat: chat}, nil
+}
+
+// fetch 用缓存的 ID / access_hash 取对话的最新信息（标题、头像可能改过）。用 ID 查不受用户名查询的次数限制。
+func (m *Manager) fetch(ctx context.Context, api *tg.Client, p Peer) (target, error) {
+	if p.Kind == kindBot {
+		us, err := api.UsersGetUsers(ctx, []tg.InputUserClass{&tg.InputUser{UserID: p.ID, AccessHash: p.Hash}})
+		if err != nil {
+			return target{}, err
+		}
+		for _, u := range us {
+			if np, ok := peerFromUser(u); ok && np.ID == p.ID {
+				m.store.putPeers(np)
+				return target{Peer: np, user: u.(*tg.User)}, nil
+			}
+		}
+		return target{}, errors.New("没有找到这个机器人")
+	}
+	chat, err := m.fetchChat(ctx, api, p)
+	if err != nil {
+		return target{}, err
+	}
+	np, ok := peerFromChat(chat)
+	if !ok {
+		return target{}, errors.New(rpcMessages["CHANNEL_PRIVATE"])
+	}
+	m.store.putPeers(np)
+	return target{Peer: np, chat: chat}, nil
 }
 
 // fetchChat 用缓存的 ID / access_hash 取频道的最新信息。
@@ -316,11 +396,23 @@ func peerFromChat(c tg.ChatClass) (Peer, bool) {
 	return Peer{}, false
 }
 
-func channelUsername(c *tg.Channel) string {
-	if c.Username != "" {
-		return c.Username
+// peerFromUser 只认机器人：和朋友的私聊不列出来，也不能打开。
+func peerFromUser(u tg.UserClass) (Peer, bool) {
+	v, ok := u.(*tg.User)
+	if !ok || !v.Bot || v.Deleted || v.Min || v.AccessHash == 0 {
+		return Peer{}, false
 	}
-	for _, u := range c.Usernames {
+	return Peer{Kind: kindBot, ID: v.ID, Hash: v.AccessHash, Username: activeUsername(v.Username, v.Usernames),
+		Title: strings.TrimSpace(v.FirstName + " " + v.LastName)}, true
+}
+
+func channelUsername(c *tg.Channel) string { return activeUsername(c.Username, c.Usernames) }
+
+func activeUsername(name string, names []tg.Username) string {
+	if name != "" {
+		return name
+	}
+	for _, u := range names {
 		if u.Active {
 			return u.Username
 		}
@@ -330,8 +422,24 @@ func channelUsername(c *tg.Channel) string {
 
 // fullInfo 读频道简介和成员数（读不到不影响使用）。
 func (m *Manager) fullInfo(ctx context.Context, api *tg.Client, p Peer, res *OpenResult) {
+	if p.Kind == kindSaved {
+		return
+	}
 	fctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
+	if p.Kind == kindBot {
+		u, err := api.UsersGetFullUser(fctx, &tg.InputUser{UserID: p.ID, AccessHash: p.Hash})
+		if err != nil {
+			log.Printf("读取机器人信息失败：%v", err)
+			return
+		}
+		about := u.FullUser.About
+		if about == "" {
+			about = u.FullUser.BotInfo.Description
+		}
+		res.About = limitRunes(strings.TrimSpace(about), 300)
+		return
+	}
 	var full *tg.MessagesChatFull
 	var err error
 	if p.Kind == kindChat {
@@ -354,24 +462,31 @@ func (m *Manager) fullInfo(ctx context.Context, api *tg.Client, p Peer, res *Ope
 	}
 }
 
-// avatar 下载频道头像的小图（160×160），下载不了就用模糊的缩略图。
-func (m *Manager) avatar(ctx context.Context, p Peer, photo *tg.ChatPhoto) string {
+// avatar 下载头像的小图（160×160），下载不了就用模糊的缩略图 blur。
+func (m *Manager) avatar(ctx context.Context, p Peer, photoID int64, dc int, blur []byte) string {
 	actx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	c, err := m.client(actx)
 	if err == nil {
-		inv, ierr := c.FileDC(actx, photo.DCID)
+		inv, ierr := c.FileDC(actx, dc)
 		if ierr == nil {
-			r, gerr := tg.NewClient(inv).UploadGetFile(actx, &tg.UploadGetFileRequest{
-				Location: &tg.InputPeerPhotoFileLocation{Peer: inputPeer(p), PhotoID: photo.PhotoID},
-				Limit:    512 * 1024,
+			r, _, _, gerr := laneDo(actx, m.lane(dc), func(ctx context.Context) (tg.UploadFileClass, error) {
+				return tg.NewClient(inv).UploadGetFile(ctx, &tg.UploadGetFileRequest{
+					Location: &tg.InputPeerPhotoFileLocation{Peer: inputPeer(p), PhotoID: photoID},
+					Limit:    512 * 1024,
+				})
 			})
 			if f, ok := r.(*tg.UploadFile); gerr == nil && ok && len(f.Bytes) > 0 {
 				return "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(f.Bytes)
 			}
 		}
 	}
-	if b, ok := photo.GetStrippedThumb(); ok {
+	return blurred(blur)
+}
+
+// blurred 把 Telegram 随对话信息一起给的模糊小图变成能显示的图片（没有就是空的）。
+func blurred(b []byte) string {
+	if len(b) > 0 {
 		if jpg, err := thumbnail.Expand(b); err == nil {
 			return "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(jpg)
 		}
@@ -452,8 +567,8 @@ func (m *Manager) getMessages(ctx context.Context, api *tg.Client, p Peer, ids [
 	}
 	var r tg.MessagesMessagesClass
 	var err error
-	if p.Kind == kindChat {
-		r, err = api.MessagesGetMessages(ctx, in)
+	if p.Kind == kindChat || p.private() {
+		r, err = api.MessagesGetMessages(ctx, in) // 这几种对话的消息号是整个账号共用的
 	} else {
 		r, err = api.ChannelsGetMessages(ctx, &tg.ChannelsGetMessagesRequest{
 			Channel: &tg.InputChannel{ChannelID: p.ID, AccessHash: p.Hash}, ID: in})
@@ -680,9 +795,9 @@ func searchMessages(r tg.MessagesMessagesClass) (msgs []tg.MessageClass, total i
 	return nil, 0, true
 }
 
-// ---------------------------------------------------------------- 我加入的频道和群组
+// ---------------------------------------------------------------- 我的 Telegram 对话
 
-// Dialog 是账号加入的一个频道 / 群组。
+// Dialog 是账号里的一个对话：加入的频道 / 群组、用过的机器人、收藏夹。
 type Dialog struct {
 	ID       int64  `json:"id"`
 	Kind     string `json:"kind"`
@@ -694,7 +809,7 @@ type Dialog struct {
 	Date     int64  `json:"date,omitempty"`   // 最后一条消息的时间
 }
 
-// Dialogs 列出账号加入的频道和群组（按最近有消息的排在前面）。
+// Dialogs 列出收藏夹、账号加入的频道和群组、用过的机器人（收藏夹在最前面，其它按最近有消息的排在前面）。
 func (m *Manager) Dialogs(ctx context.Context) ([]Dialog, error) {
 	var out []Dialog
 	err := m.call(ctx, func(api *tg.Client) error {
@@ -706,14 +821,15 @@ func (m *Manager) Dialogs(ctx context.Context) ([]Dialog, error) {
 }
 
 func (m *Manager) dialogs(ctx context.Context, api *tg.Client) ([]Dialog, error) {
-	out := []Dialog{}
-	seen := map[int64]bool{}
+	saved := m.savedPeer()
+	out := []Dialog{{ID: saved.ID, Kind: saved.Kind, Title: saved.Title, URL: saved.url()}}
+	seen := map[string]bool{}
 	var peers []Peer
 	req := &tg.MessagesGetDialogsRequest{OffsetPeer: &tg.InputPeerEmpty{}, Limit: 100}
 	for page := 0; page < maxDialogs/100; page++ {
 		r, err := api.MessagesGetDialogs(ctx, req)
 		if err != nil {
-			if len(out) > 0 {
+			if len(out) > 1 {
 				break
 			}
 			return nil, err
@@ -748,17 +864,37 @@ func (m *Manager) dialogs(ctx context.Context, api *tg.Client) ([]Dialog, error)
 				continue
 			}
 			last = d
+			date := int64(dates[peerKey(d.Peer)+"/"+strconv.Itoa(d.TopMessage)])
 			var chat tg.ChatClass
 			switch p := d.Peer.(type) {
 			case *tg.PeerChannel:
 				chat = chats[p.ChannelID]
 			case *tg.PeerChat:
 				chat = chats[p.ChatID]
+			case *tg.PeerUser:
+				u := users[p.UserID]
+				if u == nil {
+					continue
+				}
+				if u.Self {
+					out[0].Date = date
+				}
+				// 没有用户名的机器人打不开（没有链接可以用来标识它），实际上机器人都有用户名
+				if bp, ok := peerFromUser(u); ok && bp.Username != "" && !seen[bp.cacheKey()] {
+					seen[bp.cacheKey()] = true
+					peers = append(peers, bp)
+					dl := Dialog{ID: bp.ID, Kind: bp.Kind, Title: bp.Title, Username: bp.Username, URL: bp.url(), Date: date}
+					if ph, ok := u.Photo.(*tg.UserProfilePhoto); ok {
+						dl.Avatar = blurred(ph.StrippedThumb)
+					}
+					out = append(out, dl)
+				}
+				continue
 			default:
 				continue
 			}
 			p, ok := peerFromChat(chat)
-			if !ok || seen[p.ID] {
+			if !ok || seen[p.cacheKey()] {
 				continue
 			}
 			if c, ok := chat.(*tg.Chat); ok && (c.Left || c.MigratedTo != nil) {
@@ -767,15 +903,9 @@ func (m *Manager) dialogs(ctx context.Context, api *tg.Client) ([]Dialog, error)
 			if c, ok := chat.(*tg.Channel); ok && c.Left {
 				continue
 			}
-			seen[p.ID] = true
+			seen[p.cacheKey()] = true
 			peers = append(peers, p)
-			dl := Dialog{ID: p.ID, Kind: p.Kind, Title: p.Title, Username: p.Username,
-				Date: int64(dates[peerKey(d.Peer)+"/"+strconv.Itoa(d.TopMessage)])}
-			if p.Username != "" {
-				dl.URL = "https://t.me/" + p.Username
-			} else {
-				dl.URL = "https://t.me/c/" + strconv.FormatInt(p.ID, 10)
-			}
+			dl := Dialog{ID: p.ID, Kind: p.Kind, Title: p.Title, Username: p.Username, URL: p.url(), Date: date}
 			var photo tg.ChatPhotoClass
 			switch c := chat.(type) {
 			case *tg.Channel:
@@ -786,11 +916,7 @@ func (m *Manager) dialogs(ctx context.Context, api *tg.Client) ([]Dialog, error)
 				dl.Members = c.ParticipantsCount
 			}
 			if ph, ok := photo.(*tg.ChatPhoto); ok {
-				if b, ok := ph.GetStrippedThumb(); ok {
-					if jpg, err := thumbnail.Expand(b); err == nil {
-						dl.Avatar = "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(jpg)
-					}
-				}
+				dl.Avatar = blurred(ph.StrippedThumb)
 			}
 			out = append(out, dl)
 		}
@@ -872,10 +998,12 @@ func (m *Manager) Thumbs(ctx context.Context, sessionID string, ids []string) (m
 			if err != nil {
 				return
 			}
-			r, err := tg.NewClient(inv).UploadGetFile(tctx, &tg.UploadGetFileRequest{
-				Location: &tg.InputDocumentFileLocation{ID: doc.ID, AccessHash: doc.AccessHash,
-					FileReference: doc.FileReference, ThumbSize: thumbType},
-				Limit: 1024 * 1024,
+			r, _, _, err := laneDo(tctx, m.lane(doc.DCID), func(ctx context.Context) (tg.UploadFileClass, error) {
+				return tg.NewClient(inv).UploadGetFile(ctx, &tg.UploadGetFileRequest{
+					Location: &tg.InputDocumentFileLocation{ID: doc.ID, AccessHash: doc.AccessHash,
+						FileReference: doc.FileReference, ThumbSize: thumbType},
+					Limit: 1024 * 1024,
+				})
 			})
 			if f, ok := r.(*tg.UploadFile); err == nil && ok && len(f.Bytes) > 0 {
 				mu.Lock()

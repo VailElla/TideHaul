@@ -1,6 +1,6 @@
 """谷歌云盘备份：把下载好的视频 / 网盘文件上传到自己的 Google Drive。
 
-只有数据目录里放了 OAuth 客户端文件（gdrive\\client.json，在 Google Cloud 控制台创建「桌面应用」客户端后下载）
+只有数据目录里放了 OAuth 客户端文件（gdrive\\client.bin，在 Google Cloud 控制台创建「桌面应用」客户端后下载）
 时这个功能才会出现；发布版不带这个文件，其他用户看不到。
 
 - 登录：浏览器里授权一次（本机回环地址接收授权码，PKCE）。权限只申请 drive.file：
@@ -20,6 +20,7 @@ import mimetypes
 import os
 import re
 import secrets
+import socketserver
 import threading
 import time
 import urllib.parse
@@ -30,9 +31,9 @@ from . import secure_store
 from .secure_store import dpapi as _dpapi      # 2.5 及以前的令牌文件格式（Windows），读旧文件用
 
 DIR = os.path.join(DATA, 'gdrive')
-CLIENT_PATH = os.path.join(DIR, 'client.json')        # Google Cloud 下载的 OAuth 客户端（桌面应用）
+CLIENT_PATH = os.path.join(DIR, 'client.bin')        # Google Cloud 下载的 OAuth 客户端（桌面应用）
 TOKEN_PATH = os.path.join(DIR, 'token.bin')           # 加密的登录凭据
-QUEUE_PATH = os.path.join(DIR, 'queue.json')          # 没传完的任务
+QUEUE_PATH = os.path.join(DIR, 'queue.bin')          # 没传完的任务
 UPLOADED_PATH = os.path.join(DIR, 'uploaded.json')    # 已上传的本地文件 → 云盘文件
 FOLDERS_PATH = os.path.join(DIR, 'folders.json')      # 云盘文件夹路径 → ID 缓存
 
@@ -48,7 +49,7 @@ OTHER_SITES = '其他网站'
 
 def available():
     """这台电脑有没有配置谷歌云盘（有 OAuth 客户端文件）"""
-    return os.path.isfile(CLIENT_PATH)
+    return os.path.isfile(CLIENT_PATH) or os.path.isfile(os.path.join(DIR, 'client.json'))
 
 
 def _load_json(path, default):
@@ -148,7 +149,12 @@ def file_md5(path, cancelled=lambda: False):
 def to_recycle_bin(path):
     """移到回收站（可以恢复）；失败返回 False。"""
     if os.name != 'nt':
-        return False
+        from send2trash import send2trash
+        try:
+            send2trash(path)
+        except OSError:
+            return False
+        return True
 
     class SHFILEOPSTRUCTW(ctypes.Structure):
         _fields_ = [('hwnd', ctypes.c_void_p), ('wFunc', ctypes.c_uint), ('pFrom', ctypes.c_wchar_p),
@@ -178,11 +184,11 @@ class Auth:
 
     @staticmethod
     def _load_client():
-        c = _load_json(CLIENT_PATH, {})
+        c = secure_store.read_json(CLIENT_PATH) or _load_json(os.path.join(DIR, 'client.json'), {})
         c = c.get('installed') or c.get('web') or c
         return {'id': c.get('client_id', ''), 'secret': c.get('client_secret', ''),
-                'auth_uri': c.get('auth_uri') or 'https://accounts.google.com/o/oauth2/auth',
-                'token_uri': c.get('token_uri') or 'https://oauth2.googleapis.com/token'}
+                'auth_uri': 'https://accounts.google.com/o/oauth2/auth',
+                'token_uri': 'https://oauth2.googleapis.com/token'}
 
     @staticmethod
     def _load_token():
@@ -222,24 +228,34 @@ class Auth:
     def logged_in(self):
         return bool(self.refresh_token)
 
-    def login(self, timeout=300, open_browser=webbrowser.open):
+    def login(self, timeout=300, open_browser=webbrowser.open, remote=None):
         """打开浏览器授权，等用户点完（最多 timeout 秒）。成功返回账号邮箱。"""
         verifier = secrets.token_urlsafe(64)
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b'=').decode()
         state = secrets.token_urlsafe(16)
         result = {}
-        done = threading.Event()
+        done = remote.setdefault('done', threading.Event()) if remote is not None else threading.Event()
+
+        def accept(query):
+            q = urllib.parse.parse_qs(query)
+            if done.is_set() or q.get('state') != [state] or not (q.get('code') or q.get('error')):
+                return False
+            result.update(code=q.get('code', [''])[0], error=q.get('error', [''])[0])
+            done.set()
+            return bool(result['code'])
 
         class Handler(http.server.BaseHTTPRequestHandler):
+            timeout = 5
+
             def do_GET(self):
-                q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                query = urllib.parse.urlparse(self.path).query
+                q = urllib.parse.parse_qs(query)
                 if 'code' not in q and 'error' not in q:
                     self.send_response(204)
                     self.end_headers()
                     return
-                ok = q.get('state', [''])[0] == state and 'code' in q
-                result.update(code=q.get('code', [''])[0] if ok else '', error=q.get('error', [''])[0])
-                body = ('<h2>已连接谷歌云盘</h2><p>可以关闭这个页面，回到TideHaul。</p>' if ok else
+                ok = accept(query)
+                body = ('<h2>已收到授权，请回到 TideHaul 查看连接结果</h2><p>可以关闭这个页面，回到TideHaul。</p>' if ok else
                         '<h2>没有完成授权</h2><p>可以关闭这个页面，回到软件里重试。</p>')
                 page = (f'<!doctype html><meta charset="utf-8"><title>TideHaul</title>'
                         f'<body style="font-family:sans-serif;text-align:center;padding-top:80px;color:#333">{body}')
@@ -247,19 +263,22 @@ class Auth:
                 self.send_header('Content-Type', 'text/html; charset=utf-8')
                 self.end_headers()
                 self.wfile.write(page.encode())
-                done.set()
 
             def log_message(self, *a):
                 pass
 
-        server = http.server.HTTPServer(('127.0.0.1', 0), Handler)
-        redirect = f'http://127.0.0.1:{server.server_port}/'
+        # HTTPServer.server_bind calls getfqdn(), which can block on reverse DNS even
+        # for loopback. This callback uses only the numeric bind address and port.
+        server = socketserver.TCPServer(('127.0.0.1', 0), Handler)
+        redirect = f'http://127.0.0.1:{server.server_address[1]}/'
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             url = self.client['auth_uri'] + '?' + urllib.parse.urlencode({
                 'client_id': self.client['id'], 'redirect_uri': redirect, 'response_type': 'code', 'scope': SCOPE,
                 'access_type': 'offline', 'prompt': 'consent', 'state': state,
                 'code_challenge': challenge, 'code_challenge_method': 'S256'})
+            if remote is not None:
+                remote.update(redirect=redirect, receive=accept, cancel=done.set)
             open_browser(url)
             if not done.wait(timeout):
                 raise AuthError('等待授权超时，请重试')
@@ -437,7 +456,7 @@ class Drive:
             raise self._error(r)
         return r.headers['Location']
 
-    def upload(self, path, session_uri, progress=None, cancelled=lambda: False):
+    def upload(self, path, session_uri, progress=None, cancelled=lambda: False, identity=None):
         """把文件传到 session_uri（从云盘那边已经收到的位置接着传）。返回云盘文件 ID。
         session 过期（404/410）抛 DriveError(status=404)，调用方重新开一个。"""
         import requests
@@ -447,12 +466,16 @@ class Drive:
         if isinstance(offset, str):
             return offset
         fails = 0
-        with open(path, 'rb') as f:
+        stream = self.open_file(path, identity) if identity else open(path, 'rb')
+        with stream as opened:
+            f = opened[0] if identity else opened
             while True:
                 if cancelled():
                     raise InterruptedError
                 f.seek(offset)
                 data = f.read(CHUNK)
+                if identity and self.identity(path) != identity:
+                    raise OSError('本地文件已变化，请重新下载')
                 end = offset + len(data) - 1
                 headers = {'Content-Range': f'bytes {offset}-{end}/{size}' if data else f'bytes */{size}'}
                 base = offset
@@ -533,13 +556,19 @@ def import_client(path):
             d = json.load(f)
     except (OSError, ValueError):
         return '这不是有效的密钥文件（应该是 client_secret_….json）'
+    return import_client_data(d)
+
+
+def import_client_data(d):
+    if not isinstance(d, dict):
+        return '这不是有效的密钥文件'
     if 'web' in d:
         return '这是「Web 应用」类型的密钥。请重新创建客户端，应用类型选「桌面应用」'
     c = d.get('installed') or {}
-    if not c.get('client_id') or not c.get('client_secret'):
+    if not isinstance(c, dict) or not all(isinstance(c.get(k), str) and c[k] for k in ('client_id', 'client_secret')):
         return '这不是有效的密钥文件（应该是 client_secret_….json）'
     os.makedirs(DIR, exist_ok=True)
-    _save_json(CLIENT_PATH, d)
+    secure_store.write_json(CLIENT_PATH, {'installed': {k: c[k] for k in ('client_id', 'client_secret')}})
     return ''
 
 
@@ -548,7 +577,7 @@ QUEUED, RUNNING, DONE, FAILED, CANCELED = 'queued', 'running', 'done', 'failed',
 
 
 class Uploader:
-    """后台上传队列：同时传 2 个文件，没传完的记在 queue.json 里，下次打开软件接着传。
+    """后台上传队列：同时传 2 个文件，没传完的记在 queue.bin 里，下次打开软件接着传。
 
     任务（dict）：id, path, folder（文件夹列表）, title, group（界面用来归类：如 'task:12' / 'batch:3' / 'hist:45'）,
     keep_local, state, done, size, session, file_id, error。
@@ -560,10 +589,12 @@ class Uploader:
         self.on_change = on_change
         self._lock = threading.Lock()
         self._cv = threading.Condition(self._lock)
+        self._active = set()
+        self._closed = False
         self.jobs = {}
         self.uploaded = _load_json(UPLOADED_PATH, {})
         self._next = 1
-        for j in _load_json(QUEUE_PATH, []):
+        for j in secure_store.read_json(QUEUE_PATH, []):
             if j.get('state') in (QUEUED, RUNNING, FAILED):
                 j['state'] = QUEUED if j['state'] == RUNNING else j['state']
                 self.jobs[j['id']] = j
@@ -595,7 +626,7 @@ class Uploader:
             return None
         return rec
 
-    def add(self, path, folder, title='', group='', keep_local=True, force=False):
+    def add(self, path, folder, title='', group='', keep_local=True, force=False, identity=None):
         """加入上传队列。同一个文件已经在队列里或已经传过（force=True 时不管传没传过）就不重复加，返回 None。"""
         key = self._key(path)
         with self._lock:
@@ -609,6 +640,8 @@ class Uploader:
             j = {'id': self._next, 'path': path, 'folder': list(folder), 'title': title or os.path.basename(path),
                  'group': group, 'keep_local': bool(keep_local), 'state': QUEUED, 'done': 0, 'size': size,
                  'session': '', 'file_id': '', 'error': '', 'ts': time.time()}
+            if hasattr(self.drive, 'identity'):
+                j['identity'] = identity or self.drive.identity(path)
             self._next += 1
             self.jobs[j['id']] = j
             self._persist()
@@ -619,7 +652,7 @@ class Uploader:
     def retry(self, job_id):
         with self._lock:
             j = self.jobs.get(job_id)
-            if j and j['state'] in (FAILED, CANCELED):
+            if j and j['state'] in (FAILED, CANCELED) and job_id not in self._active:
                 j.update(state=QUEUED, error='')
                 self._persist()
                 self._cv.notify_all()
@@ -653,20 +686,23 @@ class Uploader:
 
     def pending(self):
         with self._lock:
-            return sum(1 for j in self.jobs.values() if j['state'] in (QUEUED, RUNNING))
+            return sum(1 for j in self.jobs.values() if j['state'] in (QUEUED, RUNNING) or j['id'] in self._active)
 
     def _persist(self):
-        _save_json(QUEUE_PATH, [j for j in self.jobs.values() if j['state'] in (QUEUED, RUNNING, FAILED)])
+        secure_store.write_json(QUEUE_PATH, [j for j in self.jobs.values() if j['state'] in (QUEUED, RUNNING, FAILED)])
 
     def _worker(self):
         while True:
             with self._lock:
                 while True:
+                    if self._closed:
+                        return
                     j = next((x for x in sorted(self.jobs.values(), key=lambda x: x['id']) if x['state'] == QUEUED), None)
                     if j and self.drive.auth.logged_in:
                         break
                     self._cv.wait(30)
                 j['state'] = RUNNING
+                self._active.add(j['id'])
             self.on_change(j)
             try:
                 self._run(j)
@@ -679,6 +715,7 @@ class Uploader:
                 with self._lock:
                     j.update(state=FAILED, error=str(e) or type(e).__name__)
             with self._lock:
+                self._active.discard(j['id'])
                 self._persist()
             self.on_change(j)
 
@@ -686,11 +723,13 @@ class Uploader:
         path = j['path']
         if not os.path.isfile(path):
             raise FileNotFoundError('本地文件已经不在了')
+        if j.get('identity') and self.drive.identity(path) != j['identity']:
+            raise OSError('本地文件已变化，请重新下载')
         parent = self.drive.ensure_folder(j['folder'])
         name = os.path.basename(path)
         file_id = None
         if not j['session']:              # 上次传完了但没来得及记下来：云盘上有内容完全一样的文件就不再传
-            file_id = self.drive.find_same(path, name, parent, cancelled=lambda: j['state'] == CANCELED)
+            file_id = self.drive.find_same(path, name, parent, cancelled=lambda: j['state'] == CANCELED or getattr(self, '_closed', False))
         if not file_id:
             for attempt in (1, 2):
                 if not j['session']:
@@ -699,20 +738,26 @@ class Uploader:
                         self._persist()
                 try:
                     file_id = self.drive.upload(path, j['session'], self._progress(j),
-                                                cancelled=lambda: j['state'] == CANCELED)
+                                                **({'identity': j['identity']} if j.get('identity') else {}),
+                                                cancelled=lambda: j['state'] == CANCELED or getattr(self, '_closed', False))
                     break
                 except DriveError as e:
                     if e.status == 404 and attempt == 1:       # 会话过期：重新开一个，从头传
                         j['session'], j['done'] = '', 0
                         continue
                     raise
+        if j.get('identity') and self.drive.identity(path) != j['identity']:
+            raise OSError('本地文件已变化，请重新下载')
         with self._lock:
+            if j['state'] == CANCELED:
+                return
             j.update(state=DONE, file_id=file_id, done=j['size'], session='')
             self.uploaded[self._key(path)] = {'id': file_id, 'folder': j['folder'], 'ts': time.time(), 'size': j['size'],
                                               'mtime': _mtime(path)}
             _save_json(UPLOADED_PATH, self.uploaded)
-        if not j['keep_local']:
-            to_recycle_bin(path)
+        if not j['keep_local'] and (not j.get('identity') or self.drive.identity(path) == j['identity']):
+            if not to_recycle_bin(path):
+                j['error'] = '上传已完成，但无法移入回收站。本地文件已保留。'
 
     def _progress(self, j):
         last = [0.0]
@@ -724,6 +769,13 @@ class Uploader:
                 last[0] = now
                 self.on_change(j)
         return cb
+
+    def close(self):
+        with self._cv:
+            self._closed = True
+            self._cv.notify_all()
+        for thread in self._threads:
+            thread.join()
 
     def wake(self):
         """刚登录完：叫醒等待中的上传线程"""

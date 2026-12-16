@@ -5,12 +5,18 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>TideHaul</title>
   <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/accounts.css">
+  <script src="/shares.js" defer></script>
   <script src="/app.js" defer></script>
+  <script src="/features.js" defer></script>
+  <script src="/nodes.js" defer></script>
+  <script src="/accounts.js" defer></script>
+  <script src="/updates.js" defer></script>
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-inner">
-      <div class="identity"><span class="brand-icon" aria-hidden="true"></span><strong>TideHaul</strong></div>
+      <div class="identity"><img id="avatar" width="36" height="36" hidden alt=""><span class="brand-icon" aria-hidden="true"></span><strong>TideHaul</strong></div>
       <div class="top-actions">
         <span id="service" class="service" role="status">连接中</span>
         <button id="folder" hidden type="button" class="secondary">打开下载目录</button>
@@ -21,15 +27,25 @@
     <section class="composer" aria-labelledby="heading">
       <h1 id="heading">解析链接</h1>
       <p class="hint">支持视频、图文、网盘分享和磁力链接。可一次粘贴多条链接或分享文案。</p>
-      <p id="sharing" class="hint" hidden>局域网共享：获准访问的人都能查看历史、操作队列和取回成品。请勿提交私密内容。</p>
+      <p id="sharing" class="hint" hidden>局域网共享：获准访问的人都能看到原链接、错误详情、下载路径和历史，操作同一队列、账号并取回文件。只对可信设备开放。</p>
       <form id="parse-form">
         <label class="visually-hidden" for="source">分享链接或文字</label>
-        <textarea id="source" name="source" maxlength="25000" rows="4" placeholder="在这里粘贴链接或分享文案" spellcheck="false" required></textarea>
+        <textarea id="source" name="source" rows="4" placeholder="在这里粘贴链接或分享文案" spellcheck="false" required></textarea>
         <div class="form-actions">
+          <button id="accounts-open" type="button" class="secondary">账号与备份</button>
           <button id="paste" type="button" class="secondary">从剪贴板粘贴</button>
           <button id="parse" type="submit" class="primary">开始解析</button>
         </div>
       </form>
+      <div id="quick" class="row-actions"></div>
+      <div id="tools" class="row-actions"></div>
+      <input id="file-import" hidden type="file" multiple accept="image/*,.torrent,.txt,.url">
+      <dialog id="node-panel" aria-labelledby="node-title">
+        <div class="item-heading"><h2 id="node-title">弹幕处理设备</h2><form method="dialog"><button class="secondary">关闭</button></form></div>
+        <p class="metadata">默认在 Web 主机处理。仅选择远端或自动时，才向配对设备发送该任务的原片和 ASS 弹幕。只配对可信设备。</p>
+        <div class="row-actions" id="node-actions"></div><div id="node-pair"></div><div id="node-cards"></div>
+      </dialog>
+      <dialog id="options"><div class="item-heading"><h2>设置</h2><form method="dialog"><button class="secondary">关闭</button></form></div><div id="preferences"></div></dialog>
     </section>
     <section class="workspace" aria-label="解析与下载">
       <div class="tabs" role="tablist" aria-label="工作区">
@@ -38,10 +54,20 @@
         <button id="tab-history" type="button" role="tab" aria-controls="history" aria-selected="false" tabindex="-1">下载历史</button>
       </div>
       <div id="results" class="panel" role="tabpanel" aria-labelledby="tab-results" tabindex="0"><p class="empty">解析结果会显示在这里。</p></div>
+      <div id="task-tools" class="row-actions" hidden></div>
       <div id="tasks" class="panel" role="tabpanel" aria-labelledby="tab-tasks" tabindex="0" hidden></div>
-      <div id="history" class="panel" role="tabpanel" aria-labelledby="tab-history" tabindex="0" hidden></div>
+      <div id="history" class="panel" role="tabpanel" aria-labelledby="tab-history" tabindex="0" hidden>
+        <div class="row-actions"><select id="library-kind" aria-label="历史类型"><option value="downloads">下载历史</option><option value="recent">最近下载</option><option value="parses">解析历史</option></select>
+        <select id="sections" aria-label="分区"></select><input id="search" type="search" aria-label="搜索历史" placeholder="标题、链接、作者或平台"></div>
+        <div class="row-actions" id="library-tools"></div><div id="records"></div>
+      </div>
     </section>
     <p id="notice" class="notice" role="status" hidden></p>
+    <details class="item" id="updates">
+      <summary>版本与更新</summary>
+      <p class="metadata" id="update-status" role="status"></p>
+      <div id="update-content"></div>
+    </details>
     <footer><span id="directory"></span><span id="pan-status"></span></footer>
     <p class="hint">TideHaul · 基于 MoyerZhang-Claude 的链接解析下载器 · <a href="/LICENSE">GPLv3</a> · 不附带任何担保 · <a href="https://github.com/VailElla/TideHaul" target="_blank" rel="noopener noreferrer">源码</a></p>
   </main>

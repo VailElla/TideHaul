@@ -73,3 +73,33 @@ def open_file(root, filename, expected):
 def attachment(filename):
     name = re.sub(r'[\x00-\x1f\x7f/\\\u202a-\u202e\u2066-\u2069]', '_', Path(filename).name)
     return f'''attachment; filename="download"; filename*=UTF-8''{quote(name, safe='')}'''
+
+
+# Deliberately exclude active formats (HTML, SVG, PDF, playlists). Unknown
+# extensions still download as opaque attachments through the existing route.
+PREVIEW_TYPES = {
+    '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.gif': 'image/gif',
+    '.webp': 'image/webp', '.avif': 'image/avif', '.mp4': 'video/mp4', '.m4v': 'video/mp4',
+    '.webm': 'video/webm', '.mov': 'video/quicktime', '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4',
+    '.wav': 'audio/wav', '.flac': 'audio/flac', '.ogg': 'audio/ogg', '.opus': 'audio/ogg',
+    **{ext: 'text/plain; charset=utf-8' for ext in ('.txt', '.srt', '.vtt', '.ass', '.md', '.json', '.csv')},
+}
+
+
+def preview_type(filename):
+    return PREVIEW_TYPES.get(Path(filename).suffix.lower())
+
+
+def byte_range(header, size):
+    """Return a single inclusive HTTP range, including suffix and open-ended requests."""
+    match = re.fullmatch(r'bytes=([0-9]{0,19})-([0-9]{0,19})', header, re.I)
+    if not match or not any(match.groups()):
+        raise ValueError('bad range')
+    if match[1]:
+        start = int(match[1])
+        end = min(size - 1, int(match[2])) if match[2] else size - 1
+    else:
+        start, end = max(0, size - int(match[2])), size - 1
+    if start > end:
+        raise ValueError('unsatisfiable range')
+    return start, end

@@ -165,7 +165,7 @@ func (l *Loginer) Check(ctx context.Context, acc account.Account) (account.Accou
 	if err != nil {
 		return acc, err
 	}
-	if r.Code == 401 {
+	if loginGone(r.Code) {
 		return acc, account.ErrExpired
 	}
 	if r.Code != 0 {

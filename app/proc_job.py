@@ -9,10 +9,15 @@ Windows 上父进程退出不会带走子进程：退出软件时如果正在合
 
 软件自己不进 Job：用 os.startfile 打开的播放器、资源管理器是用户要留着用的，不能跟着软件一起关。
 需要留下来的子进程（重启软件时的新进程）用 `with proc_job.detached():` 启动。
+
+顺便：干重活的后台子进程（ffmpeg / ffprobe：合并音视频、转音频格式、嵌封面、生成弹幕版；网盘引擎：下载、校验大文件）
+用「低于正常」优先级启动（1-11，有用户反馈下载时电脑卡顿）。电脑空闲时速度不受影响，用户在用别的程序时让着它们。
 """
 import ctypes
+import os
 import subprocess
 import sys
+import tempfile
 import threading
 from contextlib import contextmanager
 from ctypes import wintypes
@@ -22,6 +27,32 @@ _local = threading.local()
 
 _KILL_ON_JOB_CLOSE = 0x2000
 _EXTENDED_LIMIT_INFORMATION = 9
+
+_BELOW_NORMAL = 0x4000
+# 进程优先级的几个标志（调用方自己指定了任何一个就不改）：IDLE、NORMAL、HIGH、REALTIME、BELOW_NORMAL、ABOVE_NORMAL
+_PRIORITY_FLAGS = 0x40 | 0x20 | 0x80 | 0x100 | 0x4000 | 0x8000
+_BACKGROUND_EXES = {'ffmpeg', 'ffprobe', 'pan-engine'}
+
+
+def _program(args):
+    """要启动的程序名（小写、不带 .exe），认不出时返回空字符串"""
+    first = (args[0] if args else '') if isinstance(args, (list, tuple)) else args
+    if isinstance(first, bytes):
+        first = first.decode(errors='ignore')
+    if not isinstance(first, (str, os.PathLike)):
+        return ''
+    first = os.fspath(first)
+    if isinstance(args, str):        # 整条命令写成一个字符串：取第一段（可能带引号）
+        first = first[1:].split('"', 1)[0] if first.startswith('"') else first.split(' ', 1)[0]
+    name = os.path.basename(first).lower()
+    return name[:-4] if name.endswith('.exe') else name
+
+
+def background_flags(args, creationflags=0):
+    """干重活的后台子进程加上「低于正常」优先级（调用方已经指定了优先级就不动）"""
+    if _program(args) in _BACKGROUND_EXES and not creationflags & _PRIORITY_FLAGS:
+        return creationflags | _BELOW_NORMAL
+    return creationflags
 
 
 class _BasicLimits(ctypes.Structure):
@@ -73,6 +104,11 @@ def install():
     original = subprocess.Popen.__init__
 
     def init(self, *args, **kwargs):
+        cmd = args[0] if args else kwargs.get('args')
+        flags = kwargs.get('creationflags', 0) or 0
+        new = background_flags(cmd, flags)
+        if new != flags and len(args) < 14:        # creationflags 是第 14 个位置参数：没有按位置传时才改
+            kwargs['creationflags'] = new
         original(self, *args, **kwargs)
         if getattr(_local, 'detached', 0):
             return
@@ -83,6 +119,51 @@ def install():
 
     subprocess.Popen.__init__ = init
     return True
+
+
+def free_children():
+    """打包版：之后从软件里打开的播放器、浏览器等，不再加载安装文件夹里的 DLL。
+
+    PyInstaller 启动时把「到哪找 DLL」设成了 _internal，这个设置会传给从这里打开的每个程序：播放器会加载我们的
+    VCRUNTIME140.dll、sqlite3.dll……版本不合适可能出怪问题；它还开着的时候更新软件，这些文件就删不掉，
+    安装程序报「错误代码 5，拒绝访问」。Qt 的插件路径（环境变量）也会传下去，让别的 Qt 程序找到我们的插件。
+    要在 QApplication 建好以后调用（那时 Qt 已经读过插件路径）。"""
+    base = getattr(sys, '_MEIPASS', None)
+    if sys.platform != 'win32' or not base:
+        return
+    os.add_dll_directory(base)          # 自己以后再加载的模块照样找得到（这个设置不会传给别的程序）
+    ctypes.windll.kernel32.SetDllDirectoryW(None)
+    for k in ('QT_PLUGIN_PATH', 'QML2_IMPORT_PATH'):
+        os.environ.pop(k, None)
+    os.environ['PATH'] = os.pathsep.join(p for p in os.environ.get('PATH', '').split(os.pathsep)
+                                         if os.path.normcase(p) != os.path.normcase(base))
+
+
+def run_ffmpeg(cmd, cwd=None, should_stop=None):
+    """运行一条 ffmpeg 命令直到结束。出错时抛 RuntimeError（带 ffmpeg 最后几行报错）；
+    should_stop() 变成真（用户点了取消 / 暂停）时结束它、抛 InterruptedError。"""
+    with tempfile.TemporaryFile() as err:
+        p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err,
+                             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        while True:
+            try:
+                p.wait(0.2)
+                break
+            except subprocess.TimeoutExpired:
+                if should_stop and should_stop():
+                    p.kill()
+                    p.wait()
+                    raise InterruptedError('cancelled') from None
+        if p.returncode:
+            err.seek(0)
+            raise RuntimeError(err.read().decode('utf-8', 'replace').strip()[-300:] or f'ffmpeg 退出码 {p.returncode}')
+
+
+def stay_awake():
+    """告诉系统「还在干活」：重新计「多久不用就睡眠」的时间。下载、录直播、合并时隔一会儿叫一次，电脑就不会下到一半
+    自己睡着（屏幕照常会关）；没有数据在传了就不再叫，该睡还是会睡。"""
+    if os.name == 'nt':
+        ctypes.windll.kernel32.SetThreadExecutionState(1)        # ES_SYSTEM_REQUIRED
 
 
 @contextmanager

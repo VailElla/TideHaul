@@ -23,6 +23,7 @@ import (
 	"pandl/internal/provider/direct"
 	"pandl/internal/provider/mega"
 	"pandl/internal/provider/pan123"
+	"pandl/internal/provider/pikpak"
 	"pandl/internal/provider/quark"
 	"pandl/internal/provider/telegram"
 	"pandl/internal/provider/torrent"
@@ -84,6 +85,7 @@ type Core struct {
 	accounts    *account.Store
 	loginers    map[string]account.Loginer
 	providers   map[string]share.Provider
+	stagers     map[string]stager
 	// Telegram 是 Telegram 频道 / 群组的解析和登录（下载走同一个队列）。
 	Telegram *telegram.Manager
 	torrents *torrent.Manager // 磁力链接 / BT 种子
@@ -91,7 +93,14 @@ type Core struct {
 	dataDir string
 	events  queue.EventSink
 
+	base   context.Context // 在后台问网盘用：Close 时取消
+	cancel context.CancelFunc
+	asks   sync.WaitGroup         // 在后台问网盘的协程（见 begin）：Close 等它们收尾
+	asking map[string]*sync.Mutex // 每个网盘一把锁：同时只问一次登录有没有效（创建后不变）
+	pikpak *pikpak.Provider
+
 	mu       sync.Mutex
+	asked    map[string]time.Time // 最近一次问到登录有没有效的时间
 	sessions map[string]*openShare
 	seen     *seenLinks // 剪贴板里已经提醒过的链接
 
@@ -103,7 +112,14 @@ type openShare struct {
 	link     share.Link
 	sess     share.Session
 	lastUsed time.Time
+
+	stageMu sync.Mutex // 一次只查一个；保护下面两个
+	stage   share.Stage
+	stageAt time.Time
 }
+
+// stager 由要先转存的平台的下载地址解析器实现：正在下载的临时文件占了多少空间。
+type stager interface{ StagedBytes() int64 }
 
 // New 创建核心。调用 Start 后开始下载。
 func New(opts Options) (*Core, error) {
@@ -115,7 +131,9 @@ func New(opts Options) (*Core, error) {
 	if opts.Interactive {
 		handler = captchas.ask
 	}
-	q, err := queue.New(queue.Options{DataDir: opts.DataDir, Defaults: opts.Defaults, Events: opts.Events, CaptchaHandler: handler})
+	var c *Core
+	q, err := queue.New(queue.Options{DataDir: opts.DataDir, Defaults: opts.Defaults, Events: opts.Events, CaptchaHandler: handler,
+		OnExpired: func(provider string) { c.loginRefused(provider) }}) // Start 以后才会调用，那时 c 已经有了
 	if err != nil {
 		return nil, err
 	}
@@ -131,7 +149,7 @@ func New(opts Options) (*Core, error) {
 		}
 		log.Printf("读取账号失败：%v", err) // 文件损坏或无法解密：当作没有登录
 	}
-	c := &Core{
+	c = &Core{
 		interactive: opts.Interactive,
 		captchas:    captchas,
 		Queue:       q,
@@ -142,21 +160,30 @@ func New(opts Options) (*Core, error) {
 		stop:        make(chan struct{}),
 		dataDir:     opts.DataDir,
 		events:      opts.Events,
+		asking:      map[string]*sync.Mutex{},
+		asked:       map[string]time.Time{},
 	}
+	c.base, c.cancel = context.WithCancel(context.Background())
 	c.seen = loadSeenLinks(filepath.Join(opts.DataDir, "clipboard-seen.json"))
 	c.torrents = torrent.New(opts.DataDir, q.Client())
+	pk := pikpak.New(api, accounts)
+	c.pikpak = pk
 	for _, p := range []share.Provider{mega.New(api), baidu.New(api, accounts), quark.New(api, accounts), pan123.New(api, accounts),
-		torrent.NewProvider(c.torrents)} {
+		pk, torrent.NewProvider(c.torrents)} {
 		c.providers[p.ID()] = p
 	}
-	for _, l := range []account.Loginer{pan123.NewLoginer(api), baidu.NewLoginer(api), quark.NewLoginer(api)} {
+	for _, l := range []account.Loginer{pan123.NewLoginer(api), baidu.NewLoginer(api), quark.NewLoginer(api), pk.Loginer()} {
 		c.loginers[l.Provider()] = l
+		c.asking[l.Provider()] = &sync.Mutex{}
 	}
 	q.Register(share.Direct, direct.New(q.Client()))
 	q.Register(share.Mega, mega.NewResolver(api))
 	q.Register(share.Pan123, pan123.NewResolver(api, accounts))
-	q.Register(share.Baidu, baidu.NewResolver(api, accounts))
-	q.Register(share.Quark, quark.NewResolver(api, accounts))
+	bd, qk := baidu.NewResolver(api, accounts), quark.NewResolver(api, accounts)
+	q.Register(share.Baidu, bd)
+	q.Register(share.Quark, qk)
+	q.Register(share.PikPak, pk.Resolver())
+	c.stagers = map[string]stager{share.Baidu: bd, share.Quark: qk} // PikPak 的临时文件下完进回收站，不会腾出空间
 	q.Register(share.Torrent, torrent.NewResolver(c.torrents))
 	tgm, err := telegram.New(telegram.Options{DataDir: opts.DataDir, Protector: opts.Protector, AppVersion: opts.AppVersion})
 	if err != nil {
@@ -173,13 +200,35 @@ func (c *Core) Start() {
 	go c.gcLoop()
 }
 
+// 退出时最多等 PikPak 换令牌这么久（界面等引擎退出最多 8 秒）。
+const leaveWait = 4 * time.Second
+
 // Close 停止下载并保存状态。
 func (c *Core) Close() {
-	c.stopOnce.Do(func() { close(c.stop) })
+	saved := c.pikpak.Leave(leaveWait) // 要在取消之前：之后就不会再开始换令牌了
+	c.stopOnce.Do(func() {
+		close(c.stop)
+		c.mu.Lock()
+		c.cancel()
+		c.mu.Unlock()
+	})
 	c.captchas.close()
 	c.Queue.Close()
 	c.Telegram.Close()
 	c.torrents.Close()
+	saved()
+	c.asks.Wait()
+}
+
+// begin：要在后台问网盘了。软件正在退出时返回 false（不要问了）；返回 true 时问完要 c.asks.Done()。
+func (c *Core) begin() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.base.Err() != nil {
+		return false
+	}
+	c.asks.Add(1)
+	return true
 }
 
 // Detect 从文字里识别链接。
@@ -234,6 +283,7 @@ func (c *Core) OpenShare(ctx context.Context, link share.Link, pwd string) (Open
 	if strings.TrimSpace(pwd) == "" {
 		pwd = link.Pwd
 	}
+	asked := c.askWhileOpening(link.Provider)
 	sess, err := p.Open(ctx, link, pwd)
 	var pe *share.PasswordError
 	if errors.As(err, &pe) {
@@ -254,6 +304,13 @@ func (c *Core) OpenShare(ctx context.Context, link share.Link, pwd string) (Open
 	c.sessions[sid] = &openShare{link: link, sess: sess, lastUsed: time.Now()}
 	c.mu.Unlock()
 	c.seen.mark(link) // 之后再从剪贴板复制到这个链接时不再弹出
+	if asked != nil {
+		select {
+		case <-asked:
+		case <-time.After(askWait):
+		case <-ctx.Done():
+		}
+	}
 	res.SessionID = sid
 	res.Title = sess.Title()
 	res.Entries = entries
@@ -415,6 +472,49 @@ func (c *Core) ShareDownloadNote(sid string) (string, error) {
 		return "", err
 	}
 	return s.sess.DownloadNote(), nil
+}
+
+// StageNote 是下载前的提醒：要不要先临时转存到自己网盘、空间够不够。
+type StageNote struct {
+	Text  string `json:"text"`
+	Warn  bool   `json:"warn"`  // 有文件下不了（或者下不全）
+	Login bool   `json:"login"` // 登录以后就能下：界面在旁边放一个登录按钮
+}
+
+// 网盘剩余空间多久重新查一次（勾选变了会反复问，不用每次都查）。
+const stageTTL = time.Minute
+
+// ShareStageNote 按勾选的文件（大小和整个勾上的文件夹数）写下载前的提醒；不用提醒时 Text 为空。
+func (c *Core) ShareStageNote(ctx context.Context, sid string, sizes []int64, folders int) (StageNote, error) {
+	s, err := c.session(sid)
+	if err != nil {
+		return StageNote{}, err
+	}
+	st, ok := s.sess.(share.Stager)
+	if !ok || s.sess.DownloadNote() != "" { // 还没登录：先提醒登录
+		return StageNote{}, nil
+	}
+	s.stageMu.Lock()
+	defer s.stageMu.Unlock()
+	var busy int64
+	if r := c.stagers[s.link.Provider]; r != nil {
+		busy = r.StagedBytes()
+	}
+	if time.Since(s.stageAt) > stageTTL || busy != s.stage.Busy || s.stage.Login != "" { // 有临时文件转存好了、下完删掉了：剩余空间也变了；上次问时还没登录
+		stage, err := st.Stage(ctx)
+		if ctx.Err() != nil {
+			return StageNote{}, ctx.Err()
+		}
+		if err != nil { // 查不到剩余空间：照样说明要转存，只是不说剩多少
+			log.Printf("查询网盘剩余空间失败（%s）：%v", s.link.Provider, err)
+		}
+		stage.Busy = busy
+		s.stage, s.stageAt = stage, time.Now()
+	}
+	var n StageNote
+	n.Text, n.Warn = s.stage.Note(sizes, folders)
+	n.Login = s.stage.Login != "" && n.Text != ""
+	return n, nil
 }
 
 // CloseShare 丢弃解析结果。

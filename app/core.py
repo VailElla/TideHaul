@@ -1,19 +1,29 @@
 """解析与下载核心（与界面无关，通过回调汇报状态）。"""
+import base64
+import collections
 import copy
 import glob
+import hashlib
+import html
 import os
 import re
 import shutil
+import stat
+import sys
 import tempfile
 import threading
 import time
 import types
-from concurrent.futures import ThreadPoolExecutor
+import urllib.parse
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
+from itertools import count
+from pathlib import Path
 
-
-from . import bilibili, collection, core_update, danmaku, runtime_update, secure_store
+from . import bilibili, clip, collection, core_update, danmaku, explain, fastdl, fragfix, login_check, runtime_update, secure_store
 from .config import DATA, FILENAME_TEMPLATES, ROOT, ffmpeg_dir
+from .danmaku_encoders import CODECS
 
 # yt-dlp 首次导入较慢（冷启动可达数秒），延迟到第一次使用或后台预加载时再导入，让窗口先显示出来
 _yt = None
@@ -75,14 +85,75 @@ def extract_urls(text):
     return urls
 
 
+# 迅雷 / 快车 / QQ 旋风的专用链接：里面用 base64 包着真正的地址（可能是网址，也可能是磁力）
+_WRAPPED_RE = re.compile(r'\b(thunder|flashget|qqdl)://([A-Za-z0-9+/=_%-]+)(?:&[^\s]*)?', re.I)
+_BTIH = r'[0-9a-fA-F]{40}|[A-Za-z2-7]{32}'
+# 只复制了特征码（一行里只有它，前面可以有「磁力：」「hash:」这样的说明）：40 位十六进制，或者 32 位 base32
+_BARE_HASH_RE = re.compile(r'^[ \t]*(?:[^\s:：/]{0,12}[ \t]*[:：]?[ \t]*)?(?<![0-9A-Za-z])(' + _BTIH + r')[ \t]*$', re.M)
+_MAGNET_HEAD_RE = re.compile(r'magnet[ \t]*[:：][ \t]*[?？][ \t]*', re.I)
+_URN_RE = re.compile(r'(?<![=A-Za-z0-9&?])(?:xt=)?urn:(btih|btmh):([0-9A-Za-z]+)', re.I)
+
+
+def _unwrap(kind, body):
+    """thunder://… 里面真正的地址，解不出来返回空的"""
+    body = urllib.parse.unquote(body).replace('-', '+').replace('_', '/').rstrip('=')
+    try:
+        raw = base64.b64decode(body + '=' * (-len(body) % 4))
+    except ValueError:
+        return ''
+    for enc in ('utf-8', 'gb18030'):            # 迅雷里有的是 GBK 编码的中文文件名
+        try:
+            text = raw.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    else:
+        return ''
+    if kind == 'thunder':
+        text = text[2:-2] if text.startswith('AA') and text.endswith('ZZ') else ''
+    elif kind == 'flashget':
+        text = text.replace('[FLASHGET]', '')
+    text = text.strip()
+    if re.match(r'https?://', text, re.I):
+        return urllib.parse.quote(text, safe="%/:?#[]@!$&'()*+,;=~")      # 里面的中文、空格要编码才是完整的一个网址
+    return text if re.match(r'(?:magnet:|ed2k:|ftp://)', text, re.I) else ''
+
+
+def unwrap_links(text, bare=True):
+    """解析之前先把各种写法的链接还原成普通的：迅雷 / 快车 / 旋风链接解开；磁力的冒号问号被输入法换成了全角；
+    只有「urn:btih:…」或者只有特征码的，补成完整的磁力链接。别的文字原样不动。
+    bare=False：不认只有特征码的（自动看剪贴板时用：程序员复制的 git 提交号也是 40 位，不能一复制就弹提示）。"""
+    text = _WRAPPED_RE.sub(lambda m: f' {_unwrap(m.group(1).lower(), m.group(2))} ' if _unwrap(m.group(1).lower(), m.group(2))
+                           else m.group(0), text or '')
+    text = _MAGNET_HEAD_RE.sub('magnet:?', text)
+    text = _URN_RE.sub(lambda m: f' magnet:?xt=urn:{m.group(1).lower()}:{m.group(2)} ', text)
+
+    def full(m):
+        h = m.group(1)
+        # 32 位的还要像 base32：没有数字的多半是普通英文
+        return m.group(0) if len(h) == 32 and not re.search('[2-7]', h) else f'magnet:?xt=urn:btih:{h}'
+    return _BARE_HASH_RE.sub(full, text) if bare else text
+
+
+def no_link_reason(text):
+    """没找到能解析的链接时给用户看的话：电驴、FTP 链接是认得出但下不了，说清楚。"""
+    text = unwrap_links(text)
+    if re.search(r'\bed2k://', text, re.I):
+        return '电驴（ed2k）链接这里下不了，这种网络现在也几乎没人用了。可以用迅雷、PikPak 这类有离线下载的试试'
+    if re.search(r'\bftp://', text, re.I):
+        return 'FTP 链接这里下不了，可以用迅雷或浏览器试试'
+    return ''
+
+
 PLATFORM_NAMES = {
     'Youtube': 'YouTube', 'YoutubeTab': 'YouTube', 'BiliBili': 'B站', 'BilibiliBangumi': 'B站番剧',
     'BiliBiliPlayer': 'B站', 'BilibiliSpaceVideo': 'B站', 'Twitter': 'X', 'TwitterBroadcast': 'X',
-    'TikTok': 'TikTok', 'TikTokPhoto': 'TikTok', 'DouyinShare': '抖音', 'Douyin': '抖音', 'KuaishouShare': '快手',
-    'XiaoHongShuNote': '小红书',
+    'TikTok': 'TikTok', 'TikTokPhoto': 'TikTok', 'DouyinShare': '抖音', 'DouyinMix': '抖音', 'Douyin': '抖音', 'KuaishouShare': '快手',
+    'XiaoHongShuNote': '小红书', 'WeixinChannels': '视频号',
     'Instagram': 'Instagram', 'Weibo': '微博', 'WeiboVideo': '微博', 'XiaoHongShu': '小红书',
     'Vimeo': 'Vimeo', 'Facebook': 'Facebook', 'Reddit': 'Reddit', 'Twitch': 'Twitch',
-    'Ixigua': '西瓜视频', 'Youku': '优酷', 'IqiyiIE': '爱奇艺', 'Generic': '网页',
+    'BiliLive': 'B站', 'HuyaLive': '虎牙', 'DouyuTV': '斗鱼', 'TwitchStream': 'Twitch', 'TwitchVod': 'Twitch', 'TwitchClips': 'Twitch',
+    'Ixigua': '西瓜视频', 'Youku': '优酷', 'IqiyiIE': '爱奇艺', 'Generic': '网页', 'HTML5MediaEmbed': '网页',
 }
 
 
@@ -97,34 +168,74 @@ FORMAT_GONE = '所选清晰度已不可用，请重新解析'
 FILE_LOCKED = '文件被别的程序占用（多半是杀毒软件在检查刚下好的文件，或者播放器开着它）：稍等一下再点重试'
 NO_WRITE_ACCESS = '没有权限写入下载文件夹：换一个下载文件夹试试，或者看看文件是不是被设成了只读'
 
+# YouTube 把当前的网络当成了机器人。后两种是真的限制了，马上再试没有用
+YT_BLOCK = r'not a bot|rate-limited by YouTube|captcha challenge before playback'
+
 _ERROR_HINTS = [
     (r'Unsupported URL', '暂不支持这个网站/链接'),
     (r'Requested format is not available', FORMAT_GONE),
+    (r'(?:not|isn.t) (?:currently )?live|is offline', '现在没有在直播：等开播了再解析'),
+    (r'live event will begin|Premieres? (?:in|will)|will begin (?:in|shortly)', '还没有开始播（预告）：等开播 / 首播以后再解析'),
+    (r'live (?:event has ended|stream recording is not available)', '直播已经结束了，没有能下载的回放（有的要等网站处理一阵才出来）'),
     # 放在「网络连接失败」前面：yt-dlp 把改名失败包成「Unable to download video: [WinError 32] …」，会被当成网络问题
     (r'WinError 32|being used by another process|另一个程序正在使用此文件', FILE_LOCKED),
     (r'\[WinError 5\]|\[Errno 13\]', NO_WRITE_ACCESS),
-    (r"not a bot|confirm you.re not a bot",
+    (YT_BLOCK,
      'YouTube 暂时拦截了当前网络（多半是代理 / VPN 节点被风控）：换一个节点后重试；'
      '经常出现的话，在 设置 → 网络与登录 里登录 YouTube'),
     (r'Log ?in|login|logged|sign in|cookies|authentication|premium member|会员',
      '该内容需要登录：在 设置 → 网络与登录 里登录这个网站'),
     (r'Private video', '视频为私密内容：需要用有权限的账号登录（设置 → 网络与登录）'),
     (r'geo.?restrict|not available in your (?:country|region)|in your country', '地区限制：请尝试更换代理节点'),
-    (r'Video unavailable|has been removed|This video is not available|已删除|不存在',
+    (r'DRM', '这个视频加了密（DRM 版权保护），下不了'),
+    (r'IP address is blocked', '网站不让当前的网络看这个视频：换一个代理 / VPN 节点再试（TikTok 用美国、日本、新加坡的，香港的不行）'),
+    (r'Video unavailable|video is unavailable|has been removed|This video is not available|does not exist|已删除|不存在',
      '视频不可用（可能已删除、私密或地区限制）'),
+    (r'bytes read, \d+ more expected|IncompleteRead',
+     '服务器给的数据不完整（传到一半就断开），重试了多次还是这样：点重试会从断点接着下，一直这样就换一个清晰度'),
     (r'HTTP Error 403|Forbidden', '服务器拒绝访问 (403)：可以稍后重试，或在 设置 → 网络与登录 里登录这个网站'),
     (r'HTTP Error 404', '资源不存在 (404)'),
     (r'HTTP Error 429|Too Many Requests', '请求过于频繁 (429)，请稍后再试'),
+    # 服务器回了话，只是不给看：不是网络问题（yt-dlp 的原话是「Unable to download …: HTTP Error 401」，以前被下面那条当成「网络连接失败」）
+    (r'HTTP Error 401|\bUnauthorized\b', '该内容需要登录：在 设置 → 网络与登录 里登录这个网站'),
+    (r'HTTP Error 412', '请求太频繁，被网站拦下了 (412)：等几分钟再重试'),
+    (r'HTTP Error 5\d\d', '网站的服务器出错了：过一会儿再重试'),
+    (r'HTTP Error 4\d\d', '网站不让访问：过一会儿再重试'),
     (r'timed out|Timeout|Connection|getaddrinfo|Network|SSL|EOF occurred|ProxyError|Unable to download',
-     '网络连接失败：请检查网络或代理设置'),
+     'NETWORK_FAIL'),
     (r'ffmpeg|ffprobe', 'ffmpeg 处理失败（请确认程序目录下的 ffmpeg 文件夹完整）'),
     (r'No space left|磁盘', '磁盘空间不足'),
 ]
 
 
+NETWORK_FAIL = '网络连接失败：请检查网络或代理设置'
+# 国内要开代理（VPN）才能连上的网站：连不上时直接这么说（以前只说「网络连接失败」，很多人不知道要开代理）
+NEED_PROXY = ('网络连接失败：这个网站在国内要开代理（VPN）才能连上，请确认代理已打开、节点能用后重试'
+              '（也可以在 设置 → 网络与登录 里填代理地址）')
+_PROXY_HOST_RE = re.compile(
+    r'(?:^|\.)(?:youtube\.com|youtu\.be|youtube-nocookie\.com|googlevideo\.com|google\.com|x\.com|twitter\.com|twimg\.com|'
+    r'tiktok\.com|tiktokv\.com|instagram\.com|facebook\.com|fb\.watch|threads\.net|reddit\.com|redd\.it|'
+    r'vimeo\.com|twitch\.tv|dailymotion\.com|soundcloud\.com|pixiv\.net|nicovideo\.jp|bilibili\.tv|'
+    r't\.me|telegram\.org|telegram\.me|mega\.nz|mega\.io|mypikpak\.com|bsky\.app|tumblr\.com|pinterest\.com)$', re.I)
+# X（推特）：「可能含有敏感内容」的推文没登录拿不到视频，yt-dlp 只说找不到视频 / 要登录（反馈里 3 人 7 条）
+X_SENSITIVE = ('这条推文的视频要登录 X 才能看（多半是要点「显示敏感内容」的推文）：在 设置 → 网络与登录 里登录 X，'
+               '并在 X 的「设置 → 隐私和安全 → 你看到的内容」里打开「显示可能含有敏感内容的媒体」，再重试')
+_X_HOST_RE = re.compile(r'(?:^|\.)(?:x\.com|twitter\.com)$', re.I)
+_X_HIDDEN_RE = re.compile(r'NSFW|sensitive|No video could be found|Video #\d+ is unavailable|requires authentication|'
+                          r'age.?restrict|Log ?in|login', re.I)
+HINTS = {h for _, h in _ERROR_HINTS} | {NETWORK_FAIL, NEED_PROXY, X_SENSITIVE}        # 按报错的字猜出来的提示（不是提取器自己说的）
+
+
+def _url_host(url):
+    try:
+        return (urllib.parse.urlsplit(url or '').hostname or '').lower()
+    except ValueError:
+        return ''
+
+
+YUANBAO_PAGE = '腾讯元宝网页'      # 视频号要先登录一次元宝（报错来自 extractors.WeixinChannelsIE）
 _LOGIN_RE = re.compile(r"Log ?in|login|logged|sign in|cookies|authentication|premium member|会员|not a bot|"
-                       r"confirm you.re not a bot|Private video|age.?restrict|members.only", re.I)
-LOGIN_EXPIRED = '登录已过期'
+                       r"confirm you.re not a bot|Private video|age.?restrict|members.only|HTTP Error 401|" + YUANBAO_PAGE, re.I)
 
 
 def needs_login(raw):
@@ -157,7 +268,16 @@ def site_logged_in(url):
         return False
 
 
-def friendly_error(exc):
+def login_saved(key):
+    """保存过这个网站（主域名）的登录信息没有：浏览器 / App 里登录的、导入的、B站扫码的。只看有没有，不管还有没有效"""
+    if key == 'bilibili.com':
+        return bool(bilibili.load_cookies())
+    names = cookie_file_names()
+    return key in names or SITE_PREFIX + key in names
+
+
+def friendly_error(exc, url=None):
+    """把报错换成用户看得懂的话，返回 (提示, 原始报错)。给了链接时按网站补充说明（要代理的网站、X 敏感内容）。"""
     msg = re.sub(r'\x1b\[[0-9;]*m', '', str(exc)).strip()
     msg = re.sub(r'^ERROR:\s*', '', msg)
     raw = msg
@@ -166,10 +286,35 @@ def friendly_error(exc):
     m = re.search(r'\[[A-Za-z][\w:.-]*\]\s*(?:[A-Za-z0-9_-]+:)?\s*([^\x00-\x7f].*)$', msg)
     if m and re.search(r'[一-鿿]', m.group(1)):
         return m.group(1).split('; please report')[0].strip(), raw
+    for text in (fragfix.TOO_MANY, fragfix.CHANGED, fastdl.PAGE_TEXT):
+        if text in msg:
+            return text, raw
+    host = _url_host(url)
+    if host and _X_HOST_RE.search(host) and _X_HIDDEN_RE.search(msg) and not re.search(r'timed out|getaddrinfo|ProxyError', msg):
+        return X_SENSITIVE, raw
     for pattern, hint in _ERROR_HINTS:
         if re.search(pattern, msg, re.I):
+            if hint == 'NETWORK_FAIL':
+                hint = NEED_PROXY if host and _PROXY_HOST_RE.search(host) else NETWORK_FAIL
             return hint, raw
     return (msg[:120] + '…' if len(msg) > 120 else msg) or '未知错误', raw
+
+
+def worth_retry(msg, raw):
+    """解析失败：多半再试一次就好了（偶发的超时、断连，服务器一时出错）"""
+    return msg.startswith('网络连接失败') or bool(re.search(r'HTTP Error 5\d\d', raw or ''))
+
+
+def retry_reason(text):
+    """正在重试时给用户看的原因（卡片上「服务器没响应，正在重试（3/10）」）"""
+    m = re.search(r'HTTP Error (\d{3})', text or '')
+    if m:
+        return {'429': '请求太频繁'}.get(m.group(1), f'服务器出错（{m.group(1)}）' if m.group(1) >= '500' else f'服务器拒绝（{m.group(1)}）')
+    if re.search(r'more expected|IncompleteRead', text or ''):
+        return '传到一半断开'
+    if re.search(r'Read timed out|read operation timed out|Operation timed out', text or '', re.I):
+        return '服务器没响应'
+    return '连接断开'
 
 
 OUTDATED_TEXT = '网站可能改版了：更新解析内核后才能解析'
@@ -188,13 +333,17 @@ def parse_message(msg, raw):
 # ---------------------------------------------------------------- yt-dlp 参数
 
 _ALREADY_RE = re.compile(r'\[download\] (.+) has already been downloaded')
+_FRAG_FILE_RE = re.compile(r'\.part-Frag\d+ has already been downloaded')     # 接着下时已经下好、还没合并的分片
+_RETRY_RE = re.compile(r'Retrying(?: fragments?(?: \d+)?)? \((\d+)/(\d+)\)')
 
 
 class _Logger:
     def __init__(self, sink=None, prefix='', stream_ids=()):
         self.sink, self.prefix = sink, prefix
+        self.on_retry = None            # (报错, 第几次, 一共几次)：yt-dlp 在重试一片 / 一条连接（下载卡片上显示「正在重试」）
         self.already_downloaded = False
         self.locked_formats = ''
+        self.warnings = []              # 内核的警告（最多留几条）：解析失败时和原始报错一起写进日志
         # 分开下载再合并的视频，每一路先存成「标题.f编号.mp4」。暂停后继续时，已经下完的那一路 yt-dlp 也会说
         # 「has already been downloaded」：那不是整个视频本来就有，不能因此显示「已存在」
         ids = sorted({x for x in stream_ids if x}, key=len, reverse=True)
@@ -202,9 +351,15 @@ class _Logger:
 
     def _emit(self, level, msg):
         if 'has already been downloaded' in msg:
+            if _FRAG_FILE_RE.search(msg):       # 不是「视频本来就有」；几千片的视频每片写一行，日志也没法看
+                return
             m = _ALREADY_RE.search(msg)
             if not (m and self._stream_re and self._stream_re.search(m.group(1).strip())):
                 self.already_downloaded = True
+        if self.on_retry and 'Retrying' in msg:
+            m = _RETRY_RE.search(msg)
+            if m:
+                self.on_retry(msg, int(m.group(1)), int(m.group(2)))
         m = re.search(r'Format\(s\) (.+?) are missing; you have to become a premium member', msg)
         if m:
             self.locked_formats = m.group(1)
@@ -219,6 +374,8 @@ class _Logger:
         self._emit('info', msg)
 
     def warning(self, msg):
+        if len(self.warnings) < 12:
+            self.warnings.append(msg)
         self._emit('warning', msg)
 
     def error(self, msg):
@@ -460,9 +617,8 @@ def pick_fast_urls(info, format_ids, ydl, is_cancelled=None):
     """有多个候选地址的格式（目前是 B站）：并行测速，把最快的地址设为下载地址。返回选中的域名列表。"""
     from urllib.parse import urlparse
 
-    from . import fastdl
     fmts = {f.get('format_id'): f for f in info.get('formats') or []}
-    chosen = []
+    chosen, known = [], {}
     for fid in format_ids:
         f = fmts.get(fid)
         cands = (f or {}).get('url_candidates') or []
@@ -471,7 +627,7 @@ def pick_fast_urls(info, format_ids, ydl, is_cancelled=None):
         headers = {k: v for k, v in (f.get('http_headers') or info.get('http_headers') or {}).items()
                    if k.lower() != 'cookie'}
         try:
-            ranked = fastdl.rank_urls(cands, headers, ydl_opener(ydl), is_cancelled=is_cancelled)
+            ranked = fastdl.rank_urls(cands, headers, ydl_opener(ydl), is_cancelled=is_cancelled, known=known)
         except Exception:  # noqa: BLE001 - 测速失败就用原来的顺序
             continue
         f['url_candidates'] = ranked
@@ -480,18 +636,242 @@ def pick_fast_urls(info, format_ids, ydl, is_cancelled=None):
     return chosen
 
 
+page_fetch = None       # 用真的浏览器打开网页拿源码的函数（见 extractors.page_fetch），启动时由界面放进来
+
+
+@contextmanager
+def probe_ydl(opts, cookies=()):
+    """Format checks write test fragments even for download=False. Never use the launch directory."""
+    with tempfile.TemporaryDirectory(prefix='probe-', dir=DATA) as folder:
+        paths = {**opts.get('paths', {}), 'temp': folder}
+        with new_ydl(dict(opts, paths=paths), cookies) as ydl:
+            yield ydl
+
+
 def new_ydl(opts, cookies=()):
     """cookies：只给这一次用的额外 Cookie（网页嗅探到的资源，带着浏览器里那个页面的 Cookie）。"""
     y = yt()
+    y.extractors.page_fetch = page_fetch
     from_browser = opts.pop(_BROWSER_KEY, None)
+    no_login = opts.pop(_NO_LOGIN_KEY, ())
     ydl = y.YoutubeDL(opts, auto_init=False)
+    _patch_urlopen(ydl)
     y.extractors.register(ydl)
     extra = (browser_mode_cookies(*from_browser) if from_browser else []) + folder_cookies() + list(cookies)
     if extra:
         jar = ydl.cookiejar
         for c in extra:
             jar.set_cookie(c)
+    if no_login:
+        for c in _site_cookies(ydl, no_login):
+            ydl.cookiejar.clear(c.domain, c.path, c.name)
     return ydl
+
+
+_old_tls = set()        # 只会老式加密的服务器（主机名）
+_FRAG_TIMEOUTS = (10, 20, 30)
+
+
+def _patch_urlopen(ydl):
+    """1. 有的服务器（斗鱼直播、一些小网站的 CDN）只会老式加密：浏览器连得上，yt-dlp 默认不肯，报「Try using --legacy-server-connect」。
+    碰到了就换兼容的方式再连一次，并记住它。只对这一个服务器这样，证书照样检查。
+    2. 下载时（有 vd_frag 参数）连接卡死：第一次 10 秒没有数据就重来，同一片再卡住才多等。一律等 20 秒的话，
+    分片的视频碰上不稳的网络，进度条窜一节、停 20 秒、再窜一节。"""
+    from yt_dlp.networking import Request
+    from yt_dlp.networking.exceptions import RequestError
+    send = ydl.urlopen
+    asked = collections.Counter()
+    downloading = ydl.params.get('vd_frag') is not None
+
+    def urlopen(req):
+        req = Request(req) if isinstance(req, str) else req
+        if not isinstance(req, Request):
+            return send(req)
+        if downloading and 'timeout' not in req.extensions:
+            key = (req.url, req.headers.get('Range'))
+            req.extensions['timeout'] = _FRAG_TIMEOUTS[min(asked[key], len(_FRAG_TIMEOUTS) - 1)]
+            asked[key] += 1
+        host = urllib.parse.urlsplit(req.url).hostname
+        known = host in _old_tls
+        if known:
+            req.extensions['legacy_ssl'] = True
+        try:
+            return send(req)
+        except RequestError as e:
+            if known or 'legacy-server-connect' not in str(e):
+                raise
+        _old_tls.add(host)
+        ydl.write_debug(f'{host} 只支持老式加密，换兼容的方式连')
+        req.extensions['legacy_ssl'] = True
+        return send(req)
+    ydl.urlopen = urlopen
+
+
+_NO_LOGIN_KEY = '_vd_no_login'          # 这一次不带哪些网站的登录信息（域名）
+_YT_LOGIN = ('youtube.com', 'google.com')
+_NO_PICTURE_RE = re.compile(r'Requested format is not available|Only images are available|No video formats found|'
+                            r'page needs to be reloaded|player response', re.I)
+
+
+def _site_cookies(ydl, domains):
+    return [c for c in ydl.cookiejar if ('.' + c.domain.lstrip('.')).endswith(tuple('.' + d for d in domains))]
+
+
+def _endless(ydl, info):
+    """地址直接是 .flv 的（抖音这类直播间的网页里找到的就是这种）：服务器不说有多大的，是还在播的直播，不是文件"""
+    from yt_dlp.networking import Request
+    fs = info.get('formats') or []
+    if info.get('is_live') or not info.get('direct') or len(fs) != 1 or fs[0].get('ext') != 'flv':
+        return False
+    try:
+        with ydl.urlopen(Request(fs[0]['url'], headers={**(fs[0].get('http_headers') or {}), 'Range': 'bytes=0-1'})) as r:
+            return r.status == 200 and not r.headers.get('Content-Length')
+    except Exception as e:  # noqa: BLE001 - 问不到就当成普通文件
+        ydl.write_debug(f'没问到这个 .flv 有多大：{e}')
+        return False
+
+
+def tidy_live(info, ydl=None):
+    """正在直播的：yt-dlp 在标题后面加了现在的时间，开始录的时候还会再加一次（文件名里就有两个），这里先去掉。
+    先录成 TS（随时断开都能放，MP4 没写完就打不开），录完再转成 MP4。"""
+    if info.get('extractor_key') == 'HuyaLive' or ydl is not None and _endless(ydl, info):
+        info['is_live'] = True          # 解析器没有标明（虎牙也是）：不按直播录的话会一直下、停了也存不下来
+    if info.get('is_live'):
+        info['title'] = info['vd_title'] = re.sub(r' \d{4}-\d\d-\d\d \d\d:\d\d$', '', info.get('title') or '')
+        for f in info.get('formats') or []:
+            if f.get('vcodec') != 'none' and f.get('ext') in ('flv', 'fmp4', 'mp4'):
+                f['ext'] = 'ts'
+    return info
+
+
+def name_hls_audio(ydl, info):
+    """HLS 把声音单独放时，yt-dlp 给的声音没写编码。有的网站放了好几条（普通的 AAC，加上杜比 AC-3、E-AC-3），选错了手机上合并不了。
+    主播放列表里其实写着：每个清晰度配哪一组声音、那一组是什么编码（CODECS）。读出来补上（有写明编码的声音时不用多读这一次）"""
+    from yt_dlp.networking import Request
+    from yt_dlp.utils import parse_m3u8_attributes
+    audios = [f for f in info.get('formats') or [] if _is_audio(f)]
+    if not audios or any(f.get('acodec') for f in audios):
+        return info
+    for url in {f['manifest_url']: 0 for f in audios if f.get('manifest_url') and (f.get('protocol') or '').startswith('m3u8')}:
+        try:
+            with_headers = Request(url, headers=audios[0].get('http_headers') or {})
+            resp = ydl.urlopen(with_headers)
+            base, text = getattr(resp, 'url', None) or url, resp.read().decode('utf-8', 'ignore')
+        except Exception as e:  # noqa: BLE001 - 读不到就算了：当成最常见的 AAC
+            ydl.write_debug(f'没读到主播放列表：{e}')
+            continue
+        codec, where = {}, {}
+        for line in text.splitlines():
+            a = parse_m3u8_attributes(line.partition(':')[2]) if line.startswith(('#EXT-X-STREAM-INF:', '#EXT-X-MEDIA:')) else {}
+            if line.startswith('#EXT-X-MEDIA:') and a.get('TYPE') == 'AUDIO' and a.get('URI'):
+                where[urllib.parse.urljoin(base, a['URI'])] = a.get('GROUP-ID')
+            elif a.get('AUDIO'):
+                c = next((c.strip() for c in a.get('CODECS', '').split(',') if c.strip().lower().startswith(_AUDIO_CODECS)), None)
+                if c:
+                    codec.setdefault(a['AUDIO'], c)
+        for f in audios:
+            c = codec.get(where.get(f.get('url')))
+            if c:
+                f['acodec'] = c
+    return info
+
+
+_AUDIO_CODECS = ('mp4a', 'aac', 'opus', 'ac-3', 'ec-3', 'ac-4', 'flac', 'alac', 'mp3', 'vorbis')
+
+
+def one_list(info):
+    """播放列表里套着播放列表（YouTube 频道主页：视频、Shorts、直播各是一个）：拆成一层，选集窗口里一起列出来。
+    网页里只有一个视频时，yt-dlp 也给标题加上「(1)」：去掉"""
+    if info.get('extractor_key') == 'HTML5MediaEmbed' and (info.get('title') or '').endswith(' (1)'):
+        info['title'] = info['title'][:-4]
+    if info.get('_type') == 'playlist' and any((e or {}).get('_type') == 'playlist' for e in info.get('entries') or []):
+        out = []
+        for e in info['entries']:
+            if (e or {}).get('_type') == 'playlist':
+                out += one_list(e).get('entries') or []
+            elif e:
+                out.append(e)
+        info['entries'] = out
+    return info
+
+
+# YouTube 说「Sign in to confirm you're not a bot」：同一个代理节点、同一个视频，这一次拦、下一次又不拦。2026-12-12 量过两轮，
+# 每次有一到四成被拦，过几秒重来多半就过了。所以自动再试两次（隔几秒），不用用户自己点「重试」
+_BOT_RE = re.compile(r'not a bot', re.I)
+_BOT_WAIT = (2, 4)
+# 30 秒里接连被拦 8 次、一次都没过：这个节点现在就是不行。后面的先不多试了：一次粘贴很多条时不用每条都白等，也少打扰 YouTube
+_BOT_HOPELESS, _BOT_FORGET = 8, 30
+_bot_blocks = [0, 0.0]          # 接连被拦了几次，最后一次的时间
+
+
+def past_bot_check(run, again=None, log=None):
+    """run() 被 YouTube 当成机器人拦下时自动再试（见上面）。
+    again(给用户看的话)：等着再试的时候每半秒叫一次，返回 False 就不试了（卡片移除了、点了暂停）"""
+    total = len(_BOT_WAIT) + 1
+    for n, wait in enumerate((*_BOT_WAIT, None), 2):
+        try:
+            result = run()
+            _bot_blocks[0] = 0
+            return result
+        except Exception as e:
+            if not _BOT_RE.search(str(e)):
+                raise
+            now = time.monotonic()
+            _bot_blocks[0] = _bot_blocks[0] + 1 if now - _bot_blocks[1] < _BOT_FORGET else 1
+            _bot_blocks[1] = now
+            if wait is None or _bot_blocks[0] >= _BOT_HOPELESS:
+                raise
+            if log:
+                log('info', f'YouTube 把这次请求当成了机器人，{wait} 秒后自动再试（第 {n} 次，共 {total} 次）')
+            while time.monotonic() < now + wait:
+                if again and again(f'YouTube 拦了一下，自动再试（{n}/{total}）…') is False:
+                    raise
+                time.sleep(0.5)
+
+
+def extract(opts, url, cookies=(), log=None, again=None):
+    """解析一个链接，返回 sanitize_info 过的结果。again 见 past_bot_check"""
+    return past_bot_check(lambda: _extract(opts, url, cookies, log), again, log)
+
+
+def _extract(opts, url, cookies, log):
+    """YouTube 登录以后只给网页那条路，要先算一道 JS 验证才有视频地址。验证算不出来时（YouTube 改版了、手机系统的 JS 引擎缺函数、
+    电脑上的 Deno 没下载好）只剩封面图，报「Requested format is not available」。公开视频不登录也能看，
+    走的是不用算验证的另一条路：所以这时不带登录信息再试一次。还不行（会员视频、年龄限制）就报原来的错。
+
+    别的网站：保存的登录早就失效了，网站连公开的内容也不给看（X 说「Could not authenticate you」）。失败时问一下登录还认不认，
+    不认就不带登录再试一次；还不行就报这一次的错：说的才是这个链接本身的问题。"""
+    def run(o):
+        with probe_ydl(o, cookies) as ydl:
+            state['login'] = bool(_site_cookies(ydl, _YT_LOGIN))
+            had = bool(login_check.login_cookies(login_check.key_of(url), ydl.cookiejar))
+            # X 的个人主页、抖音首页……没有专门的解析器，通用的那个有时会在网页里随便抓到一个视频，看着像解析成功了。
+            # 不去解析，直接说复制错了（explain.wrong_page）
+            if explain.page_kind(url) and not any(ie.suitable(url) for key, ie in ydl._ies.items() if key != 'Generic'):
+                raise yt().DownloadError(f'Unsupported URL: {url}')
+            try:
+                return one_list(tidy_live(name_hls_audio(ydl, ydl.sanitize_info(ydl.extract_info(url, download=False))), ydl))
+            except Exception as e:
+                if had and not friendly_error(e, url)[0].startswith('网络连接失败'):
+                    state['dead'] = login_check.dead_login(url, ydl, had, str(e), log)
+                raise
+
+    state = {}
+    try:
+        return run(opts)
+    except Exception as e:
+        if state.get('login') and _NEEDS_JS_RE.match(url) and _NO_PICTURE_RE.search(str(e)):
+            if log:
+                log('warning', f'YouTube 带着登录信息解析不出视频（{str(e)[:160]}），不带登录再试一次')
+            try:
+                return run({**opts, _NO_LOGIN_KEY: _YT_LOGIN})
+            except Exception:  # noqa: BLE001
+                raise e from None
+        if not state.get('dead'):
+            raise
+        if log:
+            log('warning', f'保存的登录信息已经失效（{str(e)[:160]}），不带登录再试一次')
+    return run({**opts, _NO_LOGIN_KEY: state['dead']})
 
 
 # ---------------------------------------------------------------- 清晰度选项
@@ -505,7 +885,9 @@ class QualityOption:
     res: int = 0           # 短边像素，用于排序和「全部设为」
     size: int = 0          # 预估字节数
     streams: list = field(default_factory=list)   # [(format_id, 预估大小)]
-    convert: str = ''      # 下载后转换的音频格式：mp3 / flac
+    convert: str = ''      # 下载后转换成：mp3 / flac（音频）、gif（X 的动图）
+    limit: int = 0         # 存成 GIF 时压到多少字节以内，0 = 不压
+    pinned_codec: str = ''
 
 
 _STD_RES = (144, 240, 360, 480, 540, 576, 720, 1080, 1440, 2160, 4320)
@@ -515,8 +897,10 @@ _CODEC_LABEL = {'h264': 'H.264', 'h265': 'H.265', 'vp9': 'VP9', 'vp8': 'VP8', 'a
 _CODEC_RANK = {
     'compat': {'h264': 0, None: 0, 'vp9': 1, 'vp8': 2, 'h265': 2, 'av1': 3},
     'quality': {'av1': 0, 'vp9': 1, 'h265': 1, 'h264': 2, None: 2, 'vp8': 3},
-    'best': {},          # 画质优先：不看编码，同一清晰度选码率最高的
 }
+# 指定编码：这个清晰度有这种编码就选它，没有的按兼容优先的顺序选
+_CODEC_RANK.update({fam: {**_CODEC_RANK['compat'], fam: -1} for fam in ('h264', 'h265', 'av1', 'vp9')})
+CODEC_PREFS = ('best', *_CODEC_RANK)      # best 画质优先：不看编码，同一清晰度选码率最高的
 
 
 def codec_family(vcodec):
@@ -528,6 +912,16 @@ def codec_family(vcodec):
 
 
 _HINT_VCODEC = {'H.265': 'hvc1', 'H.264': 'avc1', 'AV1': 'av01', 'VP9': 'vp09'}
+
+
+def check_source(option, info):
+    if not option.pinned_codec:
+        return
+    fid = option.streams[0][0]
+    stream = next((f for f in info.get('formats') or [info] if f.get('format_id') == fid), None)
+    if not stream or codec_family(stream.get('vcodec')) != option.pinned_codec or short_side(stream) != option.res:
+        name = _CODEC_LABEL.get(option.pinned_codec, option.pinned_codec)
+        raise ValueError(f'视频源已不提供所选的 {name} 格式（ID {fid}），请重新解析后选择')
 
 
 def _apply_sniff_hint(info, extra):
@@ -565,6 +959,9 @@ def _size(f, duration=None):
     s = f.get('filesize') or f.get('filesize_approx')
     if not s and f.get('tbr') and duration:
         s = f['tbr'] * 1000 / 8 * duration
+    if not s and duration and _is_audio(f) and not _special_audio(f):
+        # HLS 里单独放的声音不写码率：按最常见的 128 kbps 估。不估的话选项里只算了画面（TED 标 30 MB，存下来 43 MB）
+        s = 16000 * duration
     return int(s or 0)
 
 
@@ -579,6 +976,12 @@ def _is_video(f):
 
 def _has_audio(f):
     return f.get('acodec') != 'none'
+
+
+def _is_audio(f):
+    """单独的一条声音。HLS 把声音单独放时（EXT-X-MEDIA:TYPE=AUDIO），播放列表里常常不写编码，yt-dlp 给的 acodec 是空的：
+    也要算，不然视频和声音分开的网站下下来没有声音"""
+    return f.get('vcodec') == 'none' and f.get('acodec') != 'none' and f.get('ext') not in ('mhtml', 'jpg', 'jpeg', 'png', 'webp')
 
 
 def _special_audio(f):
@@ -601,7 +1004,7 @@ def _audio_name(f, info=None):
     for prefix, name in (('mp4a', 'AAC'), ('aac', 'AAC'), ('opus', 'Opus'), ('vorbis', 'Vorbis'), ('mp3', 'MP3')):
         if a.startswith(prefix):
             return name
-    return (f.get('ext') or '音频').upper()
+    return (f.get('ext') or '音频').upper() if a else '原始音轨'
 
 
 def _rate(f):
@@ -626,7 +1029,26 @@ def _proto_rank(f):
     return 3
 
 
-HDR_ONLY_MSG = '这个视频只有 HDR / 杜比视界版本：打开输入框下方的「HDR」开关（或 设置 → 下载 里的「解析 HDR / 杜比视界版本」）后可以下载'
+def _fair_rate(f, duration=None):
+    """同一清晰度的几种格式比码率用：列表里没写码率的按文件大小算；HLS / DASH 写的码率带着余量（HLS 的还含音频），
+    同一个版本会比直链的高一点，打九折再比。不知道时是 0。"""
+    rate = f.get('tbr') or f.get('vbr') or 0
+    if not rate and duration and f.get('filesize'):
+        rate = f['filesize'] * 8 / duration / 1000
+    return rate * (0.9 if _proto_rank(f) else 1)
+
+
+def pick_format(formats, codec_pref, duration=None):
+    """同一个清晰度有几种格式时选哪个"""
+    if codec_pref == 'best' and all(_fair_rate(f, duration) for f in formats):
+        # 画质优先只看码率：不看编码，也不看协议（YouTube 的「高码率版」只有 HLS，先看协议会被普通版盖掉）
+        return max(formats, key=lambda f: (_fair_rate(f, duration), -_proto_rank(f)))
+    rank = {} if codec_pref == 'best' else _CODEC_RANK.get(codec_pref, _CODEC_RANK['compat'])
+    return min(formats, key=lambda f: (rank.get(codec_family(f.get('vcodec')), 3), _proto_rank(f),
+                                       -(f.get('tbr') or 0), -_size(f, duration)))
+
+
+HDR_ONLY_MSG = '这个视频只有 HDR / 杜比视界版本：打开输入框下方的「HDR」开关（或 设置 → 下载 里的「显示 HDR / 杜比视界版本」）后可以下载'
 
 
 def hdr_only(info):
@@ -654,6 +1076,18 @@ def gallery_summary(info):
     return f'{len(imgs)} 张图片' + (f' · {lives} 段实况' if lives else '')
 
 
+def short_summary(info, options, length=''):
+    """卡片 / 解析记录上的一句话：「12:34 · 最高 1080P」「17 张图片」「GIF 动图」。length：时长文字"""
+    if is_gallery(info):
+        return gallery_summary(info)
+    if (info or {}).get('vd_gif'):
+        return 'GIF 动图'
+    best = next((o.tag for o in options if o.kind == 'video'), '')
+    if (info or {}).get('is_live'):
+        length = '正在直播'
+    return ' · '.join(x for x in (length, f'最高 {best}' if best else '') if x)
+
+
 def gallery_options(info, codec_pref='compat', merge_audio=None, hdr=True):
     """图文帖的选项：有实况图时「图片 + 实况视频」排第一（帖子里的东西全要），再是「只要图片」；
     背景音乐是普通的音频格式，照常列在后面。"""
@@ -679,14 +1113,33 @@ def gallery_options(info, codec_pref='compat', merge_audio=None, hdr=True):
     return opts
 
 
-def build_options(info, codec_pref='compat', merge_audio=None, hdr=True):
+GIF_LIMIT = 1_000_000      # QQ、微信里太大的 GIF 别人看到的只是静图：默认压到 1 MB 以内
+
+
+def gif_options(info):
+    """X 的动图：X 在上传时就把 GIF 转成了 MP4（原来的 GIF 没有留），下载后再转回 GIF，想要 MP4 的也能直接存"""
+    f = (info.get('formats') or [info])[0]
+    fid, size, res = f.get('format_id') or 'best', _size(f, info.get('duration')), short_side(f)
+    dim = f'{f["width"]}×{f["height"]}' if f.get('width') and f.get('height') else ''
+    streams = [(fid, size)]
+    return [
+        QualityOption(label='GIF 动图 · 压到 1 MB 以内（QQ、微信里能动）', tag='GIF', format=fid, kind='image', res=res,
+                      streams=streams, convert='gif', limit=GIF_LIMIT),
+        QualityOption(label=' · '.join(x for x in ('GIF 动图', '原尺寸', dim) if x) + '（更清楚，文件大一些）', tag='GIF原尺寸',
+                      format=fid, kind='image', res=res, streams=streams, convert='gif'),
+        QualityOption(label=' · '.join(x for x in ('MP4 视频', dim, fmt_size(size) if size else '大小未知') if x), tag='动图',
+                      format=fid, kind='video', res=res, size=size, streams=streams)]
+
+
+def build_options(info, codec_pref='compat', merge_audio=None, hdr=True, *, native=False):
     """merge_audio：限制哪些音轨可以和视频合并（手机版：MP4 只能配 AAC）；所有音轨仍会列在「仅音频」里。
     hdr=False：不列 HDR / 杜比视界版本（设置里关掉「解析 HDR 版本」）。"""
     if info.get('vd_gallery'):
         return gallery_options(info, codec_pref, merge_audio, hdr)
+    if info.get('vd_gif'):
+        return gif_options(info)
     formats = info.get('formats') or ([info] if info.get('url') else [])
     duration = info.get('duration')
-    rank = _CODEC_RANK.get(codec_pref, _CODEC_RANK['compat'])
 
     images = [f for f in formats if f.get('vcodec') == 'none' and f.get('acodec') == 'none'
               and f.get('ext') in ('jpg', 'jpeg', 'png', 'webp')]
@@ -695,7 +1148,7 @@ def build_options(info, codec_pref='compat', merge_audio=None, hdr=True):
         return [QualityOption(label=f'图片 · {f["ext"].upper()}', tag='图片', format=f.get('format_id') or 'best',
                               kind='image', streams=[(f.get('format_id'), 0)])]
 
-    audios = [f for f in formats if f.get('vcodec') == 'none' and f.get('acodec') not in (None, 'none')]
+    audios = [f for f in formats if _is_audio(f)]
     # 无损 / 杜比音轨只作为单独的音频选项，合并视频时用兼容性好的 AAC/Opus
     special_audios = [f for f in audios if _special_audio(f)]
     merge_audios = [f for f in audios if not _special_audio(f)] or audios
@@ -704,10 +1157,12 @@ def build_options(info, codec_pref='compat', merge_audio=None, hdr=True):
 
     def audio_key(f):
         is_aac = (f.get('acodec') or '').startswith('mp4a') or f.get('ext') == 'm4a'
+        rate = f.get('abr') or f.get('tbr') or 0
         return (-(f.get('language_preference') or 0) if (f.get('language_preference') or 0) > -1 else 99,
                 'drc' in (f.get('format_id') or ''),
-                0 if (is_aac or codec_pref != 'compat') else 1,
-                -(f.get('abr') or f.get('tbr') or 0))
+                0 if (is_aac or codec_pref in ('quality', 'best')) else 1,
+                -rate,
+                0 if rate else -formats.index(f))           # 没写码率的（HLS 里单独放的声音）：yt-dlp 把好的排在后面
     best_audio = min(merge_audios, key=audio_key) if merge_audios else None
 
     # B站的清晰度是官方档位（1080P 高码率 / 1080P 60帧 / 4K / HDR / 杜比视界…），同分辨率也要分开列
@@ -725,15 +1180,25 @@ def build_options(info, codec_pref='compat', merge_audio=None, hdr=True):
         dr = (f.get('dynamic_range') or 'SDR').upper()
         if not hdr and dr != 'SDR':
             continue
-        key = (f.get('quality') or 0, 0, '') if tiered else (res, fps_tag, '' if dr == 'SDR' else dr)
-        fam = codec_family(f.get('vcodec'))
-        score = (rank.get(fam, 3), _proto_rank(f), -(f.get('tbr') or 0), -_size(f, duration))
-        if key not in groups or score < groups[key][0]:
-            groups[key] = (score, f)
+        # 抖音的「原画」是作者上传的原始文件，常常比同分辨率的网页版大十倍：单独列一行，两种都能选
+        note = '原画' if f.get('format_note') == '原画' else ''
+        level = fps_tag
+        if not res and isinstance(f.get('quality'), int) and f.get('format_note'):
+            # 只给档位名、不给分辨率的（B站直播：超清 / 蓝光 / 原画…）：一个档位一行，从高到低
+            note, level = f['format_note'], f['quality']
+        key = (f.get('quality') or 0, 0, '', '') if tiered else (res, level, '' if dr == 'SDR' else dr, note)
+        groups.setdefault(key, []).append(f)
+    tiers = groups
+    groups = {k: pick_format(fs, codec_pref, duration) for k, fs in tiers.items()}
+    if native:
+        # Keep upstream's auto choice and ordering intact. Expose each actual source stream,
+        # including different bitrates of the same family, under its original tier.
+        groups = {(*key, str(f['format_id'])): f for key, choices in tiers.items() for f in choices
+                  if codec_family(f.get('vcodec')) and f.get('format_id') and not f.get('has_drm')}
 
     options = []
-    for (_, fps_tag, dr), (_, f) in sorted(groups.items(), key=lambda kv: (kv[0][0], kv[0][1], bool(kv[0][2])),
-                                           reverse=True):
+    for (_, fps_tag, dr, _note, *_), f in sorted(
+            groups.items(), key=lambda kv: (kv[0][0], kv[0][1], bool(kv[0][2]), kv[0][3]), reverse=True):
         fam = codec_family(f.get('vcodec'))
         res = short_side(f)
         note = f.get('format_note') if f.get('format_note') in ('原画',) else ''
@@ -745,7 +1210,7 @@ def build_options(info, codec_pref='compat', merge_audio=None, hdr=True):
             '带水印版' if 'watermark' in note_raw.lower() else (note_raw or fid_txt))
         if dr:
             res_txt += ' HDR' if dr == 'HDR10' else f' {dr}'      # HDR10 / HLG / DV（杜比视界）
-        tag = f'原画 {res_txt}' if note else res_txt
+        tag = f'原画 {res_txt}' if note and note != res_txt else res_txt
         if tiered:
             # B站的档位名：「杜比视界」「HDR 真彩」看不出分辨率，补上；高帧率也标出来（如「4K 超高清 120帧」）
             tag = f['format']
@@ -771,17 +1236,27 @@ def build_options(info, codec_pref='compat', merge_audio=None, hdr=True):
             parts.append(_CODEC_LABEL.get(fam, fam))
         if rate:
             parts.append(fmt_rate(rate))
-        parts.append(fmt_size(total) if total else '大小未知')
+        if total or not info.get('is_live'):
+            parts.append(fmt_size(total) if total else '大小未知')
         if not _has_audio(f) and not best_audio:
             parts.append('无音轨')
+        if native:
+            parts.append(f'ID {fid}')
+            tag += '-' + _CODEC_LABEL.get(fam, fam) + '-' + re.sub(r'[^a-zA-Z0-9_.-]', '_', str(fid))
         options.append(QualityOption(label=' · '.join(parts), tag=tag.replace(' ', ''), format=selector,
-                                     kind='video', res=res, size=total, streams=streams))
+                                     kind='video', res=res, size=total, streams=streams,
+                                     pinned_codec=fam if native else ''))
+    if native:
+        return options
 
     # 仅音频：每条音轨都列出来（编码 · 码率 · 大小），无损 / 杜比放最前；同编码同码率的只留一个
     def audio_label(a, sz, ext=None):
         rate = fmt_rate(a.get('abr') or a.get('tbr'))
         ext = a.get('ext', '').upper() if ext is None else ext
-        return ' · '.join(x for x in ('仅音频', _audio_name(a, info), rate, ext, fmt_size(sz)) if x)
+        guess = '' if any(a.get(k) for k in ('filesize', 'filesize_approx', 'tbr')) else '约 '        # 见 _size
+        size = guess + fmt_size(sz) if sz else '' if info.get('is_live') else '大小未知'
+        name = _audio_name(a, info)
+        return ' · '.join(x for x in ('仅音频', name, rate, ext if ext != name else '', size) if x)      # 网页里的 .mp3：编码和格式是同一个词
 
     for a in sorted(special_audios, key=lambda f: -(f.get('tbr') or 0)):
         sz = _size(a, duration)
@@ -806,7 +1281,7 @@ def build_options(info, codec_pref='compat', merge_audio=None, hdr=True):
         options.append(QualityOption(label=audio_label(a, sz), tag=tag, format=a['format_id'], kind='audio', size=sz,
                                      streams=[(a['format_id'], sz)]))
     if formats:
-        src = best_audio or (min(groups.values(), key=lambda g: _size(g[1], duration))[1] if groups else None)
+        src = best_audio or (min(groups.values(), key=lambda f: _size(f, duration)) if groups else None)
         if src is not None:
             sz = _size(src, duration)
             options.append(QualityOption(label='仅音频 · 转为 MP3', tag='MP3', format=src.get('format_id') or 'best',
@@ -819,35 +1294,65 @@ def build_options(info, codec_pref='compat', merge_audio=None, hdr=True):
 
 # ---------------------------------------------------------------- 字幕
 
-SUB_ZH = ('zh-Hans', 'zh-CN', 'zh', 'zh-SG', 'ai-zh', 'zh-Hant', 'zh-TW', 'zh-HK')
-SUB_NAMES = {'zh-Hans': '简中', 'zh-CN': '简中', 'zh': '中文', 'zh-SG': '简中', 'ai-zh': 'AI中文', 'zh-Hant': '繁中',
-             'zh-TW': '繁中', 'zh-HK': '繁中', 'en': '英文', 'ja': '日文', 'ko': '韩文', 'fr': '法文', 'de': '德文',
-             'es': '西文', 'ru': '俄文'}
+# 语言代码各网站写法不一样（zh-CN / zh-cn / zh_CN，TED 全是小写）：一律按小写、用「-」连接来认
+SUB_ZH = ('zh-hans', 'zh-cn', 'zh-hans-cn', 'cmn-hans', 'chs', 'zh', 'zh-sg', 'zho', 'chi', 'cmn', 'ai-zh',
+          'zh-hant', 'zh-tw', 'zh-hk', 'zh-hant-tw', 'zh-hant-hk', 'cmn-hant', 'cht')
+SUB_NAMES = {'zh-hans': '简中', 'zh-cn': '简中', 'zh-hans-cn': '简中', 'cmn-hans': '简中', 'chs': '简中', 'zh': '中文', 'zh-sg': '简中',
+             'zho': '中文', 'chi': '中文', 'cmn': '中文', 'ai-zh': 'AI中文', 'zh-hant': '繁中', 'zh-tw': '繁中', 'zh-hk': '繁中',
+             'zh-hant-tw': '繁中', 'zh-hant-hk': '繁中', 'cmn-hant': '繁中', 'cht': '繁中',
+             'en': '英文', 'ja': '日文', 'ko': '韩文', 'fr': '法文', 'de': '德文', 'es': '西文', 'ru': '俄文', 'pt': '葡文', 'it': '意文',
+             'ar': '阿拉伯文', 'th': '泰文', 'vi': '越南文', 'id': '印尼文', 'ms': '马来文', 'tr': '土耳其文', 'hi': '印地文',
+             'pl': '波兰文', 'nl': '荷兰文', 'uk': '乌克兰文'}
+_ALL_SUBS = 20              # 「全部」最多下几种（TED 一个视频有 60 多种）
+
+
+def _lang_key(lang):
+    return lang.lower().replace('_', '-')
+
+
+def _zh_sub(langs):
+    """这些语言里最合适的中文（简体优先），没有返回 None"""
+    by_key = {_lang_key(k): k for k in langs}
+    return next((by_key[z] for z in SUB_ZH if z in by_key), None)
 
 
 def sub_name(lang, auto=False):
-    base = lang[:-5] if lang.endswith('-orig') else lang
-    name = SUB_NAMES.get(base) or SUB_NAMES.get(base.split('-')[0]) or base
+    base = _lang_key(lang[:-5] if lang.endswith('-orig') else lang)
+    name = SUB_NAMES.get(base) or SUB_NAMES.get(base.split('-')[0]) or lang
     return name + ('(自动)' if auto else '')
+
+
+def _orig_lang(info):
+    """视频原来说的是什么语言（en、ja…），不知道返回空的。有的网站只写在声音那条格式上，选中的格式不是它时 info 里就没有"""
+    lang = info.get('language')
+    if not lang:
+        marked = [f for f in info.get('formats') or [] if f.get('language')]
+        top = max((f.get('language_preference') or -1 for f in marked), default=-1)
+        langs = {_lang_key(f['language']).split('-')[0] for f in marked if (f.get('language_preference') or -1) == top}
+        lang = langs.pop() if len(langs) == 1 else ''           # 好几种语言的配音、没说哪个是原声：不猜
+    return _lang_key(lang).split('-')[0]
 
 
 def pick_subtitles(info, mode='zh_orig'):
     """按设置挑选要下载的字幕：返回 (人工字幕语言, 自动/机翻字幕语言)。"""
     subs = {k: v for k, v in (info.get('subtitles') or {}).items() if k not in ('danmaku', 'live_chat')}
     auto = info.get('automatic_captions') or {}
-    if mode == 'all':
-        return list(subs)[:20], []
+    zh = _zh_sub(subs)
+    orig = _orig_lang(info)
+    if mode == 'all':           # 太多的时候先保证有中文和原语言
+        first = [zh, next((x for x in subs if _lang_key(x).split('-')[0] == orig), None),
+                 next((x for x in subs if _lang_key(x).split('-')[0] == 'en'), None)]
+        return list(dict.fromkeys([x for x in first if x] + list(subs)))[:_ALL_SUBS], []
     human, autos = [], []
-    zh = next((lang for lang in SUB_ZH if lang in subs), None)
     if zh:
         human.append(zh)
     else:
         a = next((lang for lang in ('zh-Hans', 'zh-CN', 'zh-Hant') if lang in auto), None)
         if a:
             autos.append(a)
-    orig = (info.get('language') or '').split('-')[0]
     if (mode == 'zh_orig' or not (human or autos)) and orig and orig != 'zh':
-        o = next((lang for lang in subs if lang.split('-')[0] == orig), None)
+        o = next((lang for lang in subs if _lang_key(lang) == orig), None) \
+            or next((lang for lang in subs if _lang_key(lang).split('-')[0] == orig), None)
         if o:
             human.append(o)
         else:
@@ -857,6 +1362,78 @@ def pick_subtitles(info, mode='zh_orig'):
     if not (human or autos) and subs:
         human.append(next(iter(subs)))
     return human, autos
+
+
+_CUE_RE = re.compile(r'((?:\d+:)?\d{2}:\d{2}[.,]\d{3})[ \t]+-->[ \t]+((?:\d+:)?\d{2}:\d{2}[.,]\d{3})[^\n]*\n(.*?)(?=\n\s*\n|\Z)', re.S)
+
+
+def _hls_srt(playlist, fetch, offset):
+    """一段一段的 HLS 字幕拼成 SRT。offset：每个断点后面的字幕时间要不要加上断点的位置。
+    不是这种情况（没有断点、自己写了时间对照）返回 None，交给 yt-dlp"""
+    if '#EXT-X-DISCONTINUITY' not in playlist.replace('#EXT-X-DISCONTINUITY-SEQUENCE', '') or '#EXT-X-STREAM-INF' in playlist:
+        return None
+    t = base = dur = 0.0
+    segs = []                           # (地址, 这一段的时间从哪算起)
+    for line in playlist.splitlines():
+        line = line.strip()
+        if line.startswith('#EXTINF:'):
+            dur = float(re.match(r'#EXTINF:\s*([\d.]+)', line).group(1))
+        elif line == '#EXT-X-DISCONTINUITY':
+            base = t
+        elif line.startswith('#EXT-X-KEY') and 'METHOD=NONE' not in line:
+            return None
+        elif line and not line.startswith('#'):
+            segs.append((line, base))
+            t += dur
+
+    def sec(x):
+        h, m, s = ('0:' + x if x.count(':') == 1 else x).replace(',', '.').split(':')
+        return int(h) * 3600 + int(m) * 60 + float(s)
+
+    def stamp(x):
+        ms = round(x * 1000)
+        return f'{ms // 3600000:02d}:{ms // 60000 % 60:02d}:{ms // 1000 % 60:02d},{ms % 1000:03d}'
+
+    with ThreadPoolExecutor(6) as pool:
+        texts = list(pool.map(lambda s: fetch(s[0]), segs))
+    if any('X-TIMESTAMP-MAP' in x for x in texts):
+        return None
+    cues = {}                           # 跨两段的字幕两段里都有，只留一条
+    for text, (_, base) in zip(texts, segs):
+        for a, b, body in _CUE_RE.findall(text.replace('\r\n', '\n').replace('\r', '\n')):
+            body = html.unescape(re.sub(r'</?(?!/?[ibu]>)[^>\n]*>', '', body)).replace('\xa0', ' ').strip()
+            a, b = sec(a), sec(b)
+            if body and b - a > 0.01:
+                cues[(a + (base if offset else 0), b + (base if offset else 0), body)] = None
+    return ''.join(f'{i}\n{stamp(a)} --> {stamp(b)}\n{body}\n\n' for i, (a, b, body) in enumerate(sorted(cues), 1)) or None
+
+
+def fix_hls_subs(ydl, info, langs, option):
+    """片头和正片分开做、拼在一起放的网站（TED 全站都是）：正片的字幕从正片开头算时间，yt-dlp 照原样拼起来，
+    结果片头多长、字幕就早多久，第一句还会和占位的空字幕粘在一起。这种字幕自己拼好，换成现成的内容。
+    TED 的 MP4 直链没有片头：下的是直链时不往后挪。返回 info（要改时是新的一份）"""
+    from yt_dlp.networking import Request
+    subs = info.get('subtitles') or {}
+    fmt = next((f for f in info.get('formats') or [] if option.streams and f.get('format_id') == option.streams[0][0]), {})
+    hls = (fmt.get('protocol') or '').startswith('m3u8')
+    fixed = {}
+    for lang in langs:
+        e = (subs.get(lang) or [{}])[-1]
+        if not (e.get('protocol') or '').startswith('m3u8') or e.get('ext') != 'vtt' or any(x.get('ext') == 'srt' for x in subs[lang]):
+            continue
+        try:
+            def fetch(url):
+                return ydl.urlopen(Request(url, headers=e.get('http_headers') or {})).read().decode('utf-8-sig', 'replace')
+            text = _hls_srt(fetch(e['url']), lambda u, e=e, fetch=fetch: fetch(urllib.parse.urljoin(e['url'], u)), hls)
+        except Exception as ex:  # noqa: BLE001 - 拼不成就还是交给 yt-dlp
+            ydl.write_debug(f'字幕 {lang} 没拼成：{ex}')
+            continue
+        if text:
+            fixed[lang] = [{'ext': 'srt', 'data': text}]
+    return {**info, 'subtitles': {**subs, **fixed}} if fixed else info
+
+
+BURNED_MARK = ' [弹幕版]'          # 弹幕版的文件名最后加的
 
 
 def has_danmaku(info):
@@ -878,6 +1455,14 @@ class ParsedVideo:
     collection: dict = None    # 所属的合集/分P/播放列表（见 collection.py）
 
 
+def needs_queue(url):
+    """这个链接要单独排队慢慢解析（抖音，见 extractors.needs_queue）。解析内核还没加载时不为了这个去加载它。"""
+    if 'douyin.com' not in url:
+        return False
+    ex = sys.modules.get(f'{__package__}.extractors')
+    return ex is None or ex.needs_queue(url)
+
+
 class Parser:
     """在线程池里解析链接；播放列表会展开成多个视频。"""
 
@@ -885,14 +1470,38 @@ class Parser:
         self.get_settings = get_settings
         self.log = log
         self.pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix='parse')
+        self.slow = ThreadPoolExecutor(max_workers=2, thread_name_prefix='parse-slow')
 
-    def submit(self, url, on_result, on_error, on_expand=None, probe=True, on_status=None, extra=None):
+    def submit(self, url, on_result, on_error, on_expand=None, probe=True, on_status=None, extra=None, wanted=None):
         """on_status(url, 文字)：解析前要等一会儿的准备工作（如第一次解析 YouTube 时下载组件）显示在卡片上。
+        wanted()：轮到它时还要不要（卡片可能已经被移除了）。on_error(链接, explain.Why, 原始报错)。
         extra：网页嗅探到的资源地址，解析 / 下载时要带上浏览器里那个页面的东西：
                {'headers': 请求头, 'cookies': [Cookie], 'title': 页面标题, 'page': 页面地址, 'id': 稳定的 ID}"""
-        return self.pool.submit(self._run, url, on_result, on_error, on_expand, probe, on_status, extra)
+        slow = needs_queue(url)
+        if slow and on_status:
+            on_status(url, '排队中（抖音不能解析得太快）')
 
-    def _run(self, url, on_result, on_error, on_expand, probe=True, on_status=None, extra=None):
+        def fail(url, msg, raw):
+            msg = parse_message(msg, raw)
+            try:
+                why = explain.explain(url, msg, raw, self.get_settings(), login_saved, self.log)
+            except Exception as e:  # noqa: BLE001 - 说明没拼出来：至少把报错告诉用户，不能让卡片一直停在「正在解析」
+                self.log('warning', f'整理失败原因时出错：{e!r}')
+                why = explain.Why(msg)
+            on_error(url, why, raw)
+
+        def run():
+            if wanted and not wanted():
+                return
+            if slow and on_status:
+                on_status(url, '')
+            try:
+                self._run(url, on_result, fail, on_expand, probe, on_status, extra, wanted)
+            except Exception as e:  # noqa: BLE001 - 没料到的错误也要告诉用户，不能让卡片一直停在「正在解析」
+                fail(url, *friendly_error(e, url))
+        return (self.slow if slow else self.pool).submit(run)
+
+    def _run(self, url, on_result, on_error, on_expand, probe=True, on_status=None, extra=None, wanted=None):
         settings = self.get_settings()
         logger = _Logger(self.log)
         extra = extra or {}
@@ -903,31 +1512,46 @@ class Parser:
         opts = base_options(settings, logger)
         opts['extract_flat'] = 'in_playlist'
         opts['writesubtitles'] = True      # 只取字幕/弹幕列表，不会下载
+        if _NEEDS_JS_RE.match(url) and not extra:
+            # 这里只要完整清单。默认占位选流有时会试下载一段未选中的 YouTube HLS；
+            # 优先让 yt-dlp 用 HTTPS 直链作占位，没直链时仍走常规选择和可用性检查。
+            opts['format'] = 'bv[protocol=https]+ba[protocol=https]/b[protocol=https]/bv*+ba/b'
         if extra.get('headers'):
             # 防盗链的网站要看 Referer / Origin：这些请求头会被 yt-dlp 记进每个格式里，下载时也带着
             opts['http_headers'] = dict(extra['headers'])
         refreshed = False
+
+        def again(text):
+            """YouTube 拦了一下，要再试了：卡片上说一声。在内置浏览器里登录过的，先重新读一次 Cookie（旧的可能已经被换掉了）"""
+            nonlocal refreshed
+            if wanted and not wanted():
+                return False
+            if on_status:
+                on_status(url, text)
+            if not refreshed and site_logged_in(url):
+                refreshed = True
+                site_cookies_fresh(url, self.log, force=True)
+            return True
         for attempt in (1, 2, 3):
             try:
-                with new_ydl(dict(opts), extra.get('cookies') or ()) as ydl:
-                    info = ydl.sanitize_info(ydl.extract_info(url, download=False))
+                info = extract(opts, url, extra.get('cookies') or (), self.log, again)
                 break
             except Exception as e:  # noqa: BLE001 - 任何异常都要回到界面
-                msg, raw = friendly_error(e)
-                # 网络偶发超时/断连时自动再试一次
-                if attempt == 1 and msg.startswith('网络连接失败'):
+                if wanted and not wanted():
+                    return
+                msg, raw = friendly_error(e, url)
+                # 网络偶发超时 / 断连、服务器一时出错：自动再试一次
+                if attempt == 1 and worth_retry(msg, raw):
                     self.log('warning', f'解析 {url} 网络错误，重试中：{raw[:120]}')
                     time.sleep(1.5)
                     continue
-                # 报「需要登录」而这个网站登录过：从内置浏览器重新读一次 Cookie 再试；还不行就是登录过期了
-                if needs_login(raw) and site_logged_in(url):
-                    if not refreshed:
-                        refreshed = True
-                        self.log('info', f'解析 {url} 提示需要登录，从内置浏览器刷新登录信息后重试')
-                        if site_cookies_fresh(url, self.log, force=True):
-                            continue
-                    msg = f'{LOGIN_EXPIRED}：请重新登录这个网站（点「重新登录」，或 设置 → 网络与登录）'
-                on_error(url, parse_message(msg, raw), raw)
+                # 报「需要登录」而这个网站登录过：从内置浏览器重新读一次 Cookie 再试；还不行就去问网站登录还有没有效（explain.py）
+                if (needs_login(raw) or msg == X_SENSITIVE) and not refreshed and site_logged_in(url):
+                    refreshed = True
+                    self.log('info', f'解析 {url} 提示需要登录，从内置浏览器刷新登录信息后重试')
+                    if site_cookies_fresh(url, self.log, force=True):
+                        continue
+                on_error(url, msg, raw)
                 return
         if info.get('_type') == 'playlist':
             entries = [e for e in (info.get('entries') or []) if e]
@@ -941,7 +1565,7 @@ class Parser:
                     on_result(url, self._make(url, yt().YoutubeDL.sanitize_info(e, True), settings))
                 elif e.get('url'):
                     refs.append(e)
-            col = collection.from_playlist({'title': info.get('title'), 'entries': refs}) if refs else None
+            col = collection.from_playlist(dict(info, entries=refs)) if refs else None
             if col:
                 col['platform'] = platform_name(info)
             if col and on_expand:
@@ -953,6 +1577,8 @@ class Parser:
             # 直接给地址解析出来的标题是文件名（index、master…），ID 也容易撞：换成页面标题和按地址算的稳定 ID
             info = dict(info, **{k: v for k, v in (('title', extra.get('title')), ('id', extra.get('id')),
                                                  ('webpage_url', extra.get('page'))) if v})
+            if info.get('is_live'):
+                info['vd_title'] = info['title']
             _apply_sniff_hint(info, extra)
         video = self._make(url, yt().YoutubeDL.sanitize_info(info, True), settings, logger.locked_formats)
         if not settings.show_hdr and not any(o.kind == 'video' for o in video.options) and hdr_only(video.info):
@@ -991,7 +1617,7 @@ class Parser:
     def _flat(url, settings):
         opts = {**base_options(settings, _Logger()), 'extract_flat': True, 'noplaylist': False,
                 'playlistend': collection.MAX_ENTRIES}
-        with new_ydl(opts) as ydl:
+        with probe_ydl(opts) as ydl:
             return ydl.extract_info(url, download=False)
 
     @staticmethod
@@ -1015,6 +1641,10 @@ STATUS_TEXT = {QUEUED: '等待中', RUNNING: '下载中', MERGING: '处理中', 
                EXISTS: '已存在', FAILED: '失败', CANCELED: '已取消'}
 
 
+def _now_name():
+    return time.strftime('%Y-%m-%d %H_%M_%S')
+
+
 class DownloadTask:
     _next_id = 1
 
@@ -1034,31 +1664,59 @@ class DownloadTask:
         self.error = ''
         self.error_raw = ''
         self.stage = ''
-        self._stop = None          # None / 'pause' / 'cancel'
+        self._stop = None          # None / 'pause' / 'cancel' / 'finish'（录直播时点了「结束录制」，录到的要存好）
         self._stream_progress = {}
         self._expected_name = ''
+        self._owned_partials = {}
         self.save_cover = save_cover and bool(video.info.get('thumbnail'))
+        self.pick = None           # 图文：只下其中几张（第几张，从 1 起，排好序的元组）；None = 全部
         self.overwrite = False     # 用户确认「重新下载」时覆盖已有文件
         self.save_subs = True
         self.save_danmaku = True
         self.danmaku_area = None
+        self.burn_danmaku = None
+        self.danmaku_fps = None
+        self.burn_device, self.burn_encoder = 'local', 'auto'
+        self.burn_codec = 'h264'
+        self.burn_pending = None
+        self.keep_original = None
+        self.original_ready = False
+        self.sidecars = []
+        self.gallery_marks = {}
         self.extras = []
+        self.subs_embedded = False  # 字幕已经放进视频文件里了
         self.burned_path = ''
         self.danmaku_xml = ''
         self.section = None        # (开始秒, 结束秒)：只下载这一段
         self.precise = False       # 精确剪切（切点附近重新编码）
+        self.retry = ''            # 一直没收到数据、正在重试时的说明（「服务器没响应，正在重试（3/10）」）
+        self.hint = ''             # 第一次下到弹幕版（burned）、字幕（subs）：界面在任务下面说明一下（gui.TaskHint）
+        self.note = ''             # 下完后要告诉用户的话（「服务器上缺了 2 片视频（约 4 秒），已跳过」）
+        self._frag = fragfix.FragState()       # 分片下载（HLS / DASH）里哪几片下不下来、跳过了哪几片
+        self._last_data = 0.0      # 上次收到数据的时间
+        self.recorded = 0.0        # 直播：录了多少秒
+        self.ended = False         # 直播：用户点了「结束录制」（不是对方下播、断网）
+        self.began = ''            # 直播：什么时候开始录的（写进文件名）
+        self._covers = None        # 开始下之前就有的同名图片：取消时只删这次新存的封面
+
+    @property
+    def live(self):
+        """正在直播的：没有总大小，一直录到点「结束录制」或者下播；不能暂停了再接着录"""
+        return bool(self.video.info.get('is_live'))
 
     @property
     def tag(self):
-        """清晰度标签；片段任务带上起止时间（写进文件名、历史记录）。"""
+        """清晰度标签；片段任务带上起止时间（写进文件名、历史记录）。精确剪切的也写明：同一段已经有快速剪的，
+        再下一份精确的是另一个文件，名字一样的话会被当成「已存在」，同时下还会互相覆盖"""
+        label = self.option.tag
+        if self.save_danmaku and self.burn_danmaku is not None and self.danmaku_area:
+            style = ('烧录' + (str(self.danmaku_fps) if self.danmaku_fps else '原帧率')) if self.burn_danmaku else '外挂'
+            if self.burn_danmaku:
+                style += ' ' + CODECS[self.burn_codec]
+            label += f'] [{style} {self.danmaku_area}%'
         if not self.section:
-            return self.option.tag
-        def t(sec):
-            sec = int(sec)
-            h, rem = divmod(sec, 3600)
-            m, s = divmod(rem, 60)
-            return f'{h}h{m:02d}m{s:02d}s' if h else f'{m}m{s:02d}s'
-        return f'{self.option.tag}] [片段 {t(self.section[0])}-{t(self.section[1])}'
+            return label
+        return f'{label}] [片段 {clip.label(self.section)}' + (' 精确' if self.precise else '')
 
     @property
     def active(self):
@@ -1074,6 +1732,8 @@ class DownloadTask:
         return size
 
 
+LIVE_CUT = '直播断开了（对方下播，或者网络断了），录到的已经存好'
+LIVE_REFUSED = '刚录了几秒服务器就断开了：可能正好下播，也可能这个网站不让别的软件录（虎牙、斗鱼就是这样）'
 _EMBED_EXTS = {'mp4', 'm4a', 'm4v', 'mov', 'mp3', 'mkv', 'mka', 'ogg', 'opus', 'flac'}
 
 # 重新解析后要沿用原来的：这些决定了文件名（标题、作者、ID）和它是哪个视频（下载记录、分区）。
@@ -1102,7 +1762,7 @@ def _final_ext(task):
     """下载完成后文件的扩展名（用来判断能不能嵌入封面）。"""
     if task.option.convert:
         return task.option.convert
-    if '+' in task.option.format:
+    if '+' in task.option.format or task.live:
         return 'mp4'
     fmt = next((f for f in task.video.info.get('formats') or [] if f.get('format_id') == task.option.format),
                task.video.info)
@@ -1113,30 +1773,59 @@ class _Stopped(Exception):
     """图文下载中途被暂停 / 取消"""
 
 
-def gallery_files(info, with_live=True):
-    """图文要下载的文件：[(第几张, [地址, 备用地址…], 请求头, 扩展名, 是不是实况视频)]"""
+def gallery_items(info):
+    """图文的每张图（选图片的网格用）：[{'i': 第几张（从 1 起）, 'thumb': 小图地址, 'url': 原图, 'headers': 请求头,
+    'live': 有没有实况视频, 'width', 'height'}]"""
     out = []
     for i, img in enumerate((info or {}).get('vd_gallery') or [], 1):
+        out.append({'i': i, 'thumb': img.get('thumb') or img['url'], 'url': img['url'],
+                    'headers': img.get('http_headers') or info.get('http_headers') or {},
+                    'live': bool((img.get('live') or {}).get('url')),
+                    'width': img.get('width') or 0, 'height': img.get('height') or 0})
+    return out
+
+
+def picked_label(label, info, pick):
+    """图文只选了几张时，清晰度框里跟着写「所选 2 张图片」（原来是「全部 17 张图片」），实况视频也只数选中的。
+    手机版是 MainViewModel.kt 的 pickedLabel，改这里要一起改。"""
+    if not pick:
+        return label
+    lives = sum(1 for it in gallery_items(info) if it['live'] and it['i'] in pick)
+    label = re.sub(r'^全部 \d+ 张图片', f'所选 {len(pick)} 张图片', label)
+    return re.sub(r' \+ \d+ 段实况视频', f' + {lives} 段实况视频' if lives else '（都没有实况视频）', label)
+
+
+def gallery_files(info, with_live=True, pick=None, codec_pref='compat'):
+    """图文要下载的文件：[(第几张, [地址, 备用地址…], 请求头, 扩展名, 是不是实况视频)]。
+    pick：只要这几张（第几张，从 1 起）；None = 全部。codec_pref：实况有 H.264 版本时，看重兼容就用它，否则用原片"""
+    out = []
+    pick = set(pick) if pick else None
+    for i, img in enumerate((info or {}).get('vd_gallery') or [], 1):
+        if pick is not None and i not in pick:
+            continue
         headers = img.get('http_headers') or info.get('http_headers') or {}
         out.append((i, [img['url'], *(img.get('alt_urls') or [])], headers, img.get('ext') or 'jpg', False))
         live = img.get('live') or {}
         if with_live and live.get('url'):
-            out.append((i, [live['url'], *(live.get('alt_urls') or [])], live.get('http_headers') or headers,
-                        live.get('ext') or 'mp4', True))
+            urls = [live['url'], *(live.get('alt_urls') or [])]
+            if live.get('h264'):
+                urls.insert(0 if codec_pref in ('compat', 'h264') else 1, live['h264'])
+            out.append((i, urls, live.get('http_headers') or headers, live.get('ext') or 'mp4', True))
     return out
 
 
 def gallery_paths(ydl, info, title, outtmpl, jobs):
     """图文的保存位置。返回 (每个文件的路径, 任务的「文件」)：
-    只有一张图（没有实况）→ 和视频一样按文件名模板存成一个文件；
-    多张 → 按文件名模板建一个文件夹，里面是「标题_01.jpg」「标题_01.mp4」（实况视频和它那张图同名）"""
+    帖子里只有一张图（没有实况）→ 和视频一样按文件名模板存成一个文件；
+    多张 → 按文件名模板建一个文件夹，里面是「标题_01.jpg」「标题_01.mp4」（实况视频和它那张图同名）。
+    只选了其中几张时也放进文件夹、保留原来的序号（标题_07.jpg），以后再补下别的几张不会冲突"""
     from yt_dlp.utils import sanitize_filename
     base = ydl.prepare_filename({**info, 'ext': 'jpg'}, outtmpl=outtmpl)
     base = base[:-4] if base.lower().endswith('.jpg') else os.path.splitext(base)[0]
-    if len(jobs) == 1:
+    count = len((info or {}).get('vd_gallery') or []) or len(jobs)
+    if len(jobs) == 1 and count == 1:
         path = f'{base}.{jobs[0][3]}'
         return [path], path
-    count = len((info or {}).get('vd_gallery') or []) or len(jobs)
     width = max(2, len(str(count)))
     short = sanitize_filename(title or info.get('id') or 'image')[:40].strip(' .') or 'image'
     return [os.path.join(base, f'{short}_{i:0{width}d}.{ext}') for i, _u, _h, ext, _live in jobs], base
@@ -1181,11 +1870,15 @@ def existing_variant(path, video=False):
 
 
 def fetch_file(ydl, urls, headers, dest, on_bytes=None, should_stop=None, chunk=256 * 1024):
-    """下载一个小文件（图片 / 实况视频）：先写 dest.part，下完改名。地址依次试，网站返回网页（不是图片 / 视频）也算失败。
+    """下载一个小文件（图片 / 实况视频）：先写本轮独立临时目录，下完改名。地址依次试，网站返回网页（不是图片 / 视频）也算失败。
     扩展名和文件真实格式不符时按真实格式改名。on_bytes(增加的字节数)：失败时会把这个地址已经报过的字节数减回去。
     返回 (文件大小, 最终路径)。"""
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(dest), prefix='.gallery-') as work:
+        return _fetch_image(ydl, urls, headers, dest, on_bytes, should_stop, chunk, os.path.join(work, 'slide.part'))
+
+
+def _fetch_image(ydl, urls, headers, dest, on_bytes, should_stop, chunk, tmp):
     from yt_dlp.networking import Request
-    tmp = dest + '.part'
     clean = {k: v for k, v in (headers or {}).items() if k.lower() not in ('cookie', 'range')}
     last = None
     for url in urls:
@@ -1224,22 +1917,22 @@ def fetch_file(ydl, urls, headers, dest, on_bytes=None, should_stop=None, chunk=
             last = e
             if n and on_bytes:
                 on_bytes(-n)
-    try:
-        os.remove(tmp)
-    except OSError:
-        pass
     raise last or OSError('没有下载地址')
 
 
 class DownloadManager:
+    renderer = None
+
     def __init__(self, get_settings, on_update, log):
         self.get_settings = get_settings
         self.on_update = on_update      # 回调(task)，在下载线程中调用
         self.log = log
         self.tasks = []
         self._lock = threading.Condition()
-        self._running = 0
         self._closing = False
+        self._active = 0
+        self._running = 0
+        self._sub_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='captions')
 
     # 队列控制 ----------------------------------------------------------
     def add(self, task):
@@ -1263,7 +1956,8 @@ class DownloadManager:
             task.status = PAUSED
             self.on_update(task)
         elif task.status == RUNNING:
-            task._stop = 'pause'
+            task._stop = 'finish' if task.live else 'pause'
+            self.on_update(task)        # 服务器一直没响应时要等一会儿才停得下来：先显示「正在停下来…」
 
     def resume(self, task):
         if task.status in (PAUSED, FAILED, CANCELED):
@@ -1274,6 +1968,7 @@ class DownloadManager:
     def cancel(self, task):
         if task.status in (RUNNING, MERGING):
             task._stop = 'cancel'
+            self.on_update(task)
         elif task.status in (QUEUED, PAUSED, FAILED):
             task.status = CANCELED
             self._cleanup_partial(task)
@@ -1294,21 +1989,23 @@ class DownloadManager:
                 if task.status == QUEUED:
                     task.status = PAUSED
                 elif task.status == RUNNING and not task._stop:
-                    task._stop = 'pause'
-            self._lock.wait_for(lambda: self._running == 0)
+                    task._stop = 'finish' if task.live else 'pause'
+            self._lock.wait_for(lambda: self._active == 0)
+        self._sub_pool.shutdown(wait=True, cancel_futures=True)
 
     def _schedule(self):
         limit = self.get_settings().max_concurrent
         started = []
         with self._lock:
-            if self._closing:
-                return
-            while self._running < limit:
-                task = next((t for t in self.tasks if t.status == QUEUED), None)
+            while not self._closing:
+                # 录直播的马上开始、不占名额：等别的下完再录就错过了，而它一录可能好几个小时，别的也不能干等着
+                task = next((t for t in self.tasks if t.status == QUEUED and (t.live or self._running < limit)), None)
                 if not task:
                     break
                 task.status = RUNNING
-                self._running += 1
+                task._slot = not task.live      # 录的中途可能重新解析出「已经下播」的信息：开始时怎么算，结束时就怎么还
+                self._active += 1
+                self._running += task._slot
                 started.append(task)
         for task in started:
             threading.Thread(target=self._worker, args=(task,), daemon=True, name=f'dl-{task.id}').start()
@@ -1322,7 +2019,8 @@ class DownloadManager:
                 self.on_update(task)
         finally:
             with self._lock:
-                self._running -= 1
+                self._active -= 1
+                self._running -= task._slot
                 self._lock.notify_all()
             self._schedule()
 
@@ -1331,12 +2029,17 @@ class DownloadManager:
     def _outtmpl(task, s):
         """输出文件名模板（完整路径，yt-dlp 格式）：下载目录 [/平台[/作者]]/文件名模板"""
         tmpl = FILENAME_TEMPLATES[s.filename_template][1].replace('{quality}', task.tag.replace('%', '%%'))
+        if task.live:
+            # yt-dlp 会在标题后面加上现在的时间，但是只到分钟，标题太长时还会被截掉，再录一次就和上次的重名：自己加
+            tmpl = re.sub(r'%\(title\)(\.\d+s)', lambda m: f'%(vd_title){m.group(1)} {task.began or _now_name()}', tmpl)
         # 自动分文件夹：平台名是我们自己的中文名，作者交给 yt-dlp 模板（会自动去掉非法字符）
         platform_dir = re.sub(r'[\\/:*?"<>|]+', ' ', task.video.platform or '其它').strip().replace('%', '%%')
         if s.subfolder == 'platform':
             tmpl = os.path.join(platform_dir, tmpl)
         elif s.subfolder == 'platform_uploader':
             tmpl = os.path.join(platform_dir, '%(uploader,channel,creator|未知作者).40s', tmpl)
+        if (task.section or task.option.pinned_codec or task.danmaku_area) and '{quality}' not in FILENAME_TEMPLATES[s.filename_template][1]:
+            tmpl = tmpl.replace('.%(ext)s', ' [' + task.tag.replace('%', '%%') + '].%(ext)s')
         return os.path.join(task.out_dir, tmpl)
 
     def _build_opts(self, task, logger):
@@ -1349,47 +2052,89 @@ class DownloadManager:
             'concurrent_fragment_downloads': s.fragment_threads,
             'vd_connections': s.connections,                # 直链格式多连接下载（见 fastfd.py）
             'vd_should_stop': lambda: bool(task._stop),     # 多连接下载时暂停 / 取消马上生效
+            'vd_on_stall': lambda: self._stalled(task),
             'continuedl': True,
             'progress_hooks': [lambda d: self._on_progress(task, d)],
             'postprocessor_hooks': [lambda d: self._on_postprocess(task, d)],
             'merge_output_format': 'mp4',
+            # 杜比视界的标记要加 -strict unofficial 才会写进 MP4；不加的话 ffmpeg 悄悄丢掉它，存下来只是普通 HDR
+            'postprocessor_args': {k: ['-strict', 'unofficial'] for k in ('merger+ffmpeg_o', 'embedthumbnail+ffmpeg_o')},
+            'external_downloader_args': {'ffmpeg_o': ['-strict', 'unofficial']},      # 只下一段时是 ffmpeg 直接下载
+            'vd_frag': task._frag,                           # 分片下不下来时怎么办，见 fragfix.py
         })
-        opts['overwrites'] = task.overwrite
+        if task.overwrite:
+            opts['overwrites'] = True
         if task.section:
             # 只下载一段：yt-dlp 交给 ffmpeg 按时间跳转读取，不用下完整视频
             from yt_dlp.utils import download_range_func
             opts['download_ranges'] = download_range_func(None, [tuple(task.section)])
             opts['force_keyframes_at_cuts'] = task.precise
+        if task.section or task.live:
+            from . import ffdl
+            ffdl.install()              # 这两种由 ffmpeg 直接下载：有进度，随时能停
+        if task.live:
+            opts.update(external_downloader={'http': 'ffmpeg'}, nopart=True, merge_output_format='ts',
+                        vd_finish=lambda: self._finishing(task))
         embed = s.embed_cover and bool(task.video.info.get('thumbnail')) and task.option.kind != 'image' \
             and _final_ext(task) in _EMBED_EXTS
         pps = []
+        if task.live and not task.option.convert:
+            pps.append({'key': 'FFmpegVideoRemuxer', 'preferedformat': 'mp4'})
         if task.save_cover or embed:
             # 封面先转成 JPG（yt-dlp 负责请求头/代理，ffmpeg 负责把 webp 等转成 jpg）
             opts['writethumbnail'] = True
             pps.append({'key': 'FFmpegThumbnailsConvertor', 'format': 'jpg', 'when': 'before_dl'})
-        if task.option.convert:
+        if task.option.convert and task.option.kind == 'audio':
             pps.append({'key': 'FFmpegExtractAudio', 'preferredcodec': task.option.convert, 'preferredquality': '0'})
         if embed:
             # 写进 MP4/MP3 后，资源管理器的缩略图和播放器里都能看到封面；勾选了「保存封面」时保留 JPG
             pps.append({'key': 'EmbedThumbnail', 'already_have_thumbnail': task.save_cover})
         if pps:
             opts['postprocessors'] = pps
-        if task.option.convert:
+        if task.option.convert and task.option.kind == 'audio':
             opts['final_ext'] = task.option.convert
         return opts
+
+    @staticmethod
+    def _finishing(task):
+        """录直播时点了「结束录制」没有。只回答一次「是」：之后就是正常的收尾，不算用户要停下来"""
+        if task._stop != 'finish':
+            return False
+        task._stop, task.stage, task.ended = None, '正在保存', True
+        return True
 
     # 下载地址过期（403 / 404 / expired）就用原网址重新解析、接着下。几十 GB 的 8K 视频要下好几个小时，
     # YouTube 的地址几个小时就失效，一次下载里会遇到好几回：中间下到了新数据就不算次数；
     # 一直下不动的话最多连着重新解析 2 次，一个任务总共最多 20 次
     REPARSE_IDLE, REPARSE_MAX = 2, 20
-    _EXPIRED_RE = re.compile(r'HTTP Error 4(?:03|04|10)|expired|Requested format', re.I)
+    _EXPIRED_RE = re.compile(r'HTTP Error 4(?:03|04|10)|(?<!certificate has )expired|Requested format|'
+                             + re.escape(fastdl.PAGE_TEXT) + '|' + re.escape(fragfix.CHANGED), re.I)
     _LOCKED_RE = re.compile(r'WinError 32|being used by another process|另一个程序正在使用此文件', re.I)
 
+    def _reserve_burn_output(self, task, path):
+        """Different URLs and formats can still resolve to the same video/ASS/output stem."""
+        def stem(name):
+            return os.path.normcase(os.path.splitext(os.path.abspath(name))[0])
+        with self._lock:
+            for other in self.tasks:
+                if other is task or not other.burn_danmaku:
+                    continue
+                source = (other.burn_pending or {}).get('video') or other._expected_name
+                if source and (other.active or other.status == PAUSED or other.burn_pending) and stem(source) == stem(path):
+                    raise RuntimeError('同名弹幕版任务尚未结束，请先完成或移出原任务')
+            task._expected_name = path
+
     def _download(self, task):
-        task.stage, task.error, task._stream_progress = '', '', {}
+        task.stage, task.error, task.error_raw, task._stream_progress = '', '', '', {}
         task.speed, task.eta = 0, None
+        task.recorded, task.ended, task.began = 0.0, False, _now_name()       # 中途重新解析、重试时名字不变，不会留下两份封面
+        if task.burn_pending and self.renderer:
+            self._render_pending(task)
+            return
         if task.option.kind == 'gallery':
             return self._download_gallery(task)
+        if not task.live:
+            task.stage = '正在连接'         # 选下载节点、连服务器要一两秒到十几秒：别只显示一个 0%
         logger = _Logger(self.log, f'[任务{task.id}] ', _stream_ids(task.option))
         info = task.video.info
         y = yt()
@@ -1397,10 +2142,33 @@ class DownloadManager:
         reparsed = idle = locked = 0
         mark = -1
         first_name = ''
+        # 「已存在」只认第一次尝试、而且之前没下过：接着下 / 重试时 yt-dlp 说「已经下载过」的，是这个任务自己
+        # 刚下好的部分（比如 .part 下完了、改名时被占用，重试时 yt-dlp 发现它是完整的）
+        resumed = bool(task.downloaded)
+        task.retry = task.note = ''
+
+        def on_retry(text, n, total):
+            if task._stop:               # 一直收不到数据时没有进度回调，暂停 / 取消靠这里马上停下来
+                raise y.DownloadCancelled
+            # 别的分片还在下的时候不显示（一闪而过）：有一会儿没收到数据了才说
+            if time.monotonic() - task._last_data > 2:
+                task.retry = f'{retry_reason(text)}，正在重试（{n}/{total}）'
+                task.speed, task.eta = 0, None
+                self.on_update(task)
+        logger.on_retry = on_retry
         while True:
+            pending = None
+            prefetch = not (resumed or locked or reparsed or first_name)
+            t0 = time.monotonic()
+            task._frag.next_round()      # 上一轮一直下不下来的分片，这一轮再不行就跳过（见 fragfix.py）
             try:
+                check_source(task.option, info)
                 with new_ydl(self._build_opts(task, logger)) as ydl:
-                    task._expected_name = ydl.prepare_filename(info)
+                    expected_name = ydl.prepare_filename(info)
+                    if self.renderer and task.burn_danmaku:
+                        self._reserve_burn_output(task, expected_name)
+                    else:
+                        task._expected_name = expected_name
                     first_name = first_name or task._expected_name
                     ext = _final_ext(task)
                     expected = os.path.splitext(task._expected_name)[0] + '.' + ext if ext else task._expected_name
@@ -1408,10 +2176,22 @@ class DownloadManager:
                         task.filepath = expected
                         self._finish(task, exists=True)
                         return
+                    if task._covers is None:
+                        task._covers = self._cover_files(task)
                     job = copy.deepcopy(info)
                     for host in pick_fast_urls(job, [fid for fid, _ in task.option.streams], ydl):
                         self.log('info', f'[任务{task.id}] 已选用较快的下载节点 {host}')
-                    result = ydl.process_ie_result(job, download=True)
+                    if prefetch and not task._stop:
+                        pending = self._prefetch_subtitles(task, info, ydl)
+                    # Re-snapshot on every attempt, including after restart and reparse. Never adopt
+                    # a pre-existing stream or a partial replaced while the task was paused.
+                    unowned = self._unowned_partials(task)
+                    try:
+                        result = ydl.process_ie_result(job, download=True)
+                    finally:
+                        for path in self._scratch_paths(task) - unowned:
+                            if mark := self._file_mark(task, path):
+                                task._owned_partials[path] = mark
                 path = (result.get('requested_downloads') or [{}])[0].get('filepath') or result.get('filepath')
                 if path:
                     task.filepath = path
@@ -1419,21 +2199,57 @@ class DownloadManager:
                 if logger.already_downloaded and not task.overwrite:
                     self._finish(task, exists=True)
                     return
+                task.retry = ''
+                if task.live:
+                    task.note = '' if task.ended else LIVE_CUT if time.monotonic() - t0 > 20 else LIVE_REFUSED
+                else:
+                    task.note = task._frag.note(task.video.duration or info.get('duration'))
+                if task.note and not task.live:
+                    self.log('warning', f'[任务{task.id}] {task.note}（跳过的分片：'
+                                        f'{"、".join(str(n) for _s, n in sorted(task._frag.missing))}）')
                 self._drop_old_partials(task, first_name)
-                self._download_extras(task, logger)
-                self._finish(task)
+                if info.get('extractor_key') == 'Twitter' and task.filepath.lower().endswith('.mp4'):
+                    from . import extractors
+                    if extractors.fix_mp4_ctts(task.filepath):
+                        self.log('info', f'[任务{task.id}] 已修正 X 视频文件里的一处格式错误（不改的话安卓手机的相册放不了）')
+                if task.option.convert == 'gif':
+                    self._make_gif(task)
+                self._download_extras(task, logger, pending)
+                if task._stop == 'cancel':
+                    raise y.DownloadCancelled
+                if task.burn_pending and self.renderer:
+                    self._render_pending(task)
+                    return
+                if self.renderer and task.burn_danmaku and task.option.kind == 'video':
+                    raise RuntimeError('未取得可用弹幕，未生成弹幕版，已保留原片')
+                self._finish(task, logger.already_downloaded and not (resumed or locked or reparsed))
                 return
             except y.DownloadCancelled:
                 break
             except Exception as e:  # noqa: BLE001 - 任何异常都要回到界面
+                error = e
+                # 直播录好了、只是没能转成 MP4：TS 一样能放，不能算失败（没法重录）。正好断开时点了「结束录制」的也算
+                if task.live and task._stop != 'cancel' and _file_size(task._expected_name):
+                    self.log('warning', f'[任务{task.id}] 录好的直播没有转成 MP4：{e}')
+                    try:
+                        os.remove(os.path.splitext(task._expected_name)[0] + '.mp4')        # 转了一半的，放不了
+                    except OSError:
+                        pass
+                    task.filepath, task.note = task._expected_name, '没能转成 MP4，存成了 .ts 文件（PotPlayer、VLC 能放）'
+                    self._finish(task)
+                    return
                 if task._stop:
                     break
-                error = e
                 # 只是封面嵌入失败时视频本身已经下好了，不算失败
                 if 'Thumbnail' in str(e) and task.filepath and os.path.exists(task.filepath):
                     self.log('warning', f'[任务{task.id}] 封面嵌入失败（视频已下载）：{e}')
                     self._finish(task)
                     return
+            finally:
+                if pending:
+                    # 取消或重新解析不等待字幕连接；写入结束后才清理本轮的私有目录。
+                    pending.future.cancel()
+                    pending.future.add_done_callback(lambda _, folder=pending.folder: folder.cleanup())
             text = str(error)
             # 文件被别的程序短暂占着（杀毒软件在检查刚写完的文件之类）：等一下再试，已经下好的部分不会重下
             if locked < 2 and self._LOCKED_RE.search(text):
@@ -1445,14 +2261,16 @@ class DownloadManager:
             if task.downloaded > mark:
                 idle = 0
             mark = task.downloaded
-            if isinstance(error, y.DownloadError) and self._EXPIRED_RE.search(text) and info.get('webpage_url'):
+            if (isinstance(error, y.DownloadError) or fastdl.PAGE_TEXT in text) and self._EXPIRED_RE.search(text) and info.get('webpage_url'):
                 if _sniffed(info):
                     # 网页里找到的地址：webpage_url 是网页本身，拿它重新解析没有用，要回到网页重新找一次
-                    task.status = FAILED
-                    task.error, task.error_raw = '下载地址可能已经过期：回到网页重新找一次视频（重新嗅探）', text
-                    task.speed, task.eta = 0, None
-                    return
-                if idle < self.REPARSE_IDLE and reparsed < self.REPARSE_MAX:
+                    # （只是某几片没有的话，先跳过它们试试：下面的 can_skip）
+                    if not task._frag.can_skip():
+                        task.status = FAILED
+                        task.error, task.error_raw = '下载地址可能已经过期：回到网页重新找一次视频（重新嗅探）', text
+                        task.speed, task.eta = 0, None
+                        return
+                elif idle < self.REPARSE_IDLE and reparsed < self.REPARSE_MAX:
                     idle += 1
                     reparsed += 1
                     self.log('warning', f'[任务{task.id}] 下载地址可能已过期，重新解析后接着下'
@@ -1461,12 +2279,20 @@ class DownloadManager:
                         info = self._reparse(task, info, logger)
                     except Exception as e:  # noqa: BLE001
                         error = e
+                        if task._stop:
+                            break
                     else:
                         if task._stop:
                             break
                         continue
+            if isinstance(error, y.DownloadError) and task._frag.can_skip():
+                # 就差这几片一直下不下来（拿新地址试过了，或者是网页里找到的地址、没法换）：再来一轮，还是不行就跳过它们，把视频下完
+                self.log('warning', f'[任务{task.id}] 分片 {task._frag.dead_text()} 一直下不下来，再试一次，'
+                                    f'还是不行就跳过：{text[:160]}')
+                continue
             task.status = FAILED
-            task.error, task.error_raw = friendly_error(error)
+            task.retry = ''
+            task.error, task.error_raw = friendly_error(error, task.video.url)
             task.speed, task.eta = 0, None
             return
         # 被暂停或取消
@@ -1479,6 +2305,7 @@ class DownloadManager:
         task.speed, task.eta = 0, None
 
     GALLERY_WORKERS = 4
+    gallery_completed = None
 
     def _download_gallery(self, task):
         """图文：几张图同时下（不经过 yt-dlp 的格式选择），存进以标题命名的文件夹（只有一张图时直接存成一个文件）。
@@ -1486,14 +2313,14 @@ class DownloadManager:
         info = task.video.info
         s = self.get_settings()
         logger = _Logger(self.log, f'[任务{task.id}] ')
-        jobs = gallery_files(info, task.option.format == 'gallery+live')
+        jobs = gallery_files(info, task.option.format == 'gallery+live', task.pick, s.codec_preference)
         if not jobs:
             task.status, task.error, task.error_raw = FAILED, '这个图文里没有找到图片', ''
             return
         site_cookies_fresh(info.get('webpage_url') or task.video.url, self.log)
         lock = threading.Lock()
         got = {'bytes': 0, 'done': 0, 'new': 0, 'last': 0.0}
-        created, errors, pending = [], [], []
+        created, errors, pending = {}, [], []
         t0 = time.monotonic()
         try:
             with new_ydl(base_options(s, logger)) as ydl:
@@ -1530,9 +2357,13 @@ class DownloadManager:
                 def one(job, path):
                     _i, urls, headers, _ext, _live = job
                     _n, final = fetch_file(ydl, urls, headers, path, on_bytes, lambda: bool(task._stop))
+                    mark = self._file_mark(task, final)
                     with lock:
                         got['done'] += 1
-                        created.append(final)
+                        created[final] = mark
+                        task.sidecars.append(final)
+                        if self.gallery_completed:
+                            self.gallery_completed(task, final)
                     report()
 
                 report(force=True)
@@ -1550,13 +2381,10 @@ class DownloadManager:
             errors.append(e)
         task.speed, task.eta = 0, None
         if task._stop:
-            for _job, p in pending:         # 下了一半的那几张（图片小，下次从头下）
-                try:
-                    os.remove(p + '.part')
-                except OSError:
-                    pass
             if task._stop == 'cancel':
-                for p in created:           # 取消：这次下的删掉，文件夹空了也删掉
+                for p, mark in created.items():
+                    if not mark or self._file_mark(task, p) != mark:
+                        continue
                     try:
                         os.remove(p)
                     except OSError:
@@ -1571,15 +2399,15 @@ class DownloadManager:
                 task.status = PAUSED
             return
         if errors:
-            msg, raw = friendly_error(errors[0])
+            msg, raw = friendly_error(errors[0], task.video.url)
             task.status = FAILED
             task.error = f'{len(errors)} 个文件下载失败：{msg}（点重试会接着下没下好的）' if got['done'] else msg
             task.error_raw = raw
             self.log('warning', f'[任务{task.id}] 图文有 {len(errors)} 个文件下载失败：{raw[:200]}')
             return
         task.filepath = task._expected_name
-        if len(jobs) == 1:      # 只有一个文件：扩展名可能按真实格式改过
-            task.filepath = (created[0] if created else existing_variant(task.filepath, video=jobs[0][4])) \
+        if len(jobs) == 1 and paths[0] == task.filepath:  # 只有一个文件：扩展名可能按真实格式改过
+            task.filepath = (next(iter(created)) if created else existing_variant(task.filepath, video=jobs[0][4])) \
                 or task.filepath
         task.progress, task.stage = 1.0, ''
         task.downloaded = task.total = got['bytes']
@@ -1595,11 +2423,16 @@ class DownloadManager:
         ensure_js_runtime(url, settings, None, self.log)
         opts = base_options(settings, logger)
         opts['writesubtitles'] = True      # 和解析时一样把字幕 / 弹幕列表也取回来（不会下载）
-        with new_ydl(opts) as ydl:
-            new = y.YoutubeDL.sanitize_info(ydl.extract_info(url, download=False), True)
+
+        def again(text):
+            task.retry = text
+            self.on_update(task)
+            return not task._stop
+        new = y.YoutubeDL.sanitize_info(extract(opts, url, log=self.log, again=again), True)
         if new.get('_type') == 'playlist' or not (new.get('formats') or new.get('url')):
             raise y.DownloadError(f'重新解析 {url} 没有拿到下载地址')
         new.update({k: old[k] for k in _IDENTITY_KEYS if k in old})
+        check_source(task.option, new)
         task.video.info = new
         return new
 
@@ -1634,17 +2467,57 @@ class DownloadManager:
                 return False
         return True
 
-    def _download_extras(self, task, logger):
+    @staticmethod
+    def _fetch_extras(stem, s, info, option, logger, human, autos, want_dm):
+        opts = base_options(s, logger)
+        opts.update({
+            'skip_download': True, 'writesubtitles': True, 'writeautomaticsub': bool(autos),
+            'subtitleslangs': human + autos + (['danmaku'] if want_dm else []),
+            'subtitlesformat': 'srt/best', 'ignoreerrors': True, 'overwrites': True,
+            'format': option.format,
+            'outtmpl': {'default': stem.replace('%', '%%') + '.%(ext)s'},
+        })
+        with new_ydl(opts) as ydl:
+            ydl.process_ie_result(copy.deepcopy(fix_hls_subs(ydl, info, human, option)), download=True)
+
+    def _prefetch_subtitles(self, task, info, ydl):
+        """仅为 YouTube 点播预取已选字幕。先存到本轮独立目录，成片成功后才按原规则发布。"""
+        if info.get('extractor_key') != 'Youtube' or task.live or task.section or task.option.kind != 'video' \
+                or not task.save_subs or has_danmaku(info):
+            return None
+        s = self.get_settings()
+        if not s.save_subs or s.sub_langs == 'all' or s.cookie_mode != 'none' or _site_cookies(ydl, _YT_LOGIN):
+            return None
+        human, autos = pick_subtitles(info, s.sub_langs)
+        if not (human or autos):
+            return None
+        try:
+            folder = tempfile.TemporaryDirectory(dir=os.path.dirname(task._expected_name), prefix='.extras-')
+        except OSError:
+            return None  # 下载目录还未建立，沿用成片后的串行路径
+        try:
+            future = self._sub_pool.submit(
+                self._fetch_extras, os.path.join(folder.name, 'media'), copy.copy(s), info,
+                task.option, _Logger(self.log, f'[任务{task.id}] '), human, autos, False)
+        except RuntimeError:
+            folder.cleanup()
+            return None
+        return types.SimpleNamespace(folder=folder, future=future, languages=(human, autos))
+
+    def _download_extras(self, task, logger, pending=None):
         """字幕和弹幕单独下载：失败只记警告，不影响已经下好的视频。"""
         s = self.get_settings()
         info = task.video.info
         task.extras = []
+        if task.option.kind != 'gallery':
+            task.sidecars = []
+        task.original_ready = False
         task.danmaku_xml = task.burned_path = ''
         if task.option.kind == 'image' or not task.filepath:
             return
         human, autos = pick_subtitles(info, s.sub_langs) if s.save_subs and task.save_subs and not task.section \
             else ([], [])
-        want_dm = s.save_danmaku and task.save_danmaku and has_danmaku(info)
+        want_dm = (s.save_danmaku or task.danmaku_area) and task.save_danmaku and has_danmaku(info)
         if not (human or autos or want_dm):
             return
         task.status, task.stage = MERGING, '下载字幕/弹幕'
@@ -1652,35 +2525,51 @@ class DownloadManager:
         base = os.path.splitext(task.filepath)[0]
         try:
             # 每次只处理本次下载的文件，不以下载目录里同名的 XML/ASS 判断成功。
-            with tempfile.TemporaryDirectory(dir=os.path.dirname(base), prefix='.extras-') as folder:
+            reuse = pending and not want_dm and pending.languages == (human, autos)
+            with (nullcontext(pending.folder.name) if reuse else
+                  tempfile.TemporaryDirectory(dir=os.path.dirname(base), prefix='.extras-')) as folder:
                 stem = os.path.join(folder, 'media')
-                opts = base_options(s, logger)
-                opts.update({
-                    'skip_download': True, 'writesubtitles': True, 'writeautomaticsub': bool(autos),
-                    'subtitleslangs': human + autos + (['danmaku'] if want_dm else []),
-                    'subtitlesformat': 'srt/best', 'ignoreerrors': True, 'overwrites': True,
-                    'format': task.option.format,
-                    'outtmpl': {'default': stem.replace('%', '%%') + '.%(ext)s'},
-                })
+                if reuse:
+                    while not pending.future.done():
+                        if task._stop == 'cancel':
+                            return
+                        wait([pending.future], timeout=0.1)
+                if task._stop == 'cancel':
+                    return
                 try:
-                    with new_ydl(opts) as ydl:
-                        ydl.process_ie_result(copy.deepcopy(info), download=True)
+                    if reuse:
+                        pending.future.result()
+                    else:
+                        self._fetch_extras(stem, s, info, task.option, logger, human, autos, want_dm)
                 except Exception as e:  # noqa: BLE001
                     self.log('warning', f'[任务{task.id}] 字幕/弹幕下载失败：{e}')
+                    return
+                if task._stop == 'cancel':
                     return
                 xml = stem + '.danmaku.xml'
                 if want_dm and os.path.isfile(xml):
                     self._convert_danmaku(task, base, s, xml, stem + '.danmaku.ass')
                 # 只从临时目录发布本次字幕，直接匹配最终成片，不扫描、重命名旧字幕。
                 final_base = os.path.splitext(task.filepath)[0]
+                subs = []
                 for name in os.listdir(folder):
                     prefix, _, lang = name.rpartition('.')[0].partition('.')
                     if prefix != 'media' or lang not in human + autos or name.endswith('.part'):
                         continue
                     target = final_base + name[len('media'):]
+                    if task._stop == 'cancel':
+                        return
                     if self._publish_extra(os.path.join(folder, name), target, task.overwrite):
+                        subs.append((lang, target))
                         task.extras.append(lang)
                         self.log('info', f'[任务{task.id}] 已保存字幕：{sub_name(lang, lang in autos)}')
+                subs.sort(key=lambda pair: (human + autos).index(pair[0]))
+                if task._stop == 'cancel':
+                    return
+                if subs and s.embed_subs and task.option.kind == 'video':
+                    self._embed_subs(task, subs, autos)
+                if not task.subs_embedded:
+                    task.sidecars.extend(path for _, path in subs)
         except OSError as e:
             self.log('warning', f'[任务{task.id}] 字幕/弹幕保存失败：{e}')
         finally:
@@ -1698,27 +2587,143 @@ class DownloadManager:
         except Exception as e:  # noqa: BLE001
             self.log('warning', f'[任务{task.id}] 弹幕转换失败：{e}')
             return
-        if s.burn_danmaku and task.option.kind == 'video':
+        burn = s.burn_danmaku if task.burn_danmaku is None else task.burn_danmaku
+        deferred = burn and task.option.kind == 'video' and self.renderer is not None
+        if burn and task.option.kind == 'video' and not deferred:
             self._burn_danmaku(task, base, s, ass)
         final_base = os.path.splitext(task.filepath)[0]
         task.danmaku_xml = self._stash_danmaku_xml(xml, final_base, task.section, task.overwrite)
-        if not task.burned_path or s.keep_original:
-            if not self._publish_extra(ass, base + '.danmaku.ass', task.overwrite):
+        keep = s.keep_original if task.keep_original is None else task.keep_original
+        if not task.burned_path or keep or task.option.pinned_codec:
+            target = base + '.danmaku.ass'
+            if not self._publish_extra(ass, target, task.overwrite):
                 self.log('warning', f'[任务{task.id}] 保留已有同名弹幕文件')
-                return
+                if not deferred:
+                    return
+                # Keep this job's newly generated input through cancellation/restart, never adopt an old ASS.
+                for number in count(2):
+                    target = f'{base}.danmaku ({number}).ass'
+                    if self._publish_extra(ass, target, False):
+                        break
+            task.sidecars.append(target)
             task.extras.append('danmaku')
-            self.log('info', f'[任务{task.id}] 已保存弹幕 {n} 条 → {os.path.basename(base)}.danmaku.ass')
+            if deferred:
+                task.burn_pending = {'video': task.filepath, 'ass': task.sidecars[-1]}
+            self.log('info', f'[任务{task.id}] 已保存弹幕 {n} 条 → {os.path.basename(target)}')
+
+    # MKV 不嵌：它的封面是附件，重新封装后会变成一条普通的画面轨道（合并出来的都是 MP4，MKV 只有个别网站直接给）
+    _SUB_CODEC = {'.mp4': 'mov_text', '.m4v': 'mov_text', '.mov': 'mov_text', '.webm': 'webvtt'}
+    # 播放器认的是三个字母的语言代码
+    _LANG3 = {'zh': 'chi', 'ai-zh': 'chi', 'en': 'eng', 'ja': 'jpn', 'ko': 'kor', 'fr': 'fre', 'de': 'ger', 'es': 'spa', 'ru': 'rus',
+              'pt': 'por', 'it': 'ita', 'ar': 'ara', 'th': 'tha', 'vi': 'vie', 'id': 'ind'}
+
+    def _embed_subs(self, task, files, autos):
+        """把下载好的字幕放进视频文件（不重新编码），放好后删掉单独的字幕文件；失败时字幕文件原样留着。
+        第一条（中文优先，见 pick_subtitles）设为默认，播放器打开就显示。"""
+        from .proc_job import run_ffmpeg
+        ff = os.path.join(ffmpeg_dir() or '', 'ffmpeg.exe' if os.name == 'nt' else 'ffmpeg')
+        videos = [p for p in dict.fromkeys((task.filepath, task.burned_path)) if p and os.path.isfile(p)]
+        videos = [p for p in videos if os.path.splitext(p)[1].lower() in self._SUB_CODEC]
+        if not files or not videos or not os.path.isfile(ff):
+            return
+        task.stage = '把字幕放进视频'
+        self.on_update(task)
+        try:
+            for path in videos:
+                stem, ext = os.path.splitext(path)
+                tmp = f'{stem}.temp{ext}'
+                cmd = [ff, '-hide_banner', '-v', 'error', '-y', '-i', path]
+                for _, f in files:
+                    cmd += ['-i', f]
+                cmd += ['-map', '0:v', '-map', '0:a?']      # 视频（连同嵌在里面的封面）和声音；以前放过的字幕不要，免得重复
+                for i in range(len(files)):
+                    cmd += ['-map', str(i + 1)]
+                cmd += ['-c', 'copy', '-c:s', self._SUB_CODEC[ext.lower()]]
+                for i, (lang, _) in enumerate(files):
+                    base = _lang_key(lang[:-5] if lang.endswith('-orig') else lang)
+                    name = sub_name(lang, lang in autos)
+                    code = self._LANG3.get(base) or self._LANG3.get(base.split('-')[0]) or 'und'
+                    cmd += [f'-metadata:s:s:{i}', f'language={code}', f'-metadata:s:s:{i}', f'title={name}',
+                            f'-metadata:s:s:{i}', f'handler_name={name}', f'-disposition:s:{i}', '0' if i else 'default']
+                try:
+                    run_ffmpeg([*cmd, '-strict', 'unofficial', '-movflags', '+faststart', tmp], should_stop=lambda: bool(task._stop))
+                    os.replace(tmp, path)
+                finally:
+                    if os.path.exists(tmp):
+                        os.remove(tmp)
+        except InterruptedError:
+            raise yt().DownloadCancelled() from None
+        except Exception as e:  # noqa: BLE001 - 放不进去就留着单独的字幕文件
+            self.log('warning', f'[任务{task.id}] 字幕没能放进视频，保留单独的字幕文件：{e}')
+            return
+        for _, f in files:
+            try:
+                os.remove(f)
+            except OSError:
+                pass
+        task.subs_embedded = True
+        self.log('info', f'[任务{task.id}] 字幕已放进视频文件：{"、".join(sub_name(x, x in autos) for x, _ in files)}')
+
+    def _make_gif(self, task):
+        """X 的动图：把下载下来的 MP4 转成 GIF，转好后删掉 MP4（想要 MP4 的可以选「MP4 视频」）"""
+        from . import gif
+        src = task.filepath
+        out = os.path.splitext(src)[0] + '.gif'
+        task.status, task.stage = MERGING, '转成 GIF'
+        task.speed, task.eta = 0, None
+        self.on_update(task)
+        t0 = time.monotonic()
+        try:
+            w, h, size, task.note = gif.make(os.path.join(ffmpeg_dir() or '', 'ffmpeg.exe' if os.name == 'nt' else 'ffmpeg'), src, out, task.option.limit,
+                                             should_stop=lambda: bool(task._stop))
+        except InterruptedError:
+            if task._stop == 'cancel':
+                os.remove(src)
+            raise yt().DownloadCancelled() from None
+        self.log('info', f'[任务{task.id}] 已转成 GIF：{w}×{h}，{fmt_size(size)}，用时 {time.monotonic() - t0:.1f} 秒')
+        task.filepath = out
+        try:
+            os.remove(src)
+        except OSError as e:
+            self.log('warning', f'[任务{task.id}] 没删掉转换前的 MP4：{e}')
+        task.stage = ''
+
+    def _render_pending(self, task):
+        """Retry just the render, never use a pre-existing video or ASS found by filename."""
+        task.status, task.stage = MERGING, '准备弹幕版'
+        task.filepath = task.burn_pending['video']
+        settings = self.get_settings()
+        ass = task.burn_pending['ass']
+        base = os.path.splitext(task.filepath)[0]
+        try:
+            self._reserve_burn_output(task, task.filepath)
+            self.renderer.check_inputs(task)
+            task.original_ready = True
+            self.on_update(task)
+            self._burn_danmaku(task, base, settings, ass)
+            if not task.burned_path:
+                raise RuntimeError(task.note or '未生成弹幕版，请检查同名文件与 FFmpeg')
+            task.burn_pending = None
+            self._finish(task)
+        except Exception as exc:
+            if task._stop or isinstance(exc, InterruptedError):
+                task.status = CANCELED if task._stop == 'cancel' else PAUSED
+            else:
+                task.status, task.error = FAILED, str(exc)
+            task.stage = ''
 
     def _burn_danmaku(self, task, base, s, ass):
         """生成「弹幕版」：弹幕画进视频并升到 60/120 帧，VLC 等任何播放器里都和网页版一样顺滑。"""
         out = f'{base} [弹幕版].mp4'
         if not task.overwrite and os.path.lexists(out):
             self.log('warning', f'[任务{task.id}] 保留已有弹幕版视频')
+            if self.renderer:
+                raise FileExistsError('已有同名弹幕版，未覆盖。请移走同名成品后重试')
             return
         ff = os.path.join(ffmpeg_dir() or '', 'ffmpeg.exe' if os.name == 'nt' else 'ffmpeg')
         if not os.path.isfile(ff):
             return
-        fps = s.danmaku_fps if s.danmaku_fps in (60, 120) else 60
+        fps = s.danmaku_fps if task.danmaku_fps is None else task.danmaku_fps
         if fps > 60 and s.danmaku_4k_60:
             # 4K 120 帧：软件编码非常慢，而且生成的是 H.264 Level 6，很多手机、电视的硬件解码器放不了
             fmt = next((f for f in task.video.info.get('formats') or []
@@ -1727,7 +2732,9 @@ class DownloadManager:
                 fps = 60
                 self.log('info', f'[任务{task.id}] 4K 视频的弹幕版按 60 帧生成：4K 120 帧编码非常慢，生成的文件很多手机、电视也放不了'
                                  '（想要 120 帧可以在 设置 → 字幕与弹幕 里关掉「4K 视频的弹幕版最高 60 帧」）')
-        task.stage = f'弹幕版{fps}帧'
+        rate = f'{fps}帧' if fps else '原帧率'
+        task.original_ready = True
+        task.stage = f'弹幕版 · {rate}'
         self.on_update(task)
         last = [0.0]
 
@@ -1735,28 +2742,48 @@ class DownloadManager:
             now = time.monotonic()
             if now - last[0] >= 0.3:
                 last[0] = now
-                task.stage = f'弹幕版{fps}帧 {p * 100:.0f}%'
+                task.stage = f'弹幕版 · {rate} {p * 100:.0f}%'
                 self.on_update(task)
         t0 = time.monotonic()
         try:
             dur = (task.section[1] - task.section[0]) if task.section else task.video.info.get('duration')
-            staged = os.path.join(os.path.dirname(ass), 'burned.mp4')
-            danmaku.burn(ff, task.filepath, ass, staged, fps=fps,
-                         duration=dur, on_progress=progress,
-                         should_stop=lambda: bool(task._stop))
-            if not self._publish_extra(staged, out, task.overwrite):
-                return
+            def update(stage):
+                task.stage = f'{rate} · {stage}'
+                self.on_update(task)
+            with tempfile.TemporaryDirectory(dir=os.path.dirname(ass), prefix='.render-') as tmp:
+                staged = os.path.join(tmp, 'burned.mp4')
+                if self.renderer:
+                    self.renderer.render(task, ass, staged, fps, update)
+                    self.renderer.check_inputs(task)
+                else:
+                    danmaku.burn(ff, task.filepath, ass, staged, fps=fps,
+                                 duration=dur, on_progress=progress,
+                                 should_stop=lambda: bool(task._stop))
+                if task._stop:
+                    raise InterruptedError()
+                if not self._publish_extra(staged, out, task.overwrite):
+                    return
             task.burned_path = out
             task.extras.append('burned')
-            self.log('info', f'[任务{task.id}] 已生成弹幕版（{fps}帧，用时 {time.monotonic() - t0:.0f} 秒）→ '
+            self.log('info', f'[任务{task.id}] 已生成弹幕版（{rate}，用时 {time.monotonic() - t0:.0f} 秒）→ '
                              f'{os.path.basename(out)}')
-            if not s.keep_original:
-                os.remove(task.filepath)
-                task.filepath = out
+            keep = s.keep_original if task.keep_original is None else task.keep_original
+            if not keep and not task.option.pinned_codec:
+                try:
+                    os.remove(task.filepath)
+                except OSError:
+                    task.note += ' · 原片仍在使用，已保留'
+                else:
+                    task.filepath = out
         except InterruptedError:
+            if self.renderer:
+                raise
             raise yt().DownloadCancelled()
         except Exception as e:  # noqa: BLE001 - 弹幕版失败不影响原视频
-            self.log('warning', f'[任务{task.id}] 生成弹幕版失败：{e}')
+            if self.renderer:
+                raise
+            task.note = f'生成弹幕版失败：{e}'
+            self.log('warning', f'[任务{task.id}] {task.note}')
 
     DANMAKU_DIR = '弹幕数据'
 
@@ -1773,8 +2800,13 @@ class DownloadManager:
             xml = clipped
         return target if cls._publish_extra(xml, target, overwrite) else ''
 
+    def _stalled(self, task):
+        """一点数据都没有了，正在重新连接：在卡片上说一声，不然像是软件卡住了。来了数据 _on_progress 会去掉"""
+        task.retry, task.speed, task.eta = '网络没有反应，正在重新连接', 0, None
+        self.on_update(task)
+
     def _on_progress(self, task, d):
-        if task._stop:
+        if task._stop and task._stop != 'finish':
             raise yt().DownloadCancelled()
         status = d.get('status')
         fid = (d.get('info_dict') or {}).get('format_id') or '?'
@@ -1783,14 +2815,20 @@ class DownloadManager:
                 task.status, task.stage = RUNNING, ''
             done = d.get('downloaded_bytes') or 0
             total = d.get('total_bytes') or d.get('total_bytes_estimate') or 0
+            if done > task._stream_progress.get(fid, (0, 0))[0]:
+                task._last_data, task.retry = time.monotonic(), ''
             task._stream_progress[fid] = (done, total)
             task.speed = d.get('speed') or 0
             task.eta = d.get('eta')
+            if task.live:
+                task.recorded = d.get('vd_seconds') or task.recorded
         elif status == 'finished':
             total = d.get('total_bytes') or d.get('downloaded_bytes') or 0
             task._stream_progress[fid] = (total, total)
         else:
             return
+        if task.live:
+            task._expected_name = d.get('filename') or task._expected_name      # 实际写的是 .ts，和解析时算的名字不一样
         self._recalc(task)
         now = time.monotonic()
         if status == 'finished' or now - getattr(task, '_last_emit', 0) >= 0.25:
@@ -1804,21 +2842,24 @@ class DownloadManager:
         # 片段任务：清晰度选项里的预估大小是整个视频的，按片段的长短折算
         scale = task.estimated_size() / task.option.size if task.section and task.option.size else 1
         pairs = [(prog.get(fid, (0, 0))[0], prog.get(fid, (0, 0))[1] or int(est * scale)) for fid, est in streams]
-        if prog and not any(fid in prog for fid, _ in streams):
+        together = bool(prog) and not any(fid in prog for fid, _ in streams)
+        if together:
             # 进度里的格式编号和清晰度选项里的对不上：片段下载时 ffmpeg 一次下完音视频（编号是「视频+音频」），
             # 或者只有一路、编号写法不同。直接用进度里报的
             pairs = list(prog.values())
         done_sum = sum(d for d, _ in pairs)
         total_sum = sum(t for _, t in pairs)
-        task.downloaded, task.total = done_sum, total_sum
         if all(t for _, t in pairs):
-            task.progress = min(done_sum / total_sum, 1.0)
+            now = min(done_sum / total_sum, 1.0)
         else:
-            task.progress = sum(min(d / t, 1.0) if t else 0 for d, t in pairs) / len(pairs)
-        if len(streams) > 1:
+            now = sum(min(d / t, 1.0) if t else 0 for d, t in pairs) / len(pairs)
+        # HLS / DASH 的总大小是边下边估的，算出来的百分比会来回跳：数据没变少就不往回退（从头重下时数据会变少，照实写）
+        task.progress = max(now, task.progress) if done_sum >= task.downloaded else now
+        task.downloaded, task.total = done_sum, total_sum
+        if len(streams) > 1 and not together:
             idx = max(1, sum(1 for fid, _ in streams if fid in task._stream_progress))
             task.stage = f'{"视频" if idx == 1 else "音频"} {idx}/{len(streams)}'
-        else:
+        elif not task.live:
             task.stage = ''
 
     # 后处理器名字是 yt-dlp 的 pp_key()（类名去掉 FFmpeg 前缀和 PP 后缀）
@@ -1842,37 +2883,117 @@ class DownloadManager:
             if path:
                 task.filepath = path
 
-    def _cleanup_partial(self, task):
+    @staticmethod
+    def _cover_files(task):
+        """和视频同名的图片（嵌进视频里用的封面，下载视频之前先存成单独的文件）"""
         base = os.path.splitext(task._expected_name)[0] if task._expected_name else ''
-        if not base:
-            return
-        esc = glob.escape(base)
-        for pattern in (esc + '*.part', esc + '*.part-Frag*', esc + '*.ytdl', esc + '.f*.*', esc + '.temp.*',
-                        esc + '*.part.vdstate*'):
-            for p in glob.glob(pattern):
-                try:
-                    os.remove(p)
-                except OSError:
-                    pass
+        return {p for x in ('jpg', 'jpeg', 'png', 'webp') for p in glob.glob(f'{glob.escape(base)}.{x}')} if base else set()
+
+    @staticmethod
+    def _partial_paths(task, name):
+        """Use exact container and selected stream names, never a title prefix or .f* glob."""
+        if not name:
+            return set()
+        base = os.path.splitext(name)[0]
+        paths = {name}
+        scratch = set()
+        ext = _final_ext(task)
+        if ext and ext.isalnum():
+            paths.add(f'{base}.{ext}')
+            scratch.add(f'{base}.temp.{ext}')
+        chosen = set(_stream_ids(task.option))
+        for fmt in task.video.info.get('formats') or []:
+            fid, ext = fmt.get('format_id'), fmt.get('ext')
+            if fid in chosen and ext and ext.isalnum() and re.fullmatch(r'[\w.-]+', fid):
+                paths.add(f'{base}.{ext}')
+                scratch.add(f'{base}.f{fid}.{ext}')
+        for path in paths | scratch:
+            scratch.update(path + suffix for suffix in ('.part', '.ytdl', '.part.vdstate', '.part.vdstate.tmp'))
+            for frag in glob.glob(glob.escape(path) + '.part-Frag*'):
+                if re.fullmatch(r'\.part-Frag\d+(?:\.part)?', frag[len(path):]):
+                    scratch.add(frag)
+        return scratch
+
+    @staticmethod
+    def _cleanup_stamp(info):
+        # Windows path and handle ctime can differ; use creation time on both.
+        stamp = info.st_birthtime_ns if os.name == 'nt' else info.st_ctime_ns
+        return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, stamp]
+
+    @classmethod
+    def _file_mark(cls, task, path):
+        root = Path(task.out_dir).absolute()
+        try:
+            parts = Path(path).absolute().relative_to(root).parts
+            if not parts or '..' in parts:
+                return None
+            current = root
+            for part in ('', *parts):
+                current /= part
+                info = current.lstat()
+                if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    return None
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                return None
+            # Linux can immediately reuse an inode within one filesystem clock tick.
+            # A metadata-only mark (including a legacy tasks.json entry) cannot prove ownership.
+            stamp = cls._cleanup_stamp(info)
+            with current.open('rb') as stream:
+                if cls._cleanup_stamp(os.fstat(stream.fileno())) != stamp:
+                    return None
+                digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+                if (cls._cleanup_stamp(os.fstat(stream.fileno())) == stamp
+                        and cls._cleanup_stamp(current.lstat()) == stamp):
+                    return [*stamp, digest]
+        except (OSError, ValueError):
+            pass
+        return None
+
+    def _scratch_paths(self, task):
+        paths = self._partial_paths(task, task._expected_name)
+        if task._covers is not None:
+            paths.update(self._cover_files(task) - task._covers)
+        if task.live and task._expected_name:
+            paths.add(task._expected_name)
+        return paths
+
+    def _unowned_partials(self, task):
+        unowned = set()
+        for path in self._scratch_paths(task):
+            if not os.path.lexists(path):
+                continue
+            mark = task._owned_partials.get(path)
+            if not mark or self._file_mark(task, path) != mark:
+                task._owned_partials.pop(path, None)
+                unowned.add(path)
+        return unowned
+
+    def _cleanup_partial(self, task):
+        self._remove_partials(task, self._scratch_paths(task))
+
+    def _remove_partials(self, task, paths):
+        protected = set(task.sidecars) | {task.filepath}
+        for other in self.tasks:
+            if other is not task and other._expected_name:
+                protected.update(self._partial_paths(other, other._expected_name))
+                protected.add(other._expected_name)
+        removed = 0
+        for p in paths - protected:
+            mark = task._owned_partials.get(p)
+            if not mark or self._file_mark(task, p) != mark:
+                continue
+            try:
+                os.remove(p)
+                task._owned_partials.pop(p, None)
+                removed += 1
+            except OSError:
+                pass
+        return removed
 
     def _drop_old_partials(self, task, old_name):
-        """重新解析后文件名变了：旧名字下了一半的临时文件续不上了，删掉（不然几 GB 的 .part 一直留在下载文件夹里）。
-        只删这个任务自己的临时文件：旧名字的 .part / .ytdl / .temp，和这个任务各路格式的「.f编号」文件"""
-        base = os.path.splitext(old_name)[0] if old_name else ''
-        if not base or base == os.path.splitext(task._expected_name or '')[0]:
+        if not old_name or os.path.splitext(old_name)[0] == os.path.splitext(task._expected_name or '')[0]:
             return
-        esc = glob.escape(base)
-        # 旧名字后面紧跟「.」：「标题 2.mp4.part」这类别的视频的临时文件不会被当成这个任务的
-        patterns = [esc + '.*.part', esc + '.*.part-Frag*', esc + '.*.ytdl', esc + '.temp.*', esc + '.*.part.vdstate*']
-        patterns += [esc + '.f' + glob.escape(fid) + '.*' for fid in set(_stream_ids(task.option))]
-        removed = 0
-        for pattern in patterns:
-            for p in glob.glob(pattern):
-                try:
-                    os.remove(p)
-                    removed += 1
-                except OSError:
-                    pass
+        removed = self._remove_partials(task, self._partial_paths(task, old_name))
         if removed:
             self.log('info', f'[任务{task.id}] 文件名变了，删掉了旧名字下了一半的 {removed} 个临时文件')
 

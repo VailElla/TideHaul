@@ -59,7 +59,7 @@ func (r *Resolver) Resolve(ctx context.Context, raw json.RawMessage, refresh boo
 	}
 	acc, ok := r.accounts.Get(share.Pan123)
 	if !ok || acc.Token == "" {
-		return nil, engine.Permanent(errors.New(needLoginNote))
+		return nil, engine.Permanent(account.NeedLogin(errors.New(needLoginNote)))
 	}
 	var wrapped string
 	var persist json.RawMessage
@@ -75,15 +75,24 @@ func (r *Resolver) Resolve(ctx context.Context, raw json.RawMessage, refresh boo
 	if ts.TempFileID != 0 {
 		// 之前已经临时转存过：直接用临时文件，不重复转存
 		wrapped, err = r.ownDownload(ctx, acc.Token, ts.TempFileID, ts.TempS3KeyFlag, ts)
-	} else if owner := ownerUID(ts.S3KeyFlag); owner != "" && owner == acc.UID {
+		var ce *codeError
+		if errors.As(err, &ce) && ce.code != codeNoTraffic && r.tempGone(ctx, acc, ts.TempFileID) {
+			ts.TempFileID, ts.TempS3KeyFlag = 0, "" // 那一份没了：从头再来
+			persist, _ = json.Marshal(ts)
+		}
+	}
+	owner := ownerUID(ts.S3KeyFlag)
+	switch {
+	case ts.TempFileID != 0: // 上面取过地址了
+	case owner != "" && owner == acc.UID:
 		// 分享里的文件就在自己的网盘里：按“下载自己的文件”处理，不消耗分享提取流量
 		wrapped, err = r.ownDownload(ctx, acc.Token, ts.FileID, ts.S3KeyFlag, ts)
-	} else {
+	default:
 		if !ForceTransfer {
 			wrapped, err = r.downloadInfo(ctx, "/share/download/info", map[string]any{
 				"shareKey": ts.ShareKey, "SharePwd": ts.SharePwd, "etag": ts.Etag,
 				"fileId": ts.FileID, "s3keyFlag": ts.S3KeyFlag, "size": ts.Size,
-			}, acc.Token)
+			}, acc.Token, false)
 		}
 		if ForceTransfer || isCode(err, codeNoTraffic) {
 			// 分享者的提取流量不够：临时转存到自己网盘再下载（消耗你自己的下载流量）
@@ -125,28 +134,36 @@ func (r *Resolver) ownDownload(ctx context.Context, token string, fileID int64, 
 	return r.downloadInfo(ctx, "/file/download_info", map[string]any{
 		"driveId": 0, "etag": ts.Etag, "fileId": fileID, "fileName": ts.Name,
 		"s3keyFlag": s3KeyFlag, "size": ts.Size, "type": 0,
-	}, token)
+	}, token, fileID == ts.FileID)
 }
 
-// 123 的错误码说明（补充接口返回文字不够清楚的情况）。
-var codeHints = map[int]string{
-	5113: "123 规定下载别人的分享会消耗分享者的「提取流量包」，分享者的流量不够了",
+// codeHint 补充说明接口返回的文字不够清楚的错误码。own：下的是自己分享的文件（没有别的分享者）。
+func codeHint(code int, message string, own bool) string {
+	switch {
+	case code != codeNoTraffic:
+		return ""
+	case own:
+		return "你的 123 账号能用的下载流量用完了，这是 123 的限制，不是软件坏了"
+	case strings.Contains(message, "自用"): // 转存到自己网盘以后再下，用的是自己的流量（2026-12-12 真机上碰到）
+		return "分享者和你自己的 123 账号能用的下载流量都用完了，这是 123 的限制，不是软件坏了"
+	}
+	return "123 规定下载别人的分享会消耗分享者的「提取流量包」，分享者的流量不够了"
 }
 
-// downloadInfo 调用获取下载地址的接口，返回（可能包了一层的）下载地址。
-func (r *Resolver) downloadInfo(ctx context.Context, path string, body map[string]any, token string) (string, error) {
+// downloadInfo 调用获取下载地址的接口，返回（可能包了一层的）下载地址。own：下的是自己分享的文件（只用来写说明）。
+func (r *Resolver) downloadInfo(ctx context.Context, path string, body map[string]any, token string, own bool) (string, error) {
 	res, err := call(ctx, r.client, http.MethodPost, apiBase+path, body, token)
 	if err != nil {
 		return "", err
 	}
-	switch res.Code {
-	case 0:
-	case 401:
-		return "", engine.Permanent(fmt.Errorf("123云盘%w", account.ErrExpired))
+	switch {
+	case res.Code == 0:
+	case loginGone(res.Code):
+		return "", errExpired
 	default:
 		// 例如流量不足、需要会员、文件被删除等，重试没用
 		msg := fmt.Sprintf("123云盘：%s（%d）", res.Message, res.Code)
-		if hint := codeHints[res.Code]; hint != "" {
+		if hint := codeHint(res.Code, res.Message, own); hint != "" {
 			msg += "。" + hint
 		}
 		return "", engine.Permanent(&codeError{res.Code, msg})

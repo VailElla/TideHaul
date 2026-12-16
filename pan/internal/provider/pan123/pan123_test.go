@@ -147,6 +147,19 @@ func newFake123(t *testing.T) *fake123 {
 	return f
 }
 
+// 同一个错误码有两种意思：分享者的流量不够、自己的流量不够，说明要分开写
+func TestNoTrafficHint(t *testing.T) {
+	const mine = "抱歉！自用下载流量不足，请购买权益套餐或自用下载流量"
+	share := codeHint(codeNoTraffic, "分享者提取流量不足", false)
+	own := codeHint(codeNoTraffic, mine, false)
+	if h := codeHint(codeNoTraffic, mine, true); h == "" || strings.Contains(h, "分享者") {
+		t.Fatalf("下自己的分享时没有别的分享者：%q", h)
+	}
+	if !strings.Contains(share, "分享者的流量不够了") || !strings.Contains(own, "你自己的 123 账号") || codeHint(400, "参数错误", false) != "" {
+		t.Fatalf("说明不对：%q / %q", share, own)
+	}
+}
+
 func TestQRLoginWithApp(t *testing.T) {
 	f := newFake123(t)
 	l := NewLoginer(f.srv.Client())

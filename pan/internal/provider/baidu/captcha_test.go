@@ -65,9 +65,28 @@ func installCaptcha(t *testing.T, f *fakeBaidu, verifyCode int, downloads bool) 
 	return count
 }
 
-func TestShareCaptchaWrongAnswerThenSuccess(t *testing.T) {
+// 百度 share/verify：提取码格式不对（例如只有 1 位）回 -12，不是要验证码；不能一直弹验证码（2026-12-11 实测）
+func TestShareVerifyBadFormatIsWrongPassword(t *testing.T) {
 	f := newFakeBaidu(t)
 	count := installCaptcha(t, f, -12, false)
+	store, err := account.Open(filepath.Join(t.TempDir(), "accounts"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := engine.WithCaptchaHandler(context.Background(), func(context.Context, engine.Captcha) (string, error) {
+		t.Fatal("提取码不对时不该要验证码")
+		return "", nil
+	})
+	_, err = New(f.srv.Client(), store).Open(ctx, share.Link{Provider: share.Baidu, ID: "1xyz"}, "abcd")
+	var pe *share.PasswordError
+	if !errors.As(err, &pe) || !pe.Wrong || count.Load() != 0 {
+		t.Fatalf("应当报提取码不对：%v %d", err, count.Load())
+	}
+}
+
+func TestShareCaptchaWrongAnswerThenSuccess(t *testing.T) {
+	f := newFakeBaidu(t)
+	count := installCaptcha(t, f, -62, false)
 	store, err := account.Open(filepath.Join(t.TempDir(), "accounts"), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -93,6 +112,29 @@ func TestShareCaptchaWrongAnswerThenSuccess(t *testing.T) {
 	entries, err := sess.List(ctx, "")
 	if err != nil || len(entries) != 1 || answers != 2 || count.Load() != 2 {
 		t.Fatalf("重试未完成：%v %d %d", err, answers, count.Load())
+	}
+}
+
+// 看不清、换一张：重新取图，但不算答错（不提示「未通过」，换几次都还能继续填）
+func TestCaptchaRefreshIsNotAWrongAnswer(t *testing.T) {
+	f := newFakeBaidu(t)
+	count := installCaptcha(t, f, -62, false)
+	store, err := account.Open(filepath.Join(t.TempDir(), "accounts"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	asked := 0
+	ctx := engine.WithCaptchaHandler(context.Background(), func(_ context.Context, c engine.Captcha) (string, error) {
+		if asked++; asked <= 5 {
+			return "", engine.ErrCaptchaRefresh
+		}
+		if strings.Contains(c.Prompt, "未通过") {
+			t.Fatal("换一张不该说没通过")
+		}
+		return "AB12", nil
+	})
+	if _, err := New(f.srv.Client(), store).Open(ctx, share.Link{Provider: share.Baidu, ID: "1xyz"}, "abcd"); err != nil || asked != 6 || count.Load() != 6 {
+		t.Fatalf("换一张以后没有接着走：%v %d %d", err, asked, count.Load())
 	}
 }
 
@@ -148,8 +190,8 @@ func TestCaptchaCancelAndAttemptLimit(t *testing.T) {
 			if mode == "limit" && (count.Load() != 3 || !engine.IsPermanent(err)) {
 				t.Fatalf("必须最多三次人工输入且不自动重试：%d %v", count.Load(), err)
 			}
-			if mode == "no-ui" && (count.Load() != 0 || !engine.IsPermanent(err) || !strings.Contains(err.Error(), "桌面版本")) {
-				t.Fatalf("非交互模式应直接提示使用桌面版，不请求验证码图片：%d %v", count.Load(), err)
+			if mode == "no-ui" && !engine.IsPermanent(err) {
+				t.Fatal("CLI 应立即报错")
 			}
 		})
 	}

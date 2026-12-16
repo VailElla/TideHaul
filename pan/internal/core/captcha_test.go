@@ -42,16 +42,16 @@ func TestCaptchaBrokerAnswersAreIsolatedAndSingleUse(t *testing.T) {
 	if list[0].ID == list[1].ID {
 		t.Fatal("请求 ID 重复")
 	}
-	if err := b.answer(list[1].ID, "   ", false); err == nil {
+	if err := b.answer(list[1].ID, "   ", nil); err == nil {
 		t.Fatal("空输入不能消费请求")
 	}
 	if len(b.list()) != 2 {
 		t.Fatal("空输入丢失请求")
 	}
-	if err := b.answer(list[1].ID, " B2 ", false); err != nil {
+	if err := b.answer(list[1].ID, " B2 ", nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.answer(list[1].ID, "duplicate", false); err == nil {
+	if err := b.answer(list[1].ID, "duplicate", nil); err == nil {
 		t.Fatal("重复提交应被拒绝")
 	}
 	if got := <-results; got != list[1].Prompt+":B2" {
@@ -60,7 +60,7 @@ func TestCaptchaBrokerAnswersAreIsolatedAndSingleUse(t *testing.T) {
 	if len(b.list()) != 1 {
 		t.Fatal("提交一个不能删除另一个")
 	}
-	if err := b.answer(list[0].ID, "A1", false); err != nil {
+	if err := b.answer(list[0].ID, "A1", nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := <-results; got != list[0].Prompt+":A1" {
@@ -85,7 +85,7 @@ func TestCaptchaBrokerCancellationTimeoutAndClose(t *testing.T) {
 			case "context":
 				cancel()
 			case "user":
-				if err := b.answer(id, "", true); err != nil {
+				if err := b.answer(id, "", errCaptchaCanceled); err != nil {
 					t.Fatal(err)
 				}
 			case "close":
@@ -106,7 +106,7 @@ func TestCaptchaBrokerCancellationTimeoutAndClose(t *testing.T) {
 				t.Fatal("等待未解除")
 			}
 			awaitCaptchas(t, b, 0)
-			if err := b.answer(id, "stale", false); err == nil {
+			if err := b.answer(id, "stale", nil); err == nil {
 				t.Fatal("过期提交不能被接受")
 			}
 			b.close()
@@ -168,7 +168,7 @@ func TestCaptchaBrokerConcurrentSubmitAndClose(t *testing.T) {
 	id := awaitCaptchas(t, b, 1)[0].ID
 	var wg sync.WaitGroup
 	wg.Add(2)
-	go func() { defer wg.Done(); _ = b.answer(id, "A", false) }()
+	go func() { defer wg.Done(); _ = b.answer(id, "A", nil) }()
 	go func() { defer wg.Done(); b.close() }()
 	wg.Wait()
 	select {
