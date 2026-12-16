@@ -129,6 +129,8 @@ Invoke-RestMethod "$base/api/parse" -Method Post -Headers $headers -ContentType 
 
 ### Bot 示例：同机获取一条已授权任务的成品
 
+**任务 ID 只在同一个受控的 TideHaul 服务进程内有效。** 不同进程可能重复使用同一个 ID，即使地址和端口不变。Bot 必须确认从提交任务到转交文件始终是同一实例；服务重启、切换实例或无法确认时，立即作废旧的任务与会话映射，拒绝转交，避免把其他人的文件发给原会话。
+
 以下 Python 片段使用项目依赖 `requests`。由 Bot 保存自己提交的 `task` ID 与会话的对应关系；传入该 ID 以及 Bot 自己分配的全新目标路径。未就绪时稍后重查，失败或取消时停止，不能让聊天用户任意指定 ID、URL 或本地路径。
 
 ```python
