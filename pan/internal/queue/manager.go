@@ -84,6 +84,7 @@ type Manager struct {
 }
 
 type job struct {
+	manifest []engine.Output
 	cancel   context.CancelCauseFunc
 	dl       *engine.Download
 	received atomic.Int64
@@ -730,6 +731,7 @@ func (m *Manager) download(ctx context.Context, t *Task, j *job) error {
 	if err := m.finalize(t); err != nil {
 		return err
 	}
+	j.manifest = src.Manifest
 	// 善后（例如删除临时转存到网盘里的文件）。失败不影响下载结果，记下来稍后重试。
 	if f, ok := res.(Finisher); ok {
 		m.mu.Lock()
@@ -941,7 +943,13 @@ func (m *Manager) finishJob(ctx context.Context, t *Task, j *job, err error) {
 		}
 	}
 	m.saveLocked()
-	m.events.TaskUpdated(m.viewLocked(t))
+	// Only the successful finalize event authorizes registration. Old task
+	// snapshots must never register files that now occupy the same paths.
+	view := m.viewLocked(t)
+	if t.Status == StatusCompleted {
+		view.Manifest = j.manifest
+	}
+	m.events.TaskUpdated(view)
 	m.scheduleLocked()
 }
 

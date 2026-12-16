@@ -186,3 +186,17 @@ footer {
 }
 
 .photo { display: block; max-height: 65vh; max-width: 100%; margin: .75rem auto; cursor: zoom-out; }
+
+.share-controls, .share-controls span, .share-list { min-width: 0; overflow-wrap: anywhere; }
+.share-controls input[type=search] { flex: 1 1 14rem; min-width: 0; max-width: 100%; }
+.share-list .pick-row label { min-height: 42px; }
+.share-list .pick-row .muted { flex-shrink: 0; }
+.share-list .pick-row button { min-height: 44px; }
+.file-preview {
+  padding: 16px; width: min(92vw, 58rem); max-height: 90dvh; overflow: auto;
+  color: inherit; border: 1px solid var(--line); border-radius: 14px;
+}
+.file-preview::backdrop { background: #101420a8; }
+.file-preview .item-heading { margin-bottom: 12px; overflow-wrap: anywhere; }
+.file-preview img, .file-preview video, .file-preview audio { display: block; width: 100%; max-height: 70dvh; object-fit: contain; }
+.file-preview pre { white-space: pre-wrap; overflow-wrap: anywhere; }
