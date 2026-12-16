@@ -63,11 +63,8 @@ func seedInfo(t *testing.T, parent string, mi *metainfo.MetaInfo, uploadBps int)
 	cfg := torrent.NewDefaultClientConfig()
 	cfg.DataDir = parent
 	cfg.Seed = true
-	cfg.NoDHT = true
-	cfg.DisableTrackers = true
+	loopback(cfg)
 	cfg.ListenPort = 0
-	cfg.ListenHost = func(string) string { return "127.0.0.1" }
-	cfg.DisableIPv6 = true
 	if uploadBps > 0 {
 		cfg.UploadRateLimiter = rate.NewLimiter(rate.Limit(uploadBps), 64<<10)
 	}
@@ -91,14 +88,19 @@ func seedInfo(t *testing.T, parent string, mi *metainfo.MetaInfo, uploadBps int)
 	return cl
 }
 
+// The fixture connects peers directly over TCP. Binding UDP to the same
+// ephemeral port can fail on Windows when that UDP port is reserved.
+func loopback(cfg *torrent.ClientConfig) {
+	cfg.NoDHT = true
+	cfg.DisableUTP = true
+	cfg.DisableTrackers = true
+	cfg.ListenHost = func(string) string { return "127.0.0.1" }
+	cfg.DisableIPv6 = true
+}
+
 func testManager(t *testing.T, seeder *torrent.Client) *Manager {
 	m := New(t.TempDir(), nil)
-	m.testConfig = func(cfg *torrent.ClientConfig) {
-		cfg.NoDHT = true
-		cfg.DisableTrackers = true
-		cfg.ListenHost = func(string) string { return "127.0.0.1" }
-		cfg.DisableIPv6 = true
-	}
+	m.testConfig = loopback
 	m.noTrackers = true
 	m.testAdded = func(tt *torrent.Torrent) { tt.AddClientPeer(seeder) }
 	t.Cleanup(m.Close)
