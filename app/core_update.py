@@ -1,7 +1,5 @@
-"""解析内核（yt-dlp）更新。电脑版打包版和安卓版共用。
-
-源码版：直接 pip install -U（pip 会把 yt-dlp-ejs 一起升级）。
-打包版 / 安卓版：从 PyPI 下载最新的 yt-dlp 和它要求的 yt-dlp-ejs（YouTube 验证脚本，两者版本必须配套），
+"""TideHaul 源码版和便携版均仅更新实例数据目录，不改 Python 环境。
+从 PyPI 下载最新的 yt-dlp 和它要求的 yt-dlp-ejs（YouTube 验证脚本，两者版本必须配套），
 都是纯 Python 的 wheel 包，核对 sha256 后解压到数据目录的 core_update 文件夹；
 启动时 install_override() 让 `import yt_dlp` 优先使用这里的新版本，不需要重新打包。
 只有比安装包自带的版本新时才用（装了新版安装包后，旧的更新自动作废）。
@@ -47,7 +45,7 @@ class _OverrideFinder:
         if not search:
             return None
         spec = importlib.machinery.PathFinder.find_spec(fullname, search)
-        if spec and spec.origin and os.path.abspath(spec.origin).startswith(os.path.abspath(OVERRIDE_DIR)):
+        if spec and spec.origin and os.path.abspath(spec.origin).startswith(os.path.abspath(OVERRIDE_DIR) + os.sep):
             return spec
         return None
 
@@ -57,22 +55,13 @@ def _read_version(path):
         with open(path, encoding='utf-8') as f:
             m = re.search(r"__version__\s*=\s*'([^']+)'", f.read())
         return m.group(1) if m else None
-    except OSError:
+    except (OSError, UnicodeError):
         return None
 
 
 def bundled_version():
-    """安装包自带的 yt-dlp 版本：电脑版打包时写进 ytdlp_version.txt，安卓版构建时写进 app/_bundled.py。"""
-    try:
-        from ._bundled import YTDLP
-        return YTDLP
-    except ImportError:
-        pass
-    try:
-        with open(os.path.join(getattr(sys, '_MEIPASS', ROOT), 'ytdlp_version.txt'), encoding='utf-8') as f:
-            return f.read().strip() or None
-    except OSError:
-        return None
+    """随程序打包或源码环境安装的版本，不导入可能被覆盖的模块。"""
+    return installed_version('yt-dlp')
 
 
 def _dir_version(folder):
@@ -102,30 +91,80 @@ def _remove_finder():
     sys.meta_path[:] = [f for f in sys.meta_path if not isinstance(f, _OverrideFinder)]
 
 
+startup_message = ''
+
+
+def _verified(root):
+    try:
+        with open(os.path.join(root, 'versions.json'), encoding='utf-8') as f:
+            data = json.load(f)
+        if not isinstance(data, dict) or not _dir_version(root):
+            return False
+        # Bytecode isn't in the wheel manifest: don't execute an unaudited cache.
+        for package in _PACKAGES:
+            for folder, dirs, _ in os.walk(os.path.join(root, package)):
+                if '__pycache__' in dirs:
+                    shutil.rmtree(os.path.join(folder, '__pycache__'))
+                    dirs.remove('__pycache__')
+        return data.get('files') == _file_hashes(root)
+    except (OSError, ValueError):
+        return False
+
+
 def install_override():
-    """程序最开始调用（在导入 yt_dlp 之前）。返回是否使用了在线更新的版本。"""
-    if os.path.exists(RESET_MARK):               # 上次点了「恢复为内置版本」
+    """Once, under the instance lock. Never import an unverified override, even for its version."""
+    global startup_message, _verify_result
+    _verify_result = None
+    startup_message = ''
+    if os.path.exists(RESET_MARK):
+        shutil.rmtree(PENDING_DIR, ignore_errors=True)
         shutil.rmtree(OVERRIDE_DIR, ignore_errors=True)
         try:
-            os.remove(RESET_MARK)
+            if not os.path.exists(OVERRIDE_DIR) and not os.path.exists(PENDING_DIR):
+                os.remove(RESET_MARK)
         except OSError:
             pass
-    if os.path.isfile(os.path.join(PENDING_DIR, 'versions.json')):      # 上次下载好的新内核：现在换上
-        shutil.rmtree(OVERRIDE_DIR, ignore_errors=True)
-        try:
-            os.replace(PENDING_DIR, OVERRIDE_DIR)
-        except OSError:
-            pass
-    shutil.rmtree(PENDING_DIR, ignore_errors=True)        # 没下完的残留
-    if not os.path.isfile(os.path.join(OVERRIDE_DIR, 'yt_dlp', '__init__.py')):
+        startup_message = '已恢复内置解析内核'
+        return False
+    if os.path.exists(PENDING_DIR):
+        if not _verified(PENDING_DIR):
+            startup_message = '待更新内核未通过自检，已放弃更新'
+            shutil.rmtree(PENDING_DIR, ignore_errors=True)
+        else:
+            try:
+                if os.path.exists(OVERRIDE_DIR):
+                    shutil.rmtree(OVERRIDE_DIR)
+                os.replace(PENDING_DIR, OVERRIDE_DIR)
+            except OSError:
+                startup_message = '未能切换内核，请检查磁盘权限后重启服务重试'
+    if not os.path.exists(OVERRIDE_DIR):
         return False
     ov, bv = _dir_version(OVERRIDE_DIR), bundled_version()
     if ov and bv and _norm(ov) <= _norm(bv):
-        # 新装的安装包自带的版本已经不旧了：以前下载的更新作废，免得反而用回旧版
         shutil.rmtree(OVERRIDE_DIR, ignore_errors=True)
         return False
-    if not any(isinstance(f, _OverrideFinder) for f in sys.meta_path):
-        sys.meta_path.insert(0, _OverrideFinder())
+    sys.meta_path.insert(0, _OverrideFinder())
+    if not verify_override():
+        return False
+    # Probe the same API the parser uses before serving any requests. A hash-valid
+    # release can still require Python modules missing from a frozen application.
+    try:
+        from . import core
+        with open(os.path.join(OVERRIDE_DIR, 'versions.json'), encoding='utf-8') as f:
+            ejs = json.load(f).get('yt-dlp-ejs')
+        if ejs:
+            import yt_dlp_ejs
+            if _norm(yt_dlp_ejs.version) != _norm(ejs):
+                raise ImportError('yt-dlp-ejs 版本不匹配')
+        core.yt()
+    except Exception:
+        _remove_finder()
+        for name in list(sys.modules):
+            if name.split('.')[0] in _PACKAGES:
+                sys.modules.pop(name, None)
+        shutil.rmtree(OVERRIDE_DIR, ignore_errors=True)
+        startup_message = '更新内核加载失败，已恢复内置版本，请检查 TideHaul 更新'
+        return False
     return True
 
 
@@ -151,34 +190,15 @@ _verify_result = None
 
 
 def verify_override(log=None):
-    """第一次导入 yt_dlp 之前调用（core.yt()）：核对在线更新的内核和安装时记下的文件哈希。
-    对不上就删掉更新包、回到内置版本。返回 True = 可以放心用（或者根本没有更新包）。只查一次。"""
-    global _verify_result
-    if _verify_result is not None:
-        return _verify_result
-    if not override_active():
-        _verify_result = True
-        return True
-    problem = ''
-    try:
-        with open(os.path.join(OVERRIDE_DIR, 'versions.json'), encoding='utf-8') as f:
-            want = (json.load(f) or {}).get('files')
-        if want is None:
-            # 2.5 之前下载的更新包没有记哈希：补记一次（之后才能发现改动）
-            _write_manifest(OVERRIDE_DIR)
-        else:
-            have = _file_hashes(OVERRIDE_DIR)
-            bad = [k for k in want if have.get(k) != want[k]] + [k for k in have if k not in want]
-            if bad:
-                problem = f'{len(bad)} 个文件和安装时不一致（如 {bad[0]}）'
-    except (OSError, ValueError) as e:
-        problem = f'读不出校验信息（{e}）'
-    if problem:
-        _remove_finder()
-        shutil.rmtree(OVERRIDE_DIR, ignore_errors=True)
-        if log:
-            log('warning', f'在线更新的解析内核没有通过自检：{problem}。已删除，这次使用软件内置的版本')
-    _verify_result = not problem
+    global _verify_result, startup_message
+    if _verify_result is None:
+        _verify_result = not override_active() or _verified(OVERRIDE_DIR)
+        if not _verify_result:
+            _remove_finder()
+            shutil.rmtree(OVERRIDE_DIR, ignore_errors=True)
+            startup_message = '在线更新的解析内核未通过自检，已恢复内置版本'
+            if log:
+                log('warning', startup_message)
     return _verify_result
 
 
@@ -265,7 +285,7 @@ def _pypi_json(name, version=None, timeout=15):
 def _release_of(data):
     """PyPI 返回的某个版本 → (版本, 依赖列表, wheel 地址, wheel 的 sha256)。"""
     wheel = next((u for u in data['urls'] if u.get('packagetype') == 'bdist_wheel'
-                  and u['filename'].endswith('py3-none-any.whl')), None)
+                  and not u.get('yanked') and u['filename'].endswith('py3-none-any.whl')), None)
     return (data['info']['version'], data['info'].get('requires_dist') or [],
             wheel and wheel['url'], wheel and (wheel.get('digests') or {}).get('sha256'))
 
@@ -362,6 +382,8 @@ def dep_conflicts(requires, get_version=installed_version):
 def _download(url, sha256, path, progress=None, base=0.0, span=1.0):
     """下载到 path 并核对 sha256（PyPI 给出的校验值）；不一致说明文件损坏或被篡改，直接报错。"""
     h = hashlib.sha256()
+    if not url.startswith('https://files.pythonhosted.org/') or not re.fullmatch(r'[a-fA-F0-9]{64}', sha256 or ''):
+        raise RuntimeError('PyPI 未提供有效的安装包地址或校验值')
     with _open(url, 60) as r, open(path, 'wb') as f:
         total = int(r.headers.get('Content-Length') or 0)
         done = 0
@@ -371,8 +393,6 @@ def _download(url, sha256, path, progress=None, base=0.0, span=1.0):
             done += len(chunk)
             if progress and total:
                 progress(base + span * done / total)
-    if not sha256:
-        raise RuntimeError('PyPI 没有提供校验值，为安全起见不安装')
     if h.hexdigest().lower() != sha256.lower():
         raise RuntimeError('下载的文件校验不通过（可能下载不完整），请重试')
 
@@ -380,6 +400,8 @@ def _download(url, sha256, path, progress=None, base=0.0, span=1.0):
 def _extract(whl, package, dest):
     with zipfile.ZipFile(whl) as z:
         members = [m for m in z.namelist() if m.startswith(package + '/')]
+        if any('\\' in name or '..' in name.split('/') or name.endswith('.pyc') for name in members):
+            raise RuntimeError('安装包包含无效路径或字节码')
         if f'{package}/__init__.py' not in members:
             raise RuntimeError('下载的安装包不完整')
         z.extractall(dest, members)
@@ -392,7 +414,7 @@ def update_frozen(progress=None, channel='stable'):
     new, requires, wheel, sha = _pypi_release('yt-dlp', channel=channel)
     known = old not in ('未知', '（加载中）')
     pending = pending_version()
-    if pending and _norm(new) <= _norm(pending):
+    if pending and _norm(new) <= _norm(pending) and _verified(PENDING_DIR):
         return old, pending, True
     if known and _norm(new) <= _norm(old):
         return old, new, False
@@ -419,6 +441,8 @@ def update_frozen(progress=None, channel='stable'):
             _download(url, digest, whl, progress, base, span if len(jobs) > 1 else 1.0)
             _extract(whl, pkg, tmp)
             os.remove(whl)
+        if _norm(_dir_version(tmp))[0] != _norm(new)[0]:
+            raise RuntimeError('下载的内核版本与发布信息不符')
         _write_manifest(tmp, {'yt-dlp': new, 'yt-dlp-ejs': ejs, 'channel': channel})
         shutil.rmtree(PENDING_DIR, ignore_errors=True)
         os.replace(tmp, PENDING_DIR)            # versions.json 最后写、整个文件夹一次改名：不会留下半截的更新包
@@ -435,13 +459,9 @@ def update_frozen(progress=None, channel='stable'):
 
 
 def reset_frozen():
-    """回到打包时内置的版本（重启后生效）。正在使用的更新包留到下次启动再删，免得这次运行新旧混用。"""
-    shutil.rmtree(PENDING_DIR, ignore_errors=True)
+    """Cancel pending work. Never delete a running override if writing the marker fails."""
+    if os.path.exists(PENDING_DIR):
+        shutil.rmtree(PENDING_DIR)
     if override_active():
-        try:
-            with open(RESET_MARK, 'w', encoding='utf-8') as f:
-                f.write('1')
-            return
-        except OSError:
-            pass
-    shutil.rmtree(OVERRIDE_DIR, ignore_errors=True)
+        with open(RESET_MARK, 'w', encoding='utf-8') as f:
+            f.write('1')
