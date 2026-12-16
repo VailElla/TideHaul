@@ -23,7 +23,9 @@ def ranking(nodes, target, encoder, frames, size):
         if not node['online'] or target not in ('auto', node['id']):
             continue
         for name, speed in node['speeds'].items():
-            if encoder not in ('auto', name):
+            if encoder == 'hardware' and name == 'libx264':
+                continue
+            if encoder not in ('auto', 'hardware', name):
                 continue
             last = node.get('last', {}).get(name, {})
             encode = frames / last.get('speed', speed)

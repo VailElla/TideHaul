@@ -286,7 +286,7 @@ class Downloads(Features, Shares):
                 'platform': task.video.platform, 'state': task.status, 'stage': task.stage,
                 'downloaded': task.downloaded, 'size': task.total, 'speed': task.speed,
                 'progress': task.progress, 'error': task.error, 'raw': task.error_raw, 'file': Path(task.filepath).name,
-                'live': task.live, 'recorded': task.recorded, 'note': task.note, 'retry': task.retry,
+                'rendering': bool(task.burn_pending), 'live': task.live, 'recorded': task.recorded, 'note': task.note, 'retry': task.retry,
                 'url': task.video.url, 'filepath': task.filepath, 'eta': task.eta, 'extras': task.extras}
 
     @staticmethod
@@ -588,7 +588,7 @@ class Downloads(Features, Shares):
             encoder = body.get('encoder', 'auto') if burn else 'auto'
             from .nodes import ENCODERS
             if (not isinstance(device, str) or not isinstance(encoder, str)
-                    or encoder not in ENCODERS | {'auto'}
+                    or encoder not in ENCODERS | {'auto', 'hardware'}
                     or (device not in ('auto', 'local') and device not in self.nodes.devices)):
                 raise InputError('设备或编码器不可用')
             keep = bool(body.get('keep', self.settings.keep_original) or option.pinned_codec)

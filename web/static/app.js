@@ -242,6 +242,7 @@ function renderTask(task) {
   if (task.download) { buttons.append(retrieval(task)); window.appendPreview?.(buttons,task); }
   window.appendPanBatch?.(card,task);
   const controls = {
+    merging: task.rendering ? [['取消烧录', 'cancel']] : [],
     queued: [['暂停', 'pause'], ['取消', 'cancel']],
     running: [[task.live ? '结束并保存' : '暂停', 'pause'], ['取消', 'cancel']],
     paused: [['继续', 'resume'], ['取消', 'cancel']],
