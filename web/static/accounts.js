@@ -127,7 +127,14 @@
       search.dispatchEvent(new Event('input'));
     }
     add(items);
-    return {add, picked: () => options.filter(o => o.input.checked).map(o => o.item)};
+    const markQueued = ids => {
+      for (const o of options) {
+        if (!ids.has(o.item.id)) continue;
+        o.input.checked = false;
+        o.label.lastElementChild.textContent = `已加入下载 · ${caption(o.item)}`;
+      }
+    };
+    return {add, markQueued, picked: () => options.filter(o => o.input.checked).map(o => o.item)};
   }
 
   function qrImage(uri) {
@@ -405,7 +412,9 @@
       heading.append(d.button('重新打开', async () => { d.close(); await telegramChannel(url); }));
       const kinds = {video: '视频', audio: '音频', file: '文件', voice: '语音', round: '视频消息'};
       const panes = new Map();
-      const selected = new Set();
+      if (result.url && result.kind !== 'saved') {
+        heading.append(row(link('在 Telegram 中打开', result.url), d.button('复制链接', () => copyText(result.url))));
+      }
       const nav = row();
       const panesBox = element('div');
       const buttons = row();
@@ -456,12 +465,17 @@
         await copyText(summary);
         d.say('已复制');
       };
-      buttons.append(d.button('复制说明', () => copy('caption')), d.button('复制消息链接', () => copy('url')));
+      buttons.append(d.button('复制说明', () => copy('caption')));
+      if (!['saved', 'bot'].includes(result.kind)) buttons.append(d.button('复制消息链接', () => copy('url')));
       buttons.append(d.button('下载所选消息', async () => {
-        selected.clear();
-        for (const {list} of panes.values()) for (const item of list.picked()) selected.add(item.id);
+        const items = picked();
+        const selected = new Set(items.map(item => item.id));
         if (!selected.size) throw new Error('请先勾选消息');
+        if (items.every(it => it.downloaded) && !confirm('已经下载过所选文件。仍要另存一份吗？')) return;
         const r = await api('tgDownload', {sessionId, ids: [...selected]});
+        if (r.added && !r.errors?.length) {
+          for (const {list} of panes.values()) list.markQueued(selected);
+        }
         d.say([`已加入 ${r.added} 项`, ...(r.errors || [])].join(' · '), !!r.errors?.length);
         await refresh();
       }, true));
@@ -473,24 +487,22 @@
     const d = dialog('我的 Telegram 对话', hint('正在读取…'));
     await d.run(async () => {
       const {items} = await api('tgDialogs');
-      const search = field('查找名称或用户名', 'search');
-      const list = element('section');
-      d.content.replaceChildren(row(search), list);
+      d.content.replaceChildren();
       const labels = {channel: '频道', group: '群组', chat: '群组', bot: '机器人', saved: '收藏夹'};
-      for (const item of items) {
-        const title = [labels[item.kind], item.title, item.username && `@${item.username}`].filter(Boolean).join(' · ');
-        list.append(row(element('div', title), d.button('打开', () => telegramChannel(item.url))));
-      }
-      search.oninput = () => {
-        for (const child of list.children) child.hidden = !child.textContent.toLowerCase().includes(search.value.toLowerCase());
-      };
+      const list = checklist(d.content, items, item => [labels[item.kind], item.title,
+        item.username && `@${item.username}`, item.members && `${item.members} 人`].filter(Boolean).join(' · '));
+      if (items.length) d.content.append(d.button('打开所选对话', async () => {
+        const urls = list.picked().map(item => item.url);
+        if (!urls.length) throw new Error('请先勾选对话');
+        await window.showTelegram(urls);
+      }, true));
       if (!items.length) list.append(hint('还没有对话'));
     });
   }
 
   function renderTelegram(d, state, reload) {
     const s = state.tg;
-    const box = d.section('Telegram', state.panError || (s.loggedIn ? `已登录 · ${s.user?.name || s.user?.username || ''}` : '未登录'));
+    const box = d.section('Telegram', state.panError || (s.loggedIn ? ['已登录', s.user?.name, s.user?.username, s.user?.phone, s.user?.premium && 'Premium'].filter(Boolean).join(' · ') : '未登录'));
     if (state.panError) return;
     const id = field('api_id');
     const hash = field('api_hash', 'password');

@@ -10,6 +10,7 @@
   <script src="/app.js" defer></script>
   <script src="/features.js" defer></script>
   <script src="/accounts.js" defer></script>
+  <script src="/updates.js" defer></script>
 </head>
 <body>
   <header class="topbar">
@@ -55,6 +56,11 @@
       </div>
     </section>
     <p id="notice" class="notice" role="status" hidden></p>
+    <details class="item" id="updates">
+      <summary>版本与更新</summary>
+      <p class="metadata" id="update-status" role="status"></p>
+      <div id="update-content"></div>
+    </details>
     <footer><span id="directory"></span><span id="pan-status"></span></footer>
     <p class="hint">TideHaul · 基于 MoyerZhang-Claude 的链接解析下载器 · <a href="/LICENSE">GPLv3</a> · 不附带任何担保 · <a href="https://github.com/VailElla/TideHaul" target="_blank" rel="noopener noreferrer">源码</a></p>
   </main>

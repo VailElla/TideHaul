@@ -13,6 +13,7 @@ from urllib.request import ProxyHandler, build_opener
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+ENGINE = Path(os.environ.get('TIDEHAUL_TEST_ENGINE', ROOT / 'build' / ('pan-engine.exe' if os.name == 'nt' else 'pan-engine')))
 _temp = tempfile.TemporaryDirectory()
 STATE = Path(_temp.name).resolve()
 os.environ['TIDEHAUL_DATA_ROOT'] = str(STATE)
@@ -119,6 +120,7 @@ class TestAccounts(unittest.TestCase):
         self.pan.side_effect = [[], {}]
         record = '.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tfixture-secret\n'
         self.assertEqual(self.call('cookieImport', cookies=record)['count'], 1)
+        self.accounts.bili_info = {'name': 'demo', 'refresh': 'failed: fixture-secret'}
         result = self.call('list')
         self.assertNotIn('fixture-secret', json.dumps(result))
         self.assertIn('tencent.com', {s['key'] for s in result['sites']})
@@ -130,7 +132,7 @@ class TestAccounts(unittest.TestCase):
         self.pan.side_effect = [{'stage': 'qr', 'qr': 'raw-credential'}, {'stage': 'code'}, {'stage': 'password'},
                                 {'stage': 'done'}, [{'url': 'tg://saved'}],
                                 {'peerId': 12, 'post': 9, 'sessionId': 'session', 'title': 'fixture', 'counts': {'video': 2}},
-                                {'items': [{'name': 'fixture.mp4', 'size': 3}]}, {'added': [], 'errors': ['provider error']}, None]
+                                {'items': [{'name': 'fixture.mp4', 'size': 3}]}, {'added': [{'id': 'download-id', 'name': 'fixture.mp4'}], 'errors': ['provider error']}, None]
         self.assertNotIn('qr', self.call('tgLoginQR'))
         self.call('tgSendCode', phone='+123')
         self.call('tgSignIn', code='1234')
@@ -141,6 +143,7 @@ class TestAccounts(unittest.TestCase):
         self.call('tgScan', sessionId='session', kind='video')
         job = self.call('tgDownload', sessionId='session', ids=['9'], saveDir='/irrelevant')
         self.assertEqual(job['errors'], ['provider error'])
+        self.assertEqual(self.d.history.add_batch.call_args.args[-1], ['download-id'])
         self.assertEqual(Path(self.pan.call_args.kwargs['saveDir']).parent, self.d.folder / 'Telegram')
         self.call('tgClose', sessionId='session')
         self.assertRaises(AccountError, self.call, 'tgScan', sessionId='session', kind='file')
@@ -241,7 +244,7 @@ class TestAccounts(unittest.TestCase):
             upload.assert_not_called()
 
     def test_real_engine_isolated_status_and_detection(self):
-        binary = ROOT / 'build' / ('pan-engine.exe' if os.name == 'nt' else 'pan-engine')
+        binary = ENGINE
         if not binary.is_file():
             self.skipTest('Build the engine first')
         self.accounts.pan = self.accounts.telegram.pan = engine = PanEngine(binary, STATE / 'engine', self.d.folder, 'test', key=self.key)

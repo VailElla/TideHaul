@@ -6,9 +6,11 @@ import logging
 import os
 import re
 import signal
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
@@ -39,6 +41,7 @@ CONTENT = {
     '/nodes.js': ('nodes.js', 'text/javascript; charset=utf-8'),
     '/features.js': ('features.js', 'text/javascript; charset=utf-8'),
     '/shares.js': ('shares.js', 'text/javascript; charset=utf-8'),
+    '/updates.js': ('updates.js', 'text/javascript; charset=utf-8'),
     '/app.js': ('app.js', 'text/javascript; charset=utf-8'),
     '/style.css': ('style.css', 'text/css; charset=utf-8'),
 }
@@ -90,8 +93,9 @@ class InputError(ValueError):
 
 class Downloads(Features, Shares):
     def __init__(self, download_dir, pan_binary):
-        from app import core, task_store, core_update
+        from app import core_update
         core_update.install_override()
+        from app import core, task_store
         from app.config import DATA, Settings, ffmpeg_dir
         from app.history import History
 
@@ -133,6 +137,7 @@ class Downloads(Features, Shares):
         self.manager.renderer = self.nodes
         for task in task_store.load():
             self.manager.restore(task)
+        self.resume_core_retry()
 
     def node_action(self, body):
         return self.nodes.manage(body)
@@ -197,6 +202,7 @@ class Downloads(Features, Shares):
                 if task.status in (self.core.DONE, self.core.EXISTS) and row_id in links:
                     view['download'] = links[row_id]
                 tasks.append(view)
+        saved = self.history.pan_downloads()
         if self.pan_version:
             try:
                 pan_tasks = self.pan.call('listTasks', timeout=2) or []
@@ -206,19 +212,21 @@ class Downloads(Features, Shares):
                     if item['id'] in batches:
                         view['batch'] = batches[item['id']]
                     tasks.append(view)
+                    stored = saved.pop(item['id'], None)
                     if item['status'] == 'completed':
-                        row = {'id': view['id'], 'title': item['name'], 'platform': item['provider'],
-                               'quality': '网盘 / 种子', 'size': item['size'], 'ts': item['finishedAt'] / 1000}
-                        if self.pan_identity(item):
-                            view['download'] = row['download'] = f"/api/files/pan/{item['id']}"
-                        elif item['provider'] == 'torrent':
-                            view['outputs'] = row['outputs'] = self.pan_outputs(item)
-                        row.update(filepath=item['filePath'], verified=item.get('verified'), files=item.get('files'))
-                        history.append(row)
+                        row = self.pan_history_row(item)
+                        if not stored and (row.get('download') or row.get('outputs')):
+                            self.history.retain_pan_details(item)
+                        if not stored or not stored['hidden']:
+                            history.append(row)
+                        for key in ('download', 'outputs'):
+                            if key in row:
+                                view[key] = row[key]
             except PanError as exc:
                 self.pan_error = str(exc)
             else:
                 self.pan_error = ''
+        history.extend(self.pan_history_row(item) for item in saved.values() if not item['hidden'])
         for item in [*tasks, *history]:
             if item.get('download'):
                 item['preview'] = files.preview_type(item['filepath'])
@@ -238,7 +246,7 @@ class Downloads(Features, Shares):
         paths = self.pan_members(item) if item.get('manifest') else []
         mark = files.identity(self.folder, item['filePath'], item['size']) if not item.get('manifest') else None
         if mark:
-            self.history.record_pan_artifact(item['id'], item['filePath'], mark)
+            self.history.record_pan_artifact(item, mark)
 
         if hasattr(self, 'accounts') and (mark or paths):
             self.accounts.cloud.completed('pan:' + item['id'], item['filePath'], item['name'], item['provider'],
@@ -262,17 +270,14 @@ class Downloads(Features, Shares):
         if video:
             return self.history.artifact(video[1])
         pan = re.fullmatch(r'/api/files/pan/([a-zA-Z0-9_-]{1,64})(?:/([1-9][0-9]{0,17}))?', path)
-        if pan and self.pan_version:
-            for item in self.pan.call('listTasks', timeout=2) or []:
-                if item['id'] != pan[1] or item['status'] != 'completed':
-                    continue
-                if pan[2]:
-                    record = self.history.output(pan[2], pan=pan[1])
-                    if record and Path(record[0]).is_relative_to(item['filePath']):
-                        return record
-                    return None
-                if mark := self.pan_identity(item):
-                    return item['filePath'], mark
+        if pan and (item := self.pan_record(pan[1])):
+            if pan[2]:
+                record = self.history.output(pan[2], pan=pan[1])
+                if record and Path(record[0]).is_relative_to(item['filePath']):
+                    return record
+                return None
+            if mark := self.pan_identity(item):
+                return item['filePath'], mark
         return None
 
     @staticmethod
@@ -303,7 +308,10 @@ class Downloads(Features, Shares):
                 if (not isinstance(picked, list) or not picked or
                         not all(type(i) is int and 0 <= i < len(entries) for i in picked)):
                     raise InputError('请勾选播放列表中的视频')
-                text = '\n'.join(entries[i]['url'] for i in picked)
+                urls = [entries[i]['url'] for i in picked if not entries[i].get('invalid')]
+                if 'urls' in body and urls != body['urls']:
+                    raise InputError('列表已切换，请重新选择')
+                text = '\n'.join(urls)
         if not isinstance(text, str) or not text.strip():
             raise InputError('请粘贴要解析的链接')
         text = self.core.unwrap_links(text)
@@ -350,7 +358,7 @@ class Downloads(Features, Shares):
             for url in urls:
                 job_id = self.new_job('video', url)
                 ids.append(job_id)
-                self.submit_video(job_id, url, probe='playlist' not in body)
+                self.submit_video(job_id, url, probe='playlist' not in body, auto=body.get('auto'))
             for link in shares:
                 job_id = self.new_job('share', link['url'], link=link)
                 ids.append(job_id)
@@ -372,7 +380,7 @@ class Downloads(Features, Shares):
             job = self.jobs[job_id]
             job['view'] = dict(job['view'], **fields)
 
-    def submit_video(self, job_id, source, probe=True, extra=None):
+    def submit_video(self, job_id, source, probe=True, extra=None, auto=False):
         from app import comments, details, history, help_guide
 
         def on_result(_url, video):
@@ -403,7 +411,8 @@ class Downloads(Features, Shares):
                                    len(collection.get('entries') or []))
 
         def on_error(_url, why, raw):
-            self.update(job_id, error=why.text, raw=raw, action=why.act, site=why.site,
+            self.update(job_id, error=why.text, raw=raw, outdated=self.core.looks_outdated(raw),
+                        action=why.act, site=why.site,
                         help=help_guide.find(why.help, 'pc') if why.help else '')
             if why.act == 'sniff' and not extra:
                 self.sniff({'url': source})
@@ -418,6 +427,12 @@ class Downloads(Features, Shares):
                     self.update(job_id, state='error', error=str(future.exception()))
                 elif result.get('videos') or result.get('playlist'):
                     self.update(job_id, state='ready')
+                    if auto:
+                        for index, video in enumerate(self.jobs[job_id]['videos']):
+                            try:
+                                self.auto_download(job_id, index, video)
+                            except Exception as exc:
+                                self.update(job_id, error=str(exc), state='error')
                 else:
                     self.update(job_id, state='error', error=result.get('error') or '没有找到可下载的格式')
 
@@ -443,7 +458,8 @@ class Downloads(Features, Shares):
                     self.history.add_parse('pan', f"{link['provider']}:{link['id']}", result['title'],
                                            result['providerName'], '', link['url'], count=len(result['entries'] or []))
                     self.update(job_id, state='ready', title=result['title'], platform=result['providerName'],
-                                provider=link['provider'], dirs=[], entries=result['entries'] or [], note=note, error='')
+                                revision=self.jobs[job_id]['view'].get('revision', 0) + 1, provider=link['provider'],
+                                dirs=[], entries=result['entries'] or [], note=note, error='')
         except PanError as exc:
             self.update(job_id, state='error', error=str(exc))
 
@@ -519,6 +535,25 @@ class Downloads(Features, Shares):
             self.accounts.cloud.track(added)
         return {'added': len(added), 'errors': result['errors'] or []}
 
+    def auto_download(self, job_id, index, video):
+        preset = self.settings.preset
+        choices = [o for o in video.options if not o.pinned_codec]
+        if not choices:
+            return
+        opt = choices[0]
+        if preset in ('audio', 'mp3'):
+            target = 'mp3' if preset == 'mp3' else 'flac'
+            opt = next((o for o in choices if o.convert == target), None) or next(
+                (o for o in choices if o.tag == '音频'), next((o for o in choices if o.kind == 'audio'), opt))
+        elif preset.isdecimal():
+            videos = [o for o in choices if o.kind == 'video']
+            if videos:
+                opt = next((o for o in videos if o.res and o.res <= int(preset)), videos[-1])
+        request = {'job': job_id, 'video': index, 'quality': video.options.index(opt)}
+        if opt.kind != 'video' or not self.core.has_danmaku(video.info):
+            request['danmakuArea'] = 0
+        self.download_video(request)
+
     def download_video(self, body):
         from app.config import DANMAKU_AREAS
 
@@ -590,6 +625,8 @@ class Downloads(Features, Shares):
             return self.retry_pan(batch=task_id)
         if kind == 'pan':
             if action in ('remove', 'cancel'):
+                if action == 'remove' and (item := self.pan_record(task_id)):
+                    self.history.retain_pan_details(item)
                 self.pan.call('removeMany', ids=[task_id], deleteFile=False)
             else:
                 self.pan.call(action, id=task_id)
@@ -645,6 +682,8 @@ class Handler(BaseHTTPRequestHandler):
         '/api/accounts': 'account_action',
         '/api/thumbnail': 'thumbnail',
         '/api/preferences': 'preferences',
+        '/api/updates': 'app_action',
+        '/api/update-package': 'app_package',
         '/api/core': 'core_action',
         '/api/library': 'library',
         '/api/collection': 'collection',
@@ -808,6 +847,17 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(length))
             if not isinstance(body, dict):
                 raise InputError('请求格式无效')
+            if route == 'app_package':
+                with tempfile.TemporaryFile() as stream:
+                    asset = self.server.downloads.app_package(body, stream)
+                    self.response_headers(200, 'application/octet-stream', asset['size'])
+                    self.send_header('Content-Disposition', files.attachment(asset['name']))
+                    self.end_headers()
+                    try:
+                        shutil.copyfileobj(stream, self.wfile)
+                    except OSError:
+                        pass  # Browser disconnected during transfer.
+                return
             data = getattr(self.server.downloads, route)(body)
         except InputError as exc:
             self.respond(400, {'error': str(exc)})
@@ -878,6 +928,7 @@ def main():
                 signal.signal(sig, lambda *_: shutdown_event.set())
             if args.exit_on_stdin_eof:
                 threading.Thread(target=watch_stdin, args=(shutdown_event,), daemon=True).start()
+            stack.callback(server.downloads.start_update_checks(shutdown_event, args.exit_on_stdin_eof))
             server.timeout = 0.5
             log.info('Web UI listening on http://127.0.0.1:%s', server.server_port)
             while not shutdown_event.is_set():

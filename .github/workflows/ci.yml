@@ -38,7 +38,9 @@ jobs:
           cache: false
       - run: python -m pip install -r tools/packaging.txt
       - run: python -m compileall -q app web tools
-      - run: node --check web/static/app.js
+      - name: Check Web scripts
+        shell: bash
+        run: for f in web/static/*.js; do node --check "$f"; done
       - run: python tools/test_core_offline.py
       - run: python tools/test_web_offline.py
       - run: go vet -mod=readonly -tags nowebtorrent,purego_utp ./...
@@ -48,6 +50,11 @@ jobs:
       - run: go build -mod=readonly -tags nowebtorrent,purego_utp -trimpath -ldflags '-s -w -buildid=' -o ../build/ ./cmd/pan-engine
         working-directory: pan
       - run: python tools/check_engine.py
+      - run: python tools/test_lan_features.py
+      - run: python tools/test_source_streams.py
+      - run: python tools/test_accounts_offline.py
+      - run: python tools/test_shares_offline.py
+      - run: python tools/test_updates.py
       - run: python tools/source_archive.py
       - run: python tools/package.py
       - run: python -m pip install playwright==1.66.0

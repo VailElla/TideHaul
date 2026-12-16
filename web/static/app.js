@@ -79,12 +79,14 @@ function openHeading(card, title, badge, style = '') {
   card.append(heading);
 }
 
+function duration(value) {
+  return Math.floor(value / 60) + ':' + String(Math.floor(value % 60)).padStart(2, '0');
+}
+
 function renderVideo(video, job, index) {
   const variant = element('div', '', 'variant');
   openHeading(variant, video.title, video.platform);
-  const minutes = Math.floor(video.duration / 60);
-  const seconds = Math.floor(video.duration % 60);
-  const metadata = [video.uploader, video.duration && minutes + ':' + String(seconds).padStart(2, '0')].filter(Boolean);
+  const metadata = [video.uploader, video.duration && duration(video.duration)].filter(Boolean);
   if (metadata.length) variant.append(element('p', metadata.join(' · '), 'metadata'));
   if (video.locked) variant.append(element('p', video.locked, 'metadata'));
   if (!video.options.length) {
@@ -116,23 +118,49 @@ function selected(list) {
   return [...list.querySelectorAll('input:checked')].map(input => input.value);
 }
 
+// A list can be reloaded or switched without resetting another client's picks.
+const playlistChoices = new Map();
 function renderPlaylist(playlist, job) {
-  const container = document.createElement('details');
+  const container = disclosure([playlist.title, playlist.episodes ? playlist.episodes + ' 集' : '',
+    playlist.entries.length ? playlist.entries.length + ' 项' : ''].filter(Boolean).join(' · '));
   container.open = true;
-  container.append(element('summary', playlist.title + ' · ' + playlist.entries.length + ' 项'));
   if (playlist.sources?.length) {
     const sources = choose(Object.fromEntries(playlist.sources.map(s => [s.key, s.label])), playlist.source, '选择列表');
     container.append(sources, action('切换列表', () => call('collection', {job, source: sources.value})));
   }
   if (playlist.lazy) container.append(action('获取列表', () => call('collection', {job})));
-  if (playlist.entries.length) {
-    const list = pickList(playlist.entries.map((e, i) => ({...e, id: String(i)})));
-    container.append(pickTools(list), list, row(action('解析所选视频', async () => {
-      const picked = selected(list);
-      if (!picked.length) throw new Error('请先勾选视频');
-      await call('parse', {job, playlist: picked.map(Number)});
-    }, true)));
-  }
+  if (!playlist.entries.length) return container;
+  if (!playlistChoices.has(job)) playlistChoices.set(job, new Set());
+  const picked = playlistChoices.get(job);
+  const boxes = [];
+  const list = pickList(playlist.entries.map((e,i) => ({...e, id:String(i),
+    name: [playlist.current === i ? '当前' : '', e.invalid ? '已失效' : '', e.p ? 'P' + e.p : '', e.title,
+      e.duration ? duration(e.duration) : ''].filter(Boolean).join(' · ')})), (e,line) => {
+    const box = line.querySelector('input');
+    boxes.push(box);
+    box.disabled = Boolean(e.invalid);
+    box.checked = !box.disabled && picked.has(e.url);
+    box.onchange = () => box.checked ? picked.add(e.url) : picked.delete(e.url);
+    if (e.group && !playlist.entries.slice(0,Number(e.id)).some(a => a.no === e.no)) {
+      line.prepend(action('整集 · ' + e.group, () => {
+        const episode = boxes.filter((b,i) => !b.disabled && playlist.entries[i].no === e.no);
+        const check = !episode.every(b => b.checked);
+        for (const b of episode) { b.checked = check; b.onchange(); }
+      }));
+    }
+  });
+  const tools = pickTools(list);
+  if (playlist.current >= 0) tools.append(action('从当前开始', () => {
+    boxes.forEach((b,i) => { b.checked = !b.disabled && i >= playlist.current; b.onchange(); });
+  }));
+  const submit = async auto => {
+    const indexes = selected(list).map(Number);
+    if (!indexes.length) throw new Error('请先勾选视频');
+    await call('parse', {job, playlist:indexes, urls:indexes.map(i => playlist.entries[i].url), auto});
+    if (auto) selectTab('tasks',true);
+  };
+  container.append(tools, list, row(action('解析所选视频', () => submit(false), true),
+    action('解析后按预设下载', () => submit(true))));
   return container;
 }
 
@@ -303,6 +331,8 @@ async function refresh() {
   get('result-count').textContent = result.jobs.length || '';
   get('task-count').textContent = result.tasks.length || '';
   Object.assign(settings, result.display);
+  const activeShares = new Set(result.jobs.filter(job => job.kind === 'share').map(job => job.id));
+  for (const key of shareViews.keys()) if (!activeShares.has(key)) shareViews.delete(key);
   showJobs(result.jobs.map(job => job.videos ? {...job, display:result.display} : job));
   showTasks(result.tasks);
   renderLibrary(result);
