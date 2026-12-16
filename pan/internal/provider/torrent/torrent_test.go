@@ -18,7 +18,9 @@ import (
 	"github.com/anacrolix/torrent/storage"
 	"golang.org/x/time/rate"
 
+	"pandl/internal/config"
 	"pandl/internal/engine"
+	"pandl/internal/queue"
 	"pandl/internal/share"
 )
 
@@ -161,6 +163,10 @@ func TestFetchSelectedFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(src.Manifest) != 2 || src.Manifest[0].Path != "a.bin" || src.Manifest[1].Path != "c.txt" ||
+		src.Manifest[0].Size+src.Manifest[1].Size != size {
+		t.Fatalf("unexpected selected-file manifest: %+v", src.Manifest)
+	}
 	dest := filepath.Join(t.TempDir(), "测试种子.pandl")
 	var last int64
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -302,5 +308,62 @@ func TestTaskSourceJSON(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"ih":"0123456789abcdef0123456789abcdef01234567","files":[0,2]}`), &src); err != nil ||
 		len(src.Files) != 2 {
 		t.Fatal(err)
+	}
+}
+
+// Exercise the actual local peer, queue rename and completion event together.
+type completionSink chan queue.TaskView
+
+func (sink completionSink) TaskUpdated(v queue.TaskView) {
+	if v.Status == queue.StatusCompleted || v.Status == queue.StatusFailed {
+		sink <- v
+	}
+}
+func (completionSink) TaskRemoved(string)      {}
+func (completionSink) Progress(queue.Progress) {}
+
+func TestDirectoryManifestOnCompletionOnly(t *testing.T) {
+	files := map[string][]byte{"a.bin": random(130 << 10), "sub/b.bin": random(90 << 10), "c.txt": random(1 << 10)}
+	mi, seeder := seed(t, t.TempDir(), "group", files, 0)
+	m := testManager(t, seeder)
+	s := open(t, m, mi)
+	root, _ := s.List(context.Background(), "")
+	sub, _ := s.List(context.Background(), root[0].ID)
+	name, size, raw, err := s.Bundle([]share.Entry{root[1], sub[0]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink := make(completionSink, 1)
+	dest := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dest, name), 0755); err != nil {
+		t.Fatal(err)
+	}
+	q, err := queue.New(queue.Options{DataDir: t.TempDir(), Defaults: config.Defaults(dest), Events: sink})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	q.Register(ProviderID, NewResolver(m))
+	q.Start()
+	added, err := q.Add(queue.AddRequest{Provider: ProviderID, Source: raw, Name: name, Size: size, Files: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case v := <-sink:
+		if v.ID != added.ID || v.Status != queue.StatusCompleted || len(v.Manifest) != 2 || v.Name == name || v.Verified == "" {
+			t.Fatalf("unexpected completion: %+v", v)
+		}
+		for _, output := range v.Manifest {
+			data, err := os.ReadFile(filepath.Join(v.FilePath, output.Path))
+			if err != nil || int64(len(data)) != output.Size || !bytes.Equal(data, files[filepath.ToSlash(output.Path)]) {
+				t.Fatalf("manifest does not match bytes on disk: %+v (%v)", output, err)
+			}
+		}
+		if len(q.List()[0].Manifest) != 0 {
+			t.Fatal("snapshot must not carry a registration event")
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("timeout waiting for BT completion")
 	}
 }

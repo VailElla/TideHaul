@@ -485,7 +485,17 @@ func (r *Resolver) Resolve(_ context.Context, raw json.RawMessage, _ bool) (*eng
 		}
 		size += files[i].Length
 	}
+	// Reuse the writer's exact sanitized layout, including when just one
+	// file was selected from a multi-file torrent. Never enumerate the directory.
+	var manifest []engine.Output
+	if !single(&info) {
+		_, rel := layout(&info, "")
+		for _, i := range src.Files {
+			manifest = append(manifest, engine.Output{Path: rel(i), Size: files[i].Length})
+		}
+	}
 	return &engine.Source{
+		Manifest: manifest,
 		Size:     size,
 		FileName: info.BestName(),
 		Fetch: func(ctx context.Context, path string, report func(engine.FetchProgress)) error {

@@ -10,10 +10,18 @@ import (
 	"net/http"
 )
 
+// Output identifies one selected member of a completed directory download.
+// Paths are relative to the final task directory, not the staging directory.
+type Output struct {
+	Path string `json:"path"`
+	Size int64  `json:"size"`
+}
+
 // Source 描述一个可下载的地址，由平台适配器提供。
 type Source struct {
-	URL    string
-	Header http.Header
+	Manifest []Output
+	URL      string
+	Header   http.Header
 	// Open 不为 nil 时下载不走 HTTP：每条连接调用它，拿到从 offset 开始的数据（end 是这条连接负责的这一段的结尾，
 	// 读到 end 就够了；流可以比 end 多给，多出的部分不会写入）。Telegram 用：文件要通过它的接口一块一块地读。
 	// 用 Open 时 Size 必须已知。

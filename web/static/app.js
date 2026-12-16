@@ -136,41 +136,6 @@ function renderPlaylist(playlist, job) {
   return container;
 }
 
-function renderShare(job, card) {
-  openHeading(card, job.title || '网盘分享', job.platform);
-  const changeDir = async directory => {
-    await request('/api/share-dir', {job: job.id, directory});
-    await refresh();
-  };
-  if (job.dirs.length) {
-    const breadcrumb = element('div', '', 'row-actions');
-    breadcrumb.append(action('返回上一级', () => changeDir(null)),
-      element('span', job.dirs.map(item => item.name).join(' / '), 'muted'));
-    card.append(breadcrumb);
-  }
-  if (job.note) card.append(element('p', job.note, 'metadata'));
-  if (!job.entries.length) {
-    card.append(element('p', '这个文件夹没有可列出的文件。', 'metadata'));
-    return;
-  }
-  const list = pickList(job.entries, (item, row) => {
-    if (item.isDir) row.append(action('打开文件夹', () => changeDir(item.id)));
-    else row.append(element('span', bytes(item.size), 'muted'));
-  });
-  card.append(list);
-  if (!job.note) {
-    const buttons = element('div', '', 'row-actions');
-    buttons.append(action('下载所选', async () => {
-      const result = await request('/api/download-share', {job: job.id, entries: selected(list)});
-      if (result.added) selectTab('tasks', true);
-      notify('已添加 ' + result.added + ' 个任务' + (result.errors.length ? ' · ' + result.errors.join('\n') : ''),
-        result.errors.length > 0);
-      await refresh();
-    }, true));
-    card.append(buttons);
-  }
-}
-
 function renderJob(job) {
   const card = element('article', '', 'item');
   if (job.state === 'ready') {

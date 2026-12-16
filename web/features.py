@@ -113,6 +113,19 @@ class Features:
         db, cmd = self.history, body.get('action')
         parse = body.get('parse')
         row, section = body.get('id'), body.get('section')
+        if cmd == 'torrent':
+            from app import config
+            record = next((r for r in db.parses(kind='pan', limit=-1) if r['id'] == row), None)
+            if not record or not record['pkey'].startswith('torrent:'):
+                raise ValueError('找不到种子记录')
+            if record['url'].lower().startswith(('https://', 'http://', 'magnet:?')):
+                return self.submit({'text': record['url']})
+            path = Path(record['url'])
+            if (path.parent != Path(config.DATA) / 'torrents' or path.suffix != '.torrent'
+                    or not path.is_file() or path.is_symlink()
+                    or hashlib.sha256(path.read_bytes()).hexdigest() != path.stem):
+                raise ValueError('种子文件已移走或更改，请重新导入')
+            return self.open_torrent(path)
         if cmd == 'help':
             return {'groups': help_guide.groups('pc')}
         if cmd == 'visibility':
@@ -187,6 +200,8 @@ class Features:
             if not text:
                 raise ValueError(message)
             return dict(self.submit({'text': text}), message=message)
+        if body['kind'] != 'torrent' or not 0 < len(data) <= 32 << 20:
+            raise ValueError('请选择不超过 32 MB 的种子文件')
         folder = Path(config.DATA) / 'torrents'
         folder.mkdir(exist_ok=True)
         path = folder / (hashlib.sha256(data).hexdigest() + '.torrent')
@@ -194,7 +209,11 @@ class Features:
         return self.open_torrent(path)
 
     def open_torrent(self, path):
-        link = self.pan.call('detect', text=str(path))['shares'][0]
+        links = self.pan.call('detect', text=str(path))['shares']
+        link = next((entry for entry in links if entry['provider'] == 'torrent'
+                     and entry.get('extra', {}).get('kind') == 'file' and Path(entry['url']) == path), None)
+        if not link:
+            raise ValueError('无法打开种子，请重新导入')
         with self.lock:
             job_id = self.new_job('share', str(path), link=link)
             self.workers.submit(self.open_share, job_id)

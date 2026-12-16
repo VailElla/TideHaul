@@ -19,6 +19,7 @@ from pathlib import Path
 from app import APP_NAME, APP_VERSION
 from . import files
 from .features import Features
+from .shares import Shares, selection
 from .access import public_origin
 from .pan import PanEngine, PanError
 
@@ -36,6 +37,7 @@ CONTENT = {
     '/accounts.js': ('accounts.js', 'text/javascript; charset=utf-8'),
     '/accounts.css': ('accounts.css', 'text/css; charset=utf-8'),
     '/features.js': ('features.js', 'text/javascript; charset=utf-8'),
+    '/shares.js': ('shares.js', 'text/javascript; charset=utf-8'),
     '/app.js': ('app.js', 'text/javascript; charset=utf-8'),
     '/style.css': ('style.css', 'text/css; charset=utf-8'),
 }
@@ -85,7 +87,7 @@ class InputError(ValueError):
     pass
 
 
-class Downloads(Features):
+class Downloads(Features, Shares):
     def __init__(self, download_dir, pan_binary):
         from app import core, task_store, core_update
         core_update.install_override()
@@ -187,19 +189,30 @@ class Downloads(Features):
         if self.pan_version:
             try:
                 pan_tasks = self.pan.call('listTasks', timeout=2) or []
+                batches = self.pan_batches(pan_tasks)
                 for item in pan_tasks:
                     view = self.pan_task(item)
+                    if item['id'] in batches:
+                        view['batch'] = batches[item['id']]
                     tasks.append(view)
                     if item['status'] == 'completed':
                         row = {'id': view['id'], 'title': item['name'], 'platform': item['provider'],
                                'quality': '网盘 / 种子', 'size': item['size'], 'ts': item['finishedAt'] / 1000}
                         if self.pan_identity(item):
                             view['download'] = row['download'] = f"/api/files/pan/{item['id']}"
+                        elif item['provider'] == 'torrent':
+                            view['outputs'] = row['outputs'] = self.pan_outputs(item)
+                        row.update(filepath=item['filePath'], verified=item.get('verified'), files=item.get('files'))
                         history.append(row)
             except PanError as exc:
                 self.pan_error = str(exc)
             else:
                 self.pan_error = ''
+        for item in [*tasks, *history]:
+            if item.get('download'):
+                item['preview'] = files.preview_type(item['filepath'])
+            for output in item.get('outputs', []):
+                output['preview'] = files.preview_type(output['name'])
         history.sort(key=lambda item: item['ts'], reverse=True)
         return {'version': APP_VERSION, 'jobs': jobs, 'tasks': tasks, 'history': history,
                 'display': {k: getattr(self.settings, k) for k in ('preset','save_danmaku','danmaku_area','burn_danmaku','danmaku_fps','keep_original')},
@@ -209,12 +222,16 @@ class Downloads(Features):
     def pan_completed(self, item):
         # Only the engine's completion event can register a new file. Never
         # backfill from listTasks: paths in old snapshots may have been reused.
-        mark = files.identity(self.folder, item['filePath'], item['size'])
+        if item['status'] != 'completed':
+            return
+        paths = self.pan_members(item) if item.get('manifest') else []
+        mark = files.identity(self.folder, item['filePath'], item['size']) if not item.get('manifest') else None
         if mark:
             self.history.record_pan_artifact(item['id'], item['filePath'], mark)
 
-        if hasattr(self, 'accounts'):
-            self.accounts.cloud.completed('pan:' + item['id'], item['filePath'], item['name'], item['provider'])
+        if hasattr(self, 'accounts') and (mark or paths):
+            self.accounts.cloud.completed('pan:' + item['id'], item['filePath'], item['name'], item['provider'],
+                                          outputs=paths)
 
     def pan_identity(self, item):
         if item['status'] == 'completed':
@@ -233,10 +250,17 @@ class Downloads(Features):
         video = re.fullmatch(r'/api/files/video/([1-9][0-9]{0,17})', path)
         if video:
             return self.history.artifact(video[1])
-        pan = re.fullmatch(r'/api/files/pan/([a-zA-Z0-9_-]{1,64})', path)
+        pan = re.fullmatch(r'/api/files/pan/([a-zA-Z0-9_-]{1,64})(?:/([1-9][0-9]{0,17}))?', path)
         if pan and self.pan_version:
             for item in self.pan.call('listTasks', timeout=2) or []:
-                if item['id'] == pan[1] and (mark := self.pan_identity(item)):
+                if item['id'] != pan[1] or item['status'] != 'completed':
+                    continue
+                if pan[2]:
+                    record = self.history.output(pan[2], pan=pan[1])
+                    if record and Path(record[0]).is_relative_to(item['filePath']):
+                        return record
+                    return None
+                if mark := self.pan_identity(item):
                     return item['filePath'], mark
         return None
 
@@ -255,8 +279,8 @@ class Downloads(Features):
                 'platform': task['provider'], 'state': task['status'], 'stage': task['phase'],
                 'downloaded': task['downloaded'], 'size': task['size'], 'speed': task['speed'],
                 'error': task['error'], 'file': Path(task['filePath']).name, 'filepath': task['filePath'],
-                'eta': task.get('eta'), 'conns': task.get('conns'), 'verified': task.get('verified'),
-                'needLogin': task.get('needLogin'), 'retryAt': task.get('retryAt')}
+                'eta': max(0, task.get('eta', 0)), 'conns': task.get('conns'), 'verified': task.get('verified'),
+                'needLogin': task.get('needLogin'), 'retryAt': task.get('retryAt'), 'files': task.get('files')}
 
     def submit(self, body):
         text = body.get('text')
@@ -390,7 +414,9 @@ class Downloads(Features):
         with self.lock:
             link = self.jobs[job_id]['link']
         try:
-            result = self.pan.call('openShare', link=link, pwd=password)
+            # Magnet metadata has its own three-minute timeout in the provider.
+            timeout = 200 if link['provider'] == 'torrent' else 90
+            result = self.pan.call('openShare', link=link, pwd=password, timeout=timeout)
             if result['needPassword']:
                 self.update(job_id, state='password', label=result['passwordLabel'] or '提取码',
                             error='提取码错误' if result['wrongPassword'] else '')
@@ -401,7 +427,7 @@ class Downloads(Features):
                     self.history.add_parse('pan', f"{link['provider']}:{link['id']}", result['title'],
                                            result['providerName'], '', link['url'], count=len(result['entries'] or []))
                     self.update(job_id, state='ready', title=result['title'], platform=result['providerName'],
-                                dirs=[], entries=result['entries'] or [], note=note, error='')
+                                provider=link['provider'], dirs=[], entries=result['entries'] or [], note=note, error='')
         except PanError as exc:
             self.update(job_id, state='error', error=str(exc))
 
@@ -423,7 +449,15 @@ class Downloads(Features):
             job = self.get_job(body, 'share', ready=True)
             dirs = job['view']['dirs']
             directory = body.get('directory')
-            if directory is None:
+            if body.get('local'):
+                # Each browser keeps its own breadcrumb. Accept only directories
+                # previously returned by this share, never arbitrary provider IDs.
+                item = next((e for items in job['entries'].values() for e in items
+                             if e['isDir'] and e['id'] == directory), None)
+                if not item:
+                    raise InputError('请选择当前分享中的文件夹')
+                dirs = [item]
+            elif directory is None:
                 dirs = dirs[:-1]
             else:
                 item = next((entry for entry in job['view']['entries']
@@ -436,9 +470,11 @@ class Downloads(Features):
             cached = job['entries'].get(target)
         entries = cached if cached is not None else self.pan.call('listDir', sessionId=session, dirId=target)
         with self.lock:
-            if self.jobs.get(job['view']['id']) is not job:
+            if self.jobs.get(job['view']['id']) is not job or session != job['session']:
                 raise InputError('解析结果已过期，请重新解析')
             job['entries'][target] = entries or []
+            if body.get('local'):
+                return {'entries': entries or []}
             self.update(job['view']['id'], dirs=dirs, entries=entries or [])
         return {}
 
@@ -452,22 +488,20 @@ class Downloads(Features):
     def download_share(self, body):
         with self.lock:
             job = self.get_job(body, 'share', ready=True)
-            picked = body.get('entries')
-            if not isinstance(picked, list) or not picked or not all(isinstance(i, str) for i in picked):
-                raise InputError('请先勾选文件或文件夹')
-            ids = set(picked)
-            entries = [entry for entry in job['view']['entries'] if entry['id'] in ids]
-            if len(entries) != len(ids):
-                raise InputError('文件列表已经变化，请重新勾选')
+            entries, sizes, folders = selection(job['entries'], body.get('entries'))
             session = job['session']
+            link, title = job['link'], job['view']['title']
         if body.get('check'):
-            sizes = [item['size'] for item in entries if not item['isDir']]
-            return self.pan.call('stageNote', sessionId=session, sizes=sizes, folders=len(entries) - len(sizes))
+            return self.pan.call('stageNote', sessionId=session, sizes=sizes, folders=folders)
         subfolder = job['view']['platform'] if self.settings.subfolder != 'none' else '网盘'
-        result = self.pan.call('addShareTasks', timeout=90, sessionId=session, entries=entries,
-                               saveDir=str(self.folder / subfolder))
-        self.accounts.cloud.track(result['added'] or [])
-        return {'added': len(result['added']), 'errors': result['errors']}
+        folder = str(self.folder / subfolder)
+        result = self.pan.call('addShareTasks', timeout=240, sessionId=session, entries=entries, saveDir=folder)
+        added = result['added'] or []
+        if added:
+            self.history.add_batch(link['provider'], link['id'], title or entries[0]['name'], link['url'],
+                                   folder, [task['id'] for task in added])
+            self.accounts.cloud.track(added)
+        return {'added': len(added), 'errors': result['errors'] or []}
 
     def download_video(self, body):
         from app.config import DANMAKU_AREAS
@@ -526,6 +560,8 @@ class Downloads(Features):
         if not isinstance(action, str) or action not in actions or not isinstance(identifier, str):
             raise InputError('下载任务操作无效')
         kind, _, task_id = identifier.partition(':')
+        if kind == 'batch' and action == 'resume':
+            return self.retry_pan(batch=task_id)
         if kind == 'pan':
             if action in ('remove', 'cancel'):
                 self.pan.call('removeMany', ids=[task_id], deleteFile=False)
@@ -592,6 +628,7 @@ class Handler(BaseHTTPRequestHandler):
         '/api/parse': 'submit',
         '/api/share-password': 'share_password',
         '/api/share-dir': 'share_dir',
+        '/api/share-tree': 'share_tree',
         '/api/download-share': 'download_share',
         '/api/download-video': 'download_video',
         '/api/task-action': 'task_action',
@@ -638,20 +675,39 @@ class Handler(BaseHTTPRequestHandler):
                 and len(self.headers.get_all('Content-Length', [])) == 1
                 and 'Transfer-Encoding' not in self.headers)
 
-    def send_artifact(self):
+    def send_artifact(self, preview=False):
         with ExitStack() as stack:
             try:
                 downloads = self.server.downloads
-                record = downloads.artifact(self.path)
+                path = self.path.replace('/api/preview/', '/api/files/', 1) if preview else self.path
+                record = downloads.artifact(path)
                 if not record:
                     raise ValueError
                 filename, mark = record
+                content = files.preview_type(filename) if preview else 'application/octet-stream'
+                if not content:
+                    raise ValueError
                 stream, size = stack.enter_context(files.open_file(downloads.folder, filename, mark))
             except (OSError, ValueError, PanError):
                 self.respond(404, {'error': '成品不可用，请刷新下载列表'})
                 return
-            self.response_headers(200, 'application/octet-stream', size)
-            self.send_header('Content-Disposition', files.attachment(filename))
+            status, total = 200, size
+            if preview and 'Range' in self.headers:
+                try:
+                    start, end = files.byte_range(self.headers['Range'], total)
+                except ValueError:
+                    self.response_headers(416, content, 0)
+                    self.send_header('Content-Range', f'bytes */{total}')
+                    self.end_headers()
+                    return
+                status, size = 206, end - start + 1
+                stream.seek(start)
+            self.response_headers(status, content, size)
+            if preview:
+                self.send_header('Accept-Ranges', 'bytes')
+                if status == 206:
+                    self.send_header('Content-Range', f'bytes {start}-{end}/{total}')
+            self.send_header('Content-Disposition', 'inline' if preview else files.attachment(filename))
             self.send_header('Content-Security-Policy', "default-src 'none'; sandbox; frame-ancestors 'none'")
             self.end_headers()
             try:
@@ -676,6 +732,8 @@ class Handler(BaseHTTPRequestHandler):
             result = self.server.downloads.overview()
             result['shared'] = self.server.shared
             self.respond(200, result)
+        elif self.path.startswith('/api/preview/'):
+            self.send_artifact(preview=True)
         elif self.path.startswith('/api/files/'):
             self.send_artifact()
         elif self.path == '/health':
