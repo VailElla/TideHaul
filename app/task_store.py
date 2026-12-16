@@ -64,7 +64,7 @@ def _snapshot(tasks):
             'burn_device': t.burn_device, 'burn_encoder': t.burn_encoder,
             'burn_pending': dict(t.burn_pending, xml=t.danmaku_xml) if t.burn_pending and 'marks' in t.burn_pending else None,
             'danmaku_fps': t.danmaku_fps, 'keep_original': t.keep_original,
-            'burn_danmaku': t.burn_danmaku, 'gallery_marks': t.gallery_marks.copy(),
+            'burn_danmaku': t.burn_danmaku, 'burn_codec': t.burn_codec, 'gallery_marks': t.gallery_marks.copy(),
             'sidecars': list(t.sidecars) if t.option.kind == 'gallery' or t.burn_pending else [],
             'danmaku_area': t.danmaku_area, 'cloud': getattr(t, 'cloud', False),
             'save_danmaku': t.save_danmaku, 'overwrite': t.overwrite, 'section': t.section, 'precise': t.precise,
@@ -168,6 +168,9 @@ def load():
             t.save_subs = it.get('save_subs', True)
             t.burn_device = it.get('burn_device', 'local')
             t.burn_encoder = it.get('burn_encoder', 'auto')
+            t.burn_codec = it.get('burn_codec', 'h264')
+            if t.burn_codec not in core.CODECS:
+                continue
             t.burn_pending = it.get('burn_pending')
             if t.burn_pending:
                 t.filepath, t.danmaku_xml = t.burn_pending['video'], t.burn_pending['xml']

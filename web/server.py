@@ -19,6 +19,7 @@ from itertools import count
 from pathlib import Path
 
 from app import APP_NAME, APP_VERSION
+from app.danmaku_encoders import CODECS, ENCODER_CODEC
 from . import files
 from .features import Features
 from .shares import Shares, selection
@@ -317,7 +318,12 @@ class Downloads(Features, Shares):
 
     @staticmethod
     def video_task(task):
-        return {'id': f'video:{task.id}', 'title': task.video.title, 'detail': task.option.label,
+        detail = task.option.label
+        if task.burn_danmaku:
+            detail += ' · 弹幕版输出 ' + CODECS[task.burn_codec]
+        return {'id': f'video:{task.id}', 'title': task.video.title, 'detail': detail,
+                'burnCodec': task.burn_codec if task.burn_danmaku else None,
+                'burnEncoder': task.burn_encoder if task.burn_danmaku else None,
                 'platform': task.video.platform, 'state': task.status, 'stage': task.stage,
                 'downloaded': task.downloaded, 'size': task.total, 'speed': task.speed,
                 'progress': task.progress, 'error': task.error, 'raw': task.error_raw, 'file': Path(task.filepath).name,
@@ -621,17 +627,20 @@ class Downloads(Features, Shares):
                 raise InputError('请选择原帧率、60 帧或 120 帧')
             device = body.get('device', 'local') if burn else 'local'
             encoder = body.get('encoder', 'auto') if burn else 'auto'
-            from .nodes import ENCODERS
+            codec = body.get('burnCodec', 'h264') if burn else 'h264'
+            if not isinstance(codec, str) or codec not in CODECS:
+                raise InputError('请选择弹幕版输出格式：H.264、AV1 或 HEVC')
             if (not isinstance(device, str) or not isinstance(encoder, str)
-                    or encoder not in ENCODERS | {'auto', 'hardware'}
+                    or (encoder not in ('auto', 'hardware') and ENCODER_CODEC.get(encoder) != codec)
                     or (device not in ('auto', 'local') and device not in self.nodes.devices)):
-                raise InputError('设备或编码器不可用')
+                raise InputError('设备不可用或编码器与输出格式不匹配')
             keep = bool(body.get('keep', self.settings.keep_original) or option.pinned_codec)
             pick = tuple(sorted(set(body['pick']))) if body.get('pick') else None
             duplicate = next((task for task in self.manager.tasks if task.status in self.store.UNFINISHED
                               and (task.burn_device, task.burn_encoder) == (device, encoder)
                               and (task.danmaku_area or 0) == area
                               and (not area or (task.burn_danmaku, task.danmaku_fps) == (burn, fps))
+                              and task.burn_codec == codec
                               and task.section == section and task.precise == precise and task.pick == pick
                               and task.video.url == video.url and task.video.title == video.title
                               and task.option.format == option.format and task.option.tag == option.tag), None)
@@ -642,12 +651,20 @@ class Downloads(Features, Shares):
                     duplicate.keep_original = True
                     self.store.save_async(list(self.manager.tasks))
                 return {'task': f'video:{duplicate.id}', 'existing': duplicate.status}
+            # Quick downloads and legacy clients can request the local default before the first probe.
+            if burn and ('burnCodec' in body or encoder != 'auto' or device != 'local'):
+                from .nodes import ranking
+                # Do not fetch a large source for an explicitly unsupported route.
+                # Dispatch rechecks the live capabilities when the inputs are ready.
+                if not ranking(self.nodes.list(), device, encoder, 0, 0, codec):
+                    raise InputError(f'所选设备尚未试编通过 {CODECS[codec]}，请刷新设备或更换输出格式')
             from copy import copy
             task = self.core.DownloadTask(copy(video), option, self.settings.download_dir, self.settings.save_cover)
             task.section, task.precise, task.pick = section, precise, pick
             task.save_subs = self.settings.save_subs
             task.overwrite = bool(body.get('overwrite'))
             task.burn_device, task.burn_encoder = device, encoder
+            task.burn_codec = codec
             task.save_danmaku = area != 0
             task.danmaku_area = area or None
             task.burn_danmaku, task.danmaku_fps, task.keep_original = burn, fps, keep

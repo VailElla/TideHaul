@@ -282,10 +282,11 @@ def burn(ffmpeg, video, ass_file, out_path, fps=0, duration=None, on_progress=No
                 rate = media(ffmpeg, video)[2]
             except (KeyError, IndexError, OSError, ValueError, ZeroDivisionError, subprocess.SubprocessError):
                 pass
+        from .danmaku_encoders import timing
         pre, filt = filters(encoder, fps)
         cmd = [ffmpeg, '-nostdin', '-hide_banner', '-v', 'error', '-y', *pre, '-protocol_whitelist', 'file',
                '-i', os.path.abspath(video), *maps, '-filter:v:0', filt,
-               *([] if fps else ['-fps_mode:v:0', 'passthrough']),
+               *timing(encoder, fps),
                *_encoder_args(ffprobe, os.path.abspath(video), fps, encoder),
                '-c:a', 'copy', '-movflags', '+faststart', '-progress', 'pipe:1', '-nostats', tmp_out]
         from collections import deque
