@@ -9,6 +9,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
+from urllib.request import ProxyHandler, build_opener
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -144,6 +145,29 @@ class TestAccounts(unittest.TestCase):
         self.call('tgClose', sessionId='session')
         self.assertRaises(AccountError, self.call, 'tgScan', sessionId='session', kind='file')
 
+    def test_drive_oauth_loopback_get(self):
+        client = json.dumps({'installed': {'client_id': 'client', 'client_secret': 'synthetic'}})
+        self.call('cloudImport', client=client)
+        drive = self.accounts.cloud.drive
+        opener = build_opener(ProxyHandler({}))
+        response = Mock(status_code=200, content=b'{}')
+        response.json.return_value = {'refresh_token': 'fixture-refresh', 'access_token': 'fixture-access'}
+        with patch.object(drive.auth, '_session') as session, patch.object(drive, 'account', return_value={}):
+            session.return_value.post.return_value = response
+            start = self.call('cloudLogin')
+            query = parse_qs(urlsplit(start['url']).query)
+            redirect = query['redirect_uri'][0]
+            with opener.open(redirect, timeout=3) as reply:
+                self.assertEqual(reply.status, 204)
+            with opener.open(redirect + '?code=test&state=stale', timeout=3) as reply:
+                self.assertIn('没有完成授权', reply.read().decode())
+            self.assertFalse(drive.auth.logged_in)
+            with opener.open(redirect + '?code=test&state=' + query['state'][0], timeout=3) as reply:
+                self.assertIn('已收到授权', reply.read().decode())
+            self.accounts.cloud.auth_thread.join(3)
+            self.assertTrue(drive.auth.logged_in)
+            self.call('cloudLogout')
+
     def test_drive_oauth_state_and_fixed_endpoint(self):
         client = json.dumps({'installed': {'client_id': 'client', 'client_secret': 'fixture-secret',
                                             'token_uri': 'https://example.test/not-google'}})
@@ -166,6 +190,20 @@ class TestAccounts(unittest.TestCase):
             self.assertNotIn(b'fixture-refresh', Path(gdrive.TOKEN_PATH).read_bytes())
             self.call('cloudLogout')
             self.assertFalse(drive.auth.logged_in)
+
+    def test_gallery_additions_do_not_discard_earlier_verified_files(self):
+        cloud = self.accounts.cloud
+        gallery = self.d.folder / 'album'
+        gallery.mkdir()
+        a, b, c = [gallery / name for name in ('a', 'b', 'c')]
+        for file in (a, b, c):
+            file.write_bytes(b'one')
+        cloud.completed('video:gallery', gallery, 'album', 'demo', outputs=[a])
+        cloud.completed('video:gallery', gallery, 'album', 'demo', outputs=[b])
+        self.assertEqual([e[0] for e in cloud.records['video:gallery']['files']], [str(a), str(b)])
+        a.write_bytes(b'replaced')
+        cloud.completed('video:gallery', gallery, 'album', 'demo', outputs=[c])
+        self.assertEqual([e[0] for e in cloud.records['video:gallery']['files']], [str(b), str(c)])
 
     def test_backup_manifest_identity_and_resume(self):
         cloud = self.accounts.cloud
@@ -211,6 +249,16 @@ class TestAccounts(unittest.TestCase):
         self.assertEqual({a['provider'] for a in self.call('list')['pan'] if a['canLogin']}, {'quark', 'baidu', 'pikpak', 'pan123'})
         self.assertEqual(len(self.call('tgDetect', text='tg://saved https://example.test https://t.me/example/42')['links']), 2)
         self.assertFalse(self.call('pendingCaptchas')['items'])
+        from web.server import Downloads
+        import itertools
+        d = Downloads.__new__(Downloads)
+        d.pan, d.pan_version, d.core = engine, 'test', core
+        d.jobs, d.lock, d.sequence = {}, threading.RLock(), itertools.count(1)
+        d.submit_video, d.workers = Mock(), Mock()
+        mixed = d.submit({'text': 'tg://saved https://t.me/example/9 https://example.test/clip ' + 'abcd' * 10})
+        self.assertEqual(mixed['telegram'], ['tg://saved', 'https://t.me/example/9'])
+        self.assertEqual({d.jobs[k]['view']['kind'] for k in mixed['ids']}, {'video', 'share'})
+        self.assertEqual(d.submit_video.call_count, 1)
         self.assertRaises(AccountError, self.call, 'tgLoginQR')
 
 
