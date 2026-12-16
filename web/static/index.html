@@ -54,9 +54,10 @@
         <button id="tab-history" type="button" role="tab" aria-controls="history" aria-selected="false" tabindex="-1">下载历史</button>
       </div>
       <div id="results" class="panel" role="tabpanel" aria-labelledby="tab-results" tabindex="0"><p class="empty">解析结果会显示在这里。</p></div>
+      <div id="task-tools" class="row-actions" hidden></div>
       <div id="tasks" class="panel" role="tabpanel" aria-labelledby="tab-tasks" tabindex="0" hidden></div>
       <div id="history" class="panel" role="tabpanel" aria-labelledby="tab-history" tabindex="0" hidden>
-        <div class="row-actions"><select id="library-kind" aria-label="历史类型"><option value="downloads">下载历史</option><option value="parses">解析历史</option></select>
+        <div class="row-actions"><select id="library-kind" aria-label="历史类型"><option value="downloads">下载历史</option><option value="recent">最近下载</option><option value="parses">解析历史</option></select>
         <select id="sections" aria-label="分区"></select><input id="search" type="search" aria-label="搜索历史" placeholder="标题、链接、作者或平台"></div>
         <div class="row-actions" id="library-tools"></div><div id="records"></div>
       </div>

@@ -103,7 +103,7 @@ function renderShare(job, card) {
       }, 300);
     }
   }
-  const download = action('下载所选', async () => {
+  const enqueue = async () => {
     if (!selectedIDs.length || state.adding || job.note) return;
     state.adding = true;
     download.textContent = '正在添加…';
@@ -118,7 +118,10 @@ function renderShare(job, card) {
       download.textContent = '下载所选';
       updateSelection();
     }
-  }, true);
+  };
+  const download = action('下载所选', enqueue, true);
+  card.classList.add('batch-share');
+  card.enqueue = enqueue;
   controls.append(download, action('清空选择', () => { picked.clear(); updateSelection(); }));
   function show() {
     const query = state.query.trim().toLowerCase();

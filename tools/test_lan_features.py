@@ -69,6 +69,51 @@ class LanFeatures(unittest.TestCase):
         finally:
             task_store.save([])
 
+    def test_upgrade_keep_original_on_duplicate(self):
+        d = self.d
+        d.download_video(dict(self.request, burn=True, fps=60, keep=False))
+        d.download_video(dict(self.request, burn=True, fps=60, keep=True))
+        self.assertEqual(len(d.manager.tasks), 1)
+        self.assertTrue(d.manager.tasks[0].keep_original)
+        task_store.save(d.manager.tasks)
+        self.addCleanup(task_store.save, [])
+        self.assertTrue(task_store.load()[0].keep_original)
+
+    def test_gallery_resume_and_one_slide_per_selection(self):
+        from unittest.mock import patch
+        d = self.d
+        d.accounts = Mock()
+        manager = core.DownloadManager(lambda:d.settings, d.task_changed, Mock())
+        self.addCleanup(manager.shutdown)
+        manager.gallery_completed = d.gallery_completed
+        info = self.video.info
+        info['vd_gallery'] = [{'url': f'https://example.org/{i}.png','ext':'png'} for i in range(4)]
+        self.video.options = core.gallery_options(info)
+        def fetch(_ydl, urls, headers, path, progress, stopped):
+            Path(path).write_bytes(b'image')
+            progress(5)
+            task._stop = 'pause'
+            return 5,path
+        for pick in [[1,2],[3],[4]]:
+            d.download_video(dict(self.request, pick=pick,danmakuArea=0))
+            task = d.manager.tasks[-1]
+            with patch.object(core,'fetch_file',fetch):
+                manager._download_gallery(task)
+            self.assertEqual(task.status, core.PAUSED)
+            self.assertEqual(len(task.gallery_marks),len(pick))
+            task_store.save([task])
+            restored = task_store.load()[0]
+            self.addCleanup(task_store.save, [])
+            if len(pick)>1:
+                path = Path(restored.sidecars[0]); path.unlink(); path.write_bytes(b'other')
+            manager._download_gallery(restored)
+            self.assertEqual(restored.status, core.EXISTS, restored.error)
+            d.task_changed(restored)
+        records = d.history.recent()
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]['size'], 15)
+        self.assertEqual(len(d.outputs(f"video:{records[0]['id']}")),3)
+
     def test_original_during_burn(self):
         d = self.d
         d.download_video(dict(self.request, burn=True))

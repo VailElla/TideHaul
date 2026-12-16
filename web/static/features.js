@@ -61,8 +61,10 @@ function appendOutputs(card, item) {
   card.append(list);
 }
 function parseTimestamp(value) {
-  const fields = value.trim().replace(/(\d+)\s*(?:小时|时)/, '$1:')
-    .replace(/(\d+)\s*分(?:钟)?/, '$1:').replace(/秒$/, '').replace(/:$/, ':0').split(/[:：]/);
+  const text = value.trim();
+  const units = text.match(/^(?:(\d+)\s*(?:小时|时)\s*)?(?:(\d+)\s*分(?:钟)?\s*)?(?:(\d+(?:\.\d+)?)\s*秒)?$/);
+  if (text && units) return Number(units[1] || 0)*3600 + Number(units[2] || 0)*60 + Number(units[3] || 0);
+  const fields = text.split(/[:：]/);
   if (!fields.every(f => /^\d+(\.\d+)?$/.test(f))) throw new Error('请输入秒数或 时:分:秒');
   return fields.reduce((total, number) => total * 60 + Number(number), 0);
 }
@@ -134,7 +136,8 @@ function videoControls(variant, video, job, index) {
     save.download = `${video.title}${picture ? ' - ' + picture : ''}.${image.slice(11,image.indexOf(';'))}`;
     save.href = image;
     panel.append(save, action('复制图片', async () => {
-      const bitmap = await createImageBitmap(await (await fetch(image)).blob());
+      await photo.decode();
+      const bitmap = await createImageBitmap(photo);
       const canvas = document.createElement('canvas');
       canvas.width = bitmap.width;
       canvas.height = bitmap.height;
@@ -156,7 +159,7 @@ function videoControls(variant, video, job, index) {
     variant.append(photos);
   }
   const overwrite = input('覆盖已有文件', false, 'checkbox');
-  const enqueue = async () => {
+  const enqueue = async (batch = false) => {
     const o = options[Number(select.value)];
     const body = {job: job.id, video: index, quality: Number(select.value), format: o.format, pinned: o.pinned,
       overwrite: overwrite.checked, danmakuArea: video.danmaku && !area.hidden ? Number(area.value) : 0,
@@ -169,6 +172,9 @@ function videoControls(variant, video, job, index) {
       body.pick = selected(gallery).map(Number);
       if (!body.pick.length) throw new Error('请勾选要下载的图片');
     }
+    if (batch && !body.overwrite && !body.section && !body.pick && !body.burn &&
+        libraryData.tasks.some(t => t.url === video.url && t.format === o.format &&
+          ['done','exists'].includes(t.state) && t.download)) return;
     const result = await request('/api/download-video', body);
     return result.existing ? '任务已在队列中：' + (taskStates[result.existing] || result.existing) : '已加入下载队列';
   };
@@ -200,6 +206,12 @@ function commentOptions(url) {
     action('抓取评论', () => call('comments', {url, options: {sort: sort.value, max_main: Number(limit.value),
       sub_mode: sub.value, sub_limit: Number(replies.value), avatars: avatars.checked, images: images.checked,
       image_quality: imageQuality.value, formats: formats.filter(([,c]) => c.checked).map(([k]) => k)}}), true)));
+  const last = element('div');
+  details.append(action('上次导出', async () => {
+    const result = await libraryAction('last-comments', {url});
+    last.textContent = `主评论 ${result.main} · 回复 ${result.sub}`;
+    appendOutputs(last, result);
+  }),last);
   return details;
 }
 function renderExtra(card, job) {
@@ -447,7 +459,10 @@ function historyActions(card, item) {
     const target = choose({'':'不分区', ...Object.fromEntries(sections.map(s => [s.id, s.name]))}, item.section_id ?? '', '分区');
     controls.append(target, action('移至分区', () => libraryAction('move', {id, section:Number(target.value) || null})));
   }
-  controls.append(action('删除记录', () => libraryAction('delete', {id})));
+  controls.append(action('删除记录', () => {
+    if (libraryMode() || confirm('删除下载记录会同时移除队列中的取回链接，不会删除磁盘文件。继续？'))
+      return libraryAction('delete', {id});
+  }));
   card.append(controls);
 }
 function renderLibrary(result) {
@@ -465,7 +480,7 @@ function renderLibrary(result) {
     select.value = result.sections.some(s => !s.hidden && String(s.id) === current) ? current : '';
   }
   const q = get('search').value.trim().toLowerCase();
-  const rows = items.filter(item =>
+  const rows = (get('library-kind').value === 'recent' ? items.slice(0,30) : items).filter(item =>
     (!select.value || item.section_id === Number(select.value)) && (!q || [item.title, item.orig_title, item.platform,
       item.uploader, item.url, item.quality].join(' ').toLowerCase().includes(q)));
   showHistory(rows.map(item => ({...item, parse: libraryMode(), sections: signature})));
@@ -568,6 +583,9 @@ get('source').addEventListener('paste', event => {
   else if (settings.auto_parse_clipboard) setTimeout(() => get('parse-form').requestSubmit(), 0);
 });
 document.addEventListener('keydown', event => {
+  if ((event.ctrlKey || event.metaKey) && event.code === 'KeyK') {
+    event.preventDefault(); selectTab('history'); get('search').focus(); return;
+  }
   const shortcut = [event.ctrlKey && 'Ctrl', event.metaKey && 'Meta', event.altKey && 'Alt', event.shiftKey && 'Shift',
     event.code.replace(/^Key/, '')].filter(Boolean).join('+');
   if (shortcut === settings.hotkey) { event.preventDefault(); get('paste').click(); }
@@ -576,14 +594,28 @@ get('tools').append(action('种子 / 二维码 / 文本', () => get('file-import
   const url = prompt('输入要检查的网页地址',get('source').value.trim());
   if (url) { await call('sniff',{url}); selectTab('results',true); }
 }), action('全部下载', async () => {
-  const cards = [...document.querySelectorAll('#results .variant')].filter(el => el.enqueue);
+  const cards = [...document.querySelectorAll('#results .variant, #results .batch-share')].filter(el => el.enqueue);
   if (!cards.length) throw new Error('没有可下载的项目');
   const errors = [];
   for (const card of cards) {
-    try { await card.enqueue(); } catch (error) { errors.push(error.message); }
+    try { await card.enqueue(true); } catch (error) { errors.push(error.message); }
   }
   selectTab('tasks',true);
   await refresh();
   if (errors.length) notify(errors.join('\n'),true);
 }), action('设置与帮助',showSettings));
+for (const [title, states, command] of [
+  ['全部暂停',['queued','running'],'pause'], ['全部继续',['paused'],'resume'],
+  ['重试全部失败',['failed'],'resume'], ['清除已完成',['done','completed','exists'],'remove']
+]) {
+  get('task-tools').append(action(title,async () => {
+    const errors=[];
+    for (const t of libraryData.tasks.filter(t => states.includes(t.state))) {
+      try { await request('/api/task-action',{task:t.id,action:command}); }
+      catch (e) { errors.push(t.title + '：' + e.message); }
+    }
+    await refresh();
+    if (errors.length) throw new Error(errors.join('\n'));
+  }));
+}
 preferences().catch(e => notify(e.message,true)).finally(poll);

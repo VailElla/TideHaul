@@ -56,6 +56,7 @@ function action(label, run, primary = false) {
 }
 
 function selectTab(id, focus = false) {
+  get('task-tools').hidden = id !== 'tasks';
   for (const tab of tabs) {
     const selected = tab.id === 'tab-' + id;
     tab.setAttribute('aria-selected', selected);
@@ -273,6 +274,7 @@ function renderHistory(item) {
     card.append(buttons);
   }
   historyActions(card, item);
+  if (item.comments) card.append(commentOptions(item.url));
   appendOutputs(card, item);
   return card;
 }
@@ -383,7 +385,7 @@ get('parse-form').addEventListener('submit', async event => {
   }
 });
 get('source').addEventListener('keydown', event => {
-  if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
     event.preventDefault();
     get('parse-form').requestSubmit();
   }
