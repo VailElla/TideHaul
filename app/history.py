@@ -189,9 +189,23 @@ class History:
             return self.conn.execute('SELECT id, filepath, artifact, size FROM outputs WHERE owner=? ORDER BY filepath',
                                      (owner,)).fetchall()
 
-    def output(self, file_id):
+    def output(self, file_id, pan=None):
         with self._lock:
-            return self.conn.execute('SELECT filepath, artifact FROM outputs WHERE id=?', (file_id,)).fetchone()
+            if pan is not None:
+                return self.conn.execute('SELECT filepath, artifact FROM outputs WHERE id=? AND owner=?',
+                                         (file_id, 'pan:' + pan)).fetchone()
+            return self.conn.execute("SELECT filepath, artifact FROM outputs WHERE id=? AND owner NOT LIKE 'pan:%'",
+                                     (file_id,)).fetchone()
+
+    def record_pan_members(self, task_id, root, members):
+        # A replayed event must never authorize replacements, even for an initially missing member.
+        with self._lock, self.conn:
+            cursor = self.conn.execute('INSERT OR IGNORE INTO pan_artifacts VALUES (?,?,?)', (task_id, root, 'manifest'))
+            if not cursor.rowcount:
+                return False
+            self.conn.executemany('INSERT OR IGNORE INTO outputs(owner, filepath, artifact, size) VALUES (?,?,?,?)',
+                                  [('pan:' + task_id, *member) for member in members])
+            return True
 
     def record_pan_artifact(self, task_id, filepath, mark):
         with self._lock:

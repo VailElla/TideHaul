@@ -40,6 +40,7 @@ from web.server import Downloads
 
 class DownloadTest(unittest.TestCase):
     def test_paused_video_is_reused(self):
+        from app.config import Settings
         option = core.QualityOption('720p', '720p', 'mp4', 'video', size=1024)
         video = core.ParsedVideo('https://example.invalid/video.mp4', {}, 'Test video', 'Web', 1, '', [option])
         task = core.DownloadTask(video, option, 'unused')
@@ -47,7 +48,7 @@ class DownloadTest(unittest.TestCase):
         downloads = Downloads.__new__(Downloads)
         downloads.lock = threading.RLock()
         downloads.core, downloads.store = core, task_store
-        downloads.settings = SimpleNamespace(danmaku_area=75, save_danmaku=False, save_cover=False,
+        downloads.settings = Settings(danmaku_area=75, save_danmaku=False, save_cover=False,
                                              save_subs=True, download_dir='unused')
         downloads.manager = Mock(tasks=[task])
         downloads.jobs = {'1': {'view': {'kind': 'video', 'state': 'ready'}, 'videos': [video]}}
