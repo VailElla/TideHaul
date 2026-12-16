@@ -18,7 +18,7 @@ import time
 from .config import DATA
 
 DB_PATH = os.path.join(DATA, 'history.db')
-SCHEMA = 6
+SCHEMA = 7
 VIDEO, PAN = 'video', 'pan'
 
 # 内置分区：(平台键, 名称, 图标, 类别)；记录里的平台名 → 平台键
@@ -34,7 +34,7 @@ PLATFORM_KEYS = {'B站': 'bilibili', 'B站番剧': 'bilibili', 'X': 'x', 'YouTub
                  'BT 种子': 'torrent'}
 
 _COLS = ('id', 'title', 'platform', 'uploader', 'url', 'quality', 'filepath', 'size', 'ts', 'section_id', 'orig_title',
-         'kind', 'count')
+         'kind', 'count', 'artifact')
 _BATCH_COLS = ('id', 'provider', 'share_id', 'title', 'url', 'save_dir', 'task_ids', 'ts', 'state', 'record_id')
 _PARSE_COLS = ('id', 'kind', 'pkey', 'title', 'orig_title', 'platform', 'uploader', 'url', 'info', 'count', 'size', 'ts',
                'section_id')
@@ -68,9 +68,11 @@ class History:
             return
         cols = {r[1] for r in self.conn.execute('PRAGMA table_info(downloads)')}
         for col, typ in (('section_id', 'INTEGER'), ('custom_title', 'TEXT'), ('kind', "TEXT DEFAULT 'video'"),
-                         ('count', 'INTEGER DEFAULT 0')):
+                         ('count', 'INTEGER DEFAULT 0'), ('artifact', 'TEXT')):
             if col not in cols:
                 self.conn.execute(f'ALTER TABLE downloads ADD COLUMN {col} {typ}')
+        self.conn.execute('''CREATE TABLE IF NOT EXISTS pan_artifacts (
+            task_id TEXT PRIMARY KEY, filepath TEXT NOT NULL, artifact TEXT NOT NULL)''')
         self.conn.execute('''CREATE TABLE IF NOT EXISTS sections (
             id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, icon TEXT, platform TEXT,
             builtin INTEGER DEFAULT 0, sort INTEGER DEFAULT 0, ts REAL)''')
@@ -108,7 +110,7 @@ class History:
         self.conn.execute(f'PRAGMA user_version={SCHEMA}')
 
     # ------------------------------------------------------------ 记录
-    def add(self, task):
+    def add(self, task, artifact=None, existing=False):
         v = task.video
         size = 0
         try:
@@ -118,13 +120,22 @@ class History:
         except OSError:
             pass
         count = len(v.info.get('vd_gallery') or []) if task.option.kind == 'gallery' else 0
-        self.add_record(video_key(v.info), v.title, v.platform, v.uploader, v.info.get('webpage_url') or v.url,
-                        task.tag, task.filepath, size, count=count)
+        return self.add_record(video_key(v.info), v.title, v.platform, v.uploader, v.info.get('webpage_url') or v.url,
+                               task.tag, task.filepath, size, count=count, artifact=artifact, existing=existing)
 
-    def add_record(self, vkey, title, platform, uploader, url, quality, filepath, size, kind=VIDEO, count=0):
+    def add_record(self, vkey, title, platform, uploader, url, quality, filepath, size, kind=VIDEO, count=0,
+                   artifact=None, existing=False):
         """写一条下载记录，返回记录 ID（手机版的 filepath 是系统分配的 content:// 地址）。
         同一个视频 / 分享之前放进过哪个分区、改过名字，新记录沿用；否则按平台放进内置分区。"""
         with self._lock:
+            if existing:
+                # A duplicate may reuse the exact previously verified record, but
+                # must never authorize a pre-existing or replaced file.
+                match = self.conn.execute('SELECT id FROM downloads WHERE vkey=? AND quality=? AND filepath=? '
+                                          'AND artifact=?', (vkey, quality, filepath, artifact)).fetchone()
+                if match:
+                    return match[0]
+                artifact = None
             prev = self.conn.execute('SELECT section_id, custom_title FROM downloads WHERE vkey=? ORDER BY ts DESC LIMIT 1',
                                      (vkey,)).fetchone()
             if prev:
@@ -135,10 +146,26 @@ class History:
             self.conn.execute('DELETE FROM downloads WHERE vkey=? AND quality=?', (vkey, quality))
             cur = self.conn.execute(
                 'INSERT INTO downloads (vkey, title, platform, uploader, url, quality, filepath, size, ts, section_id, '
-                'custom_title, kind, count) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                (vkey, title, platform, uploader, url, quality, filepath, size, time.time(), section, custom, kind, count))
+                'custom_title, kind, count, artifact) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                (vkey, title, platform, uploader, url, quality, filepath, size, time.time(), section, custom, kind, count, artifact))
             self.conn.commit()
             return cur.lastrowid
+
+    def record_pan_artifact(self, task_id, filepath, mark):
+        with self._lock:
+            self.conn.execute('INSERT OR IGNORE INTO pan_artifacts VALUES (?,?,?)', (task_id, filepath, mark))
+            self.conn.commit()
+
+    def pan_artifact(self, task_id, filepath):
+        with self._lock:
+            row = self.conn.execute('SELECT artifact FROM pan_artifacts WHERE task_id=? AND filepath=?',
+                                    (task_id, filepath)).fetchone()
+            return row[0] if row else None
+
+    def artifact(self, row_id):
+        with self._lock:
+            return self.conn.execute('SELECT filepath, artifact FROM downloads WHERE id=? AND artifact IS NOT NULL',
+                                     (row_id,)).fetchone()
 
     def update_record(self, row_id, **fields):
         """改一条记录（网盘批次继续下完更多文件时更新文件数、大小）。记录已被删掉时返回 False。"""
@@ -178,7 +205,7 @@ class History:
         """最近的下载记录。title 是显示用的名字（改过名就是新名字），orig_title 是原标题。
         section：None = 全部，0 = 没有分区的，其它 = 某个分区；kind：None = 两类都要，'video' / 'pan' = 只要一类。"""
         sql = ('SELECT id, COALESCE(NULLIF(custom_title, \'\'), title), platform, uploader, url, quality, filepath, size, ts, '
-               "section_id, title, COALESCE(kind, 'video'), COALESCE(count, 0) FROM downloads")
+               "section_id, title, COALESCE(kind, 'video'), COALESCE(count, 0), artifact FROM downloads")
         where, args = [], []
         if kind:
             where.append("COALESCE(kind, 'video')=?")

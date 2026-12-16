@@ -67,7 +67,7 @@ textarea::placeholder { color: #77778a; }
   font-size: .875rem; font-weight: 600; min-height: 39px; border-radius: 8px; padding: 8px 14px;
   border: 1px solid #dbdae6; background: #fff;
 }
-.primary { color: #fff; border-color: var(--accent); background: var(--accent); }
+.primary { text-decoration: none; color: #fff; border-color: var(--accent); background: var(--accent); }
 .primary:hover { background: var(--accent-strong); }
 .secondary:hover { background: #f4f3fa; }
 
@@ -137,9 +137,17 @@ footer {
   .topbar-inner { padding: 10px 13px; min-height: 61px; }
   .identity, .top-actions { gap: 7px; }
   .service { display: none; }
+  .top-actions:has(#folder[hidden]) .service { display: inline; white-space: normal; }
+  .primary, .secondary, .quality select, .row-actions input, .pick-row .secondary { min-height: 44px; }
+  .row-actions a.primary { width: 100%; }
+  .form-actions { flex-wrap: wrap; gap: 8px; }
+  .form-actions button { flex: 1; padding-inline: 8px; }
+  .badge { white-space: normal; overflow-wrap: anywhere; max-width: 45%; flex-shrink: 0; }
+  summary, .notice { overflow-wrap: anywhere; }
   main { padding: 19px 12px; }
   .composer { padding: 16px; }
   .panel { padding: 10px; }
   .tabs { gap: 0; padding: 0 5px; }
-  [role="tab"] { font-size: .875rem; padding: 0 9px; }
+  [role="tab"] { flex: 1; font-size: .875rem; padding: 3px; justify-content: center; flex-wrap: wrap; gap: 3px; }
+  .count { overflow-wrap: anywhere; }
 }

@@ -141,7 +141,7 @@ function selected(list) {
   return [...list.querySelectorAll('input:checked')].map(input => input.value);
 }
 
-function renderPlaylist(playlist) {
+function renderPlaylist(playlist, job) {
   const container = document.createElement('details');
   container.open = true;
   container.append(element('summary', playlist.title + ' · ' + playlist.entries.length + ' 项'));
@@ -149,7 +149,13 @@ function renderPlaylist(playlist) {
     const list = pickList(playlist.entries);
     const buttons = element('div', '', 'row-actions');
     buttons.append(action('解析所选视频', async () => {
-      await parseText(selected(list).join('\n'));
+      const picked = selected(list);
+      if (!picked.length) throw new Error('请先勾选视频');
+      if (playlist.entries[0].url) await parseText(picked.join('\n'));
+      else {
+        await request('/api/parse', {job, playlist: picked.map(Number)});
+        await refresh();
+      }
     }, true));
     container.append(list, buttons);
   }
@@ -197,11 +203,11 @@ function renderJob(job) {
     if (job.kind === 'share') renderShare(job, card);
     else {
       for (const [i, video] of (job.videos || []).entries()) card.append(renderVideo(video, job, i));
-      if (job.playlist) card.append(renderPlaylist(job.playlist));
+      if (job.playlist) card.append(renderPlaylist(job.playlist, job.id));
     }
   } else {
     const state = {pending: '解析中', error: '解析失败', password: '需要验证'}[job.state];
-    openHeading(card, job.url, state, job.state === 'error' ? 'error' : '');
+    openHeading(card, job.url || `解析任务 ${job.id}`, state, job.state === 'error' ? 'error' : '');
     if (job.error || job.status) card.append(element('p', job.error || job.status, 'metadata'));
     if (job.state === 'password') {
       const row = element('div', '', 'row-actions');
@@ -217,6 +223,14 @@ function renderJob(job) {
     }
   }
   return card;
+}
+
+function retrieval(item) {
+  const link = element('a', '保存到此设备', 'primary');
+  link.href = item.download;
+  link.download = '';
+  link.setAttribute('aria-label', `保存到此设备：${item.title}`);
+  return link;
 }
 
 function renderTask(task) {
@@ -239,6 +253,7 @@ function renderTask(task) {
   }
   if (task.error) card.append(element('p', task.error, 'metadata error'));
   const buttons = element('div', '', 'row-actions');
+  if (task.download) buttons.append(retrieval(task));
   const controls = {
     queued: [['暂停', 'pause'], ['取消', 'cancel']],
     running: [['暂停', 'pause'], ['取消', 'cancel']],
@@ -261,6 +276,11 @@ function renderHistory(item) {
   openHeading(card, item.title, item.platform);
   const date = new Date(item.ts * 1000).toLocaleString('zh-TW');
   card.append(element('p', [item.quality, bytes(item.size), date].filter(Boolean).join(' · '), 'metadata'));
+  if (item.download) {
+    const buttons = element('div', '', 'row-actions');
+    buttons.append(retrieval(item));
+    card.append(buttons);
+  }
   return card;
 }
 
@@ -308,8 +328,10 @@ async function refresh() {
   if (sequence < appliedSequence) return;
   appliedSequence = sequence;
   get('service').classList.add('online');
-  get('service').textContent = 'v' + result.version + ' · 本机运行中';
-  get('directory').textContent = result.directory;
+  get('service').textContent = 'v' + result.version + (result.shared ? ' · 局域网共享' : ' · 本机运行中');
+  get('folder').hidden = Boolean(result.shared);
+  get('sharing').hidden = !result.shared;
+  get('directory').textContent = result.directory || '成品可在队列或历史中保存到此设备';
   const modules = [result.panError || '网盘引擎已就绪', result.ffmpeg ? '' : 'FFmpeg 未就绪'];
   get('pan-status').textContent = modules.filter(Boolean).join(' · ');
   get('result-count').textContent = result.jobs.length || '';
@@ -324,8 +346,8 @@ async function poll() {
     await refresh();
   } catch {
     get('service').classList.remove('online');
-    get('service').textContent = '与本机服务断开';
-    get('pan-status').textContent = '与本机服务断开';
+    get('service').textContent = '与服务断开';
+    get('pan-status').textContent = '与服务断开';
   } finally {
     setTimeout(poll, document.hidden ? 4000 : 1200);
   }
@@ -372,7 +394,7 @@ get('paste').addEventListener('click', async () => {
     source.setRangeText(content.slice(0, source.maxLength - source.value.length
       + source.selectionEnd - source.selectionStart), source.selectionStart, source.selectionEnd, 'end');
   } catch {
-    notify('请在输入框中按 Ctrl+V（macOS 用 ⌘V）粘贴', true);
+    notify('请长按输入框粘贴，或使用 Ctrl+V（macOS 用 ⌘V）', true);
   }
   source.focus();
 });

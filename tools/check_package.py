@@ -81,8 +81,14 @@ class PortableTest(web_test.WebTest):
             for label in ('下载', '暂停', '继续'):
                 page.get_by_role('button', name=label, exact=True).click()
             page.locator('#tasks .finished').first.wait_for()
+            page.set_viewport_size({'width': 320, 'height': 640})
+            page.locator('#tasks a[download]').first.wait_for()
+            self.assertTrue(page.evaluate('document.documentElement.scrollWidth <= innerWidth'))
             page.click('#tab-history')
-            page.locator('#history article').first.wait_for()
+            with page.expect_download() as saved:
+                page.locator('#history a[download]').first.click()
+            self.assertEqual(saved.value.path().read_bytes(), payload)
+            self.assertTrue(saved.value.suggested_filename.endswith('.mp4'))
             browser.close()
         task = json.loads(self.request('/api/overview'))['tasks'][0]
         self.assertEqual((self.downloads / task['file']).read_bytes(), payload)
@@ -114,7 +120,7 @@ def main(archive):
             sys.exit('Unexpected executable version')
         suite = unittest.TestSuite(PortableTest(name) for name in (
             'test_missing_notices_are_rejected', 'test_startup_and_static_assets', 'test_browser_download',
-            'test_browser_request_checks', 'test_loopback_download_and_history'))
+            'test_browser_request_checks', 'test_loopback_download_and_history', 'test_shared_origin_and_retrieval'))
         if not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful():
             sys.exit(1)
 

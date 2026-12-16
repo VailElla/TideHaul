@@ -1,0 +1,72 @@
+"""Open only completed single files below the configured download root."""
+
+import hashlib
+import os
+import re
+import stat
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
+from urllib.parse import quote
+
+
+def fingerprint(info):
+    # Completion identity, not a content checksum. Never send filesystem IDs to clients.
+    fields = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    return hashlib.sha256(str(fields).encode('ascii')).hexdigest()
+
+
+def inspect_file(root, filename):
+    path = Path(filename)
+    parts = path.relative_to(root).parts
+    if not parts or '..' in parts or path.suffix.lower() in {'.part', '.pandl', '.tmp', '.ytdl'}:
+        raise ValueError('not a finished file')
+    current = root
+    for part in ('', *parts):
+        if os.name == 'nt' and os.path.isreserved(part):
+            raise ValueError('unexpected device')
+        current /= part
+        info = current.lstat()
+        if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError('unexpected link or device')
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size <= 0:
+        raise ValueError('not a regular file')
+    return info
+
+
+def identity(root, filename, size):
+    try:
+        info = inspect_file(root, filename)
+        if info.st_size == size:
+            return fingerprint(info)
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+@contextmanager
+def open_file(root, filename, expected):
+    path = Path(filename)
+    if fingerprint(inspect_file(root, path)) != expected:
+        raise ValueError('file changed')
+    with ExitStack() as stack:
+        if os.name == 'nt':
+            stream = stack.enter_context(path.open('rb'))
+        else:
+            # Traverse with pinned, no-follow directory descriptors, even if a
+            # directory is replaced between the availability check and the GET.
+            directory = None
+            for part in (root, *path.relative_to(root).parts[:-1]):
+                directory = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+                stack.callback(os.close, directory)
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            stream = stack.enter_context(os.fdopen(fd, 'rb'))
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or fingerprint(info) != expected
+                or fingerprint(inspect_file(root, path)) != expected):
+            raise ValueError('file changed')
+        yield stream, info.st_size
+
+
+def attachment(filename):
+    name = re.sub(r'[\x00-\x1f\x7f/\\\u202a-\u202e\u2066-\u2069]', '_', Path(filename).name)
+    return f'''attachment; filename="download"; filename*=UTF-8''{quote(name, safe='')}'''

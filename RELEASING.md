@@ -22,10 +22,10 @@ python tools/source_archive.py
 python tools/package.py
 python -m pip install playwright==1.66.0
 # 将参数替换成刚构建的本机平台包，同目录保留 .sha256
-python tools/check_package.py dist/TideHaul-0.1.0-macos-arm64.tar.gz
+python tools/check_package.py dist/TideHaul-0.2.0-macos-arm64.tar.gz
 ```
 
-源码包只取自 Git 提交；在已解压的源码中重建平台包时跳过 `source_archive.py`。平台包收录原生引擎、Web 资源、Python 依赖、GPLv3 和第三方声明。只读 CI 在 PR、main 推送和手动运行时自动构建并验收三个平台包，在 Linux 上传源码包，制品保留 14 天。脚本在临时目录校验解压、启动服务和引擎，并用独立 Chrome 会话解析回环样本、暂停和继续，检查字节及历史。测试不涉及外部账号、真实网盘或 BT 传输。
+源码包只取自 Git 提交；在已解压的源码中重建平台包时跳过 `source_archive.py`。平台包收录原生引擎、Web 资源、Python 依赖、GPLv3 和第三方声明。只读 CI 在 PR、main 推送和手动运行时自动构建并验收三个平台包，在 Linux 上传源码包，制品保留 14 天。脚本在临时目录校验解压、启动服务和引擎，并用独立 Chrome 会话解析回环样本、暂停和继续，检查字节及历史，并在 320 像素宽的窗口取回成品。另验共享模式的 Host、Origin、隐私过滤和附件取回。测试不涉及外部账号、真实网盘或 BT 传输。
 
 ## 人工发布
 

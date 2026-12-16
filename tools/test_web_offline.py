@@ -1,7 +1,9 @@
 """Offline Web UI startup and HTTP boundary tests on Unix and Windows."""
 
+import argparse
 import http.client
 import http.server
+import io
 import json
 import os
 import re
@@ -28,6 +30,10 @@ unittest.addModuleCleanup(_state.cleanup)
 os.environ['TIDEHAUL_DATA_ROOT'] = _state.name
 
 from app import APP_VERSION, core, task_store
+from app.history import History
+from web import files
+from web.access import public_origin, shared_view
+from web.pan import PanEngine
 from web.server import Downloads
 
 
@@ -95,6 +101,127 @@ class DownloadTest(unittest.TestCase):
         manager._download.assert_called_once_with(running)
 
 
+class ArtifactTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.folder = self.root / 'downloads'
+        self.folder.mkdir()
+        self.file = self.folder / '成品 #1.html'
+        self.file.write_bytes(b'original')
+
+    def test_reject_unfinished_or_replaced_files(self):
+        mark = files.identity(self.folder, self.file, 8)
+        self.assertTrue(mark)
+        with files.open_file(self.folder, self.file, mark) as (stream, size):
+            self.assertEqual(stream.read(size), b'original')
+        for suffix in ('.part', '.pandl', '.tmp', '.ytdl'):
+            path = self.file.with_suffix(suffix)
+            path.write_bytes(b'original')
+            self.assertIsNone(files.identity(self.folder, path, 8))
+        outside = self.root / 'private'
+        outside.write_bytes(b'original')
+        for path in (outside, self.folder / '..' / 'private', self.folder, self.folder / 'missing'):
+            self.assertIsNone(files.identity(self.folder, path, 8))
+        self.assertIsNone(files.identity(self.folder, self.file, 100))
+        outside.replace(self.file)
+        with self.assertRaises(ValueError), files.open_file(self.folder, self.file, mark):
+            self.fail('replaced file was opened')
+
+    @unittest.skipIf(os.name == 'nt', 'symlinks may require elevated privileges on Windows')
+    def test_links_and_fifo_are_not_files(self):
+        outside = self.root / 'outside'
+        outside.mkdir()
+        target = outside / 'secret'
+        target.write_bytes(b'private')
+        link = self.folder / 'link'
+        link.symlink_to(target)
+        directory = self.folder / 'directory'
+        directory.symlink_to(outside, target_is_directory=True)
+        fifo = self.folder / 'fifo'
+        os.mkfifo(fifo)
+        hard = self.folder / 'hard'
+        hard.hardlink_to(target)
+        for path in (link, directory / 'secret', hard, fifo):
+            self.assertIsNone(files.identity(self.folder, path, 7))
+            with self.assertRaises(ValueError), files.open_file(self.folder, path, 'invalid'):
+                self.fail('unsafe file was opened')
+
+    def test_pan_requires_completed_current_file(self):
+        downloads = Downloads.__new__(Downloads)
+        downloads.folder = self.folder
+        downloads.pan_version = 'test'
+        downloads.history = History(self.root / 'history.db')
+        self.addCleanup(downloads.history.conn.close)
+        item = {'filePath': str(self.file), 'status': 'completed', 'size': 8, 'id': 'abc',
+                'finishedAt': time.time_ns() // 1_000_000 + 1000}
+        downloads.pan = Mock()
+        downloads.pan.call.return_value = [item]
+        self.assertIsNone(downloads.pan_identity(item))
+        engine = PanEngine('unused', self.root, self.folder, APP_VERSION, on_completed=downloads.pan_completed)
+        event = {'event': 'tasks', 'data': {'updated': [item], 'removed': []}}
+        engine.read(Mock(stdout=io.StringIO(json.dumps(event) + '\n')))
+        mark = downloads.pan_identity(item)
+        self.assertTrue(mark)
+        url = '/api/files/pan/abc'
+        self.assertEqual(downloads.artifact(url), (str(self.file), mark))
+        for change in ({'status': 'paused'}, {'id': 'other'}, {'size': 7}):
+            downloads.pan.call.return_value = [{**item, **change}]
+            self.assertIsNone(downloads.artifact(url))
+
+        downloads.pan.call.return_value = [item]
+        replacement = self.folder / 'replacement'
+        replacement.write_bytes(b'replaced')
+        os.utime(replacement, (1, 1))
+        replacement.replace(self.file)
+        downloads.pan_completed(item)
+        self.assertIsNone(downloads.artifact(url))
+
+    def test_unverified_history_has_no_artifact(self):
+        db = self.root / 'history.db'
+        history = History(db)
+        old = history.add_record('old', 'old', '', '', '', '', str(self.file), 8)
+        self.assertIsNone(history.artifact(old))
+        mark = files.identity(self.folder, self.file, 8)
+        new = history.add_record('new', 'new', '', '', '', '', str(self.file), 8, artifact=mark)
+        duplicate = history.add_record('new', 'new', '', '', '', '', str(self.file), 8, artifact=mark, existing=True)
+        self.assertEqual(duplicate, new)
+        unverified = history.add_record('other', 'other', '', '', '', '', str(self.file), 8, artifact=mark, existing=True)
+        self.assertIsNone(history.artifact(unverified))
+        history.conn.close()
+        reopened = History(db)
+        self.addCleanup(reopened.conn.close)
+        self.assertEqual(reopened.artifact(new), (str(self.file), mark))
+
+    def test_shared_state_cannot_overlap_output(self):
+        for data in (self.folder, self.folder / 'state', self.root):
+            result = subprocess.run([sys.executable, '-m', 'web.server', '--public-origin', 'https://media.example',
+                                     '--download-dir', str(self.folder), '--data-dir', str(data)],
+                                    cwd=ROOT, capture_output=True, timeout=8)
+            self.assertEqual(result.returncode, 2)
+
+    def test_origin_validation(self):
+        self.assertEqual(public_origin('https://Media.Example:443'), 'https://media.example')
+        for value in ('', '*', 'http://*.example', 'http://user@host', 'http://host/', 'http://host?',
+                      'http://host#token', 'http://host:0', 'http://host:65536', 'file://host', 'http://a,b'):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                public_origin(value)
+
+    def test_shared_view_redacts_provider_data(self):
+        url = 'https://example.invalid/?token=secret'
+        data = {'directory': 'secret', 'panError': 'secret',
+                'tasks': [{'title': url, 'file': 'secret', 'stage': 'secret', 'error': 'secret'}],
+                'history': [{'title': url, 'filepath': 'secret', 'url': url}],
+                'jobs': [{'kind': 'video', 'state': 'ready', 'url': url, 'status': 'secret', 'error': 'secret',
+                          'playlist': {'title': url, 'entries': [{'title': url, 'url': url}]},
+                          'videos': [{'title': url, 'locked': 'secret', 'raw': 'secret'}]},
+                         {'kind': 'share', 'state': 'ready', 'dirs': [], 'entries': [{'id': '123', 'path': 'secret'}]}]}
+        result = shared_view(data)
+        self.assertNotIn('secret', json.dumps(result))
+        self.assertEqual(result['jobs'][0]['playlist']['entries'][0]['id'], '0')
+
+
 class ProbeSocket(socket.socket):
     """Apply one monotonic deadline to connect, send and every buffered HTTP read."""
 
@@ -115,12 +242,13 @@ class ProbeSocket(socket.socket):
         return super().recv_into(*args, **kwargs)
 
 
-def probe_health(port, deadline):
+def probe_health(port, deadline, host=None):
     with ProbeSocket(deadline) as sock:
         sock.set_remaining_timeout()
         sock.connect(('127.0.0.1', port))
         sock.set_remaining_timeout()
-        sock.sendall(f'GET /health HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n\r\n'.encode('ascii'))
+        host = host or f'127.0.0.1:{port}'
+        sock.sendall(f'GET /health HTTP/1.0\r\nHost: {host}\r\n\r\n'.encode('ascii'))
         with http.client.HTTPResponse(sock) as response:
             response.begin()
             if response.status != 200:
@@ -131,7 +259,7 @@ def probe_health(port, deadline):
             return 'invalid response'
 
 
-def wait_for_web(process, log, timeout=60):
+def wait_for_web(process, log, timeout=60, host=None):
     start = time.monotonic()
     deadline = start + timeout
     probe = 'not attempted'
@@ -152,7 +280,7 @@ def wait_for_web(process, log, timeout=60):
         if match:
             port = int(match[1])
             try:
-                probe = probe_health(port, min(deadline, time.monotonic() + 1))
+                probe = probe_health(port, min(deadline, time.monotonic() + 1), host)
             except (OSError, http.client.HTTPException, ValueError) as exc:
                 probe = type(exc).__name__
             if probe == 'ready' and process.poll() is None and time.monotonic() < deadline:
@@ -334,6 +462,10 @@ class WebTest(unittest.TestCase):
         self.assertTrue((self.data / 'core' / 'history.db').is_file())
 
     def test_loopback_download_and_history(self):
+        headers = {'Origin': self.origin, 'X-TideHaul': '1', 'Content-Type': 'application/json'}
+        self.exercise_download(headers, 'fixture')
+
+    def exercise_download(self, headers, name, shared=False):
         payload = b'\x00\x00\x00\x18ftypmp42' + bytes(range(256)) * 64
 
         class Media(http.server.BaseHTTPRequestHandler):
@@ -351,12 +483,18 @@ class WebTest(unittest.TestCase):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        url = f'http://127.0.0.1:{server.server_port}/fixture.mp4'
-        headers = {'Origin': self.origin, 'X-TideHaul': '1', 'Content-Type': 'application/json'}
+        url = f'http://127.0.0.1:{server.server_port}/{name}.mp4?token=private-sentinel'
+
+        def overview():
+            result = self.request('/api/overview', headers=headers)
+            if shared:
+                self.assertNotIn(b'private-sentinel', result)
+                self.assertNotIn(b'filepath', result)
+            return json.loads(result)
 
         def wait_for(key, identifier, states):
             for _ in range(300):
-                result = json.loads(self.request('/api/overview'))
+                result = overview()
                 for item in result[key]:
                     if item['id'] == identifier and item['state'] in states:
                         return item
@@ -370,12 +508,59 @@ class WebTest(unittest.TestCase):
         added = self.request('/api/download-video', data=body, headers=headers)
         task = wait_for('tasks', json.loads(added)['task'], {'done', 'failed'})
         self.assertEqual(task['state'], 'done', task)
-        self.assertEqual((self.downloads / task['file']).read_bytes(), payload)
+        if not shared:
+            self.assertEqual((self.downloads / task['file']).read_bytes(), payload)
         for _ in range(50):
-            if json.loads(self.request('/api/overview'))['history']:
+            current = overview()
+            task = next(t for t in current['tasks'] if t['id'] == task['id'])
+            if task.get('download'):
+                path = task['download']
+                self.assertIn(path, [row.get('download') for row in current['history']])
+                request = urllib.request.Request(self.origin + path, headers=headers)
+                with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=5) as response:
+                    self.assertEqual(response.headers.get_content_type(), 'application/octet-stream')
+                    self.assertEqual(response.headers.get_content_disposition(), 'attachment')
+                    self.assertEqual(response.headers['X-Content-Type-Options'], 'nosniff')
+                    self.assertIn('sandbox', response.headers['Content-Security-Policy'])
+                    self.assertEqual(response.read(), payload)
+                self.request(path, 403, headers={**headers, 'Sec-Fetch-Site': 'cross-site'})
+                if shared:
+                    next(self.downloads.glob('shared*.mp4')).unlink()
+                    self.request(path, 404, headers=headers)
                 return
             time.sleep(.1)
         self.fail('missing download history')
+
+    def test_shared_origin_and_retrieval(self):
+        host = 'media.example:9876'
+        origin = 'http://' + host
+        log = self.root / 'shared.log'
+        command = self.command(self.root / 'shared-state', 0) + ['--public-origin', origin]
+        with log.open('wb') as output:
+            child = subprocess.Popen(command, cwd=ROOT, env=self.env, stdout=output, stderr=subprocess.STDOUT)
+        self.addCleanup(self.stop, child)
+        port = wait_for_web(child, log, host=host)
+        self.origin = f'http://127.0.0.1:{port}'
+        self.request('/health', 403)
+        self.request('/health', 403, headers={'X-Forwarded-Host': host})
+        headers = {'Host': host, 'Origin': origin, 'Content-Type': 'application/json', 'X-TideHaul': '1'}
+        self.request('/api/open-folder', 403, data={}, headers=headers)
+        portal = {'Host': host, 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'navigate',
+                  'Sec-Fetch-Dest': 'document'}
+        self.request('/', headers=portal)
+        self.request('/api/overview', 403, headers=portal)
+        for overrides in ({'Origin': 'null'}, {'Origin': self.origin}, {'Sec-Fetch-Site': 'same-site'},
+                          {'Origin': 'https://' + host}, {'Host': 'elsewhere.example'}):
+            self.request('/api/overview', 403, headers={**headers, **overrides})
+            self.request('/api/parse', 403, data={}, headers={**headers, **overrides})
+        self.request('/api/parse', 403, data={}, headers={**headers, 'X-TideHaul': '0'})
+        self.request('/api/parse', 400, data={}, headers=headers)
+        for path in ('../state', 'video/../../secret', 'video/%2fetc', 'video/0', 'video/1?a', 'pan/1'):
+            self.request('/api/files/' + path, 404, headers=headers)
+        overview = json.loads(self.request('/api/overview', headers=headers))
+        self.assertTrue(overview['shared'])
+        self.assertNotIn('directory', overview)
+        self.exercise_download(headers, 'shared', shared=True)
 
     def test_distinct_ports_cannot_share_data(self):
         result = subprocess.run(self.command(self.data, 0), cwd=ROOT, env=self.env,

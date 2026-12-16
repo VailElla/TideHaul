@@ -1,4 +1,4 @@
-# TideHaul 本机 Web UI
+# TideHaul Web UI
 
 Windows、macOS 和 Linux 都可从源码运行。Web UI 复用视频和图文解析、格式选择、下载队列，以及网盘分享和 BT 引擎；无需打开桌面客户端。
 
@@ -70,6 +70,48 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8787:127.0.0.1:8787 user@linux-h
 
 Web 版支持无需账号的来源和带提取码的网盘分享。百度网盘、夸克网盘和 123 云盘的分享可在 Web 版浏览目录。暂不支持登录、需要账号的分享、交互验证码、Telegram 或 Google Drive 备份。
 
+## 可选局域网共享
+
+默认仅供本机使用。**共享模式没有账号或用户隔离**：所有获准访问者都能提交链接、操作同一队列、查看标题和历史、取回成品。只给可信设备使用，不能当作公开下载站。服务按主机的网络权限访问链接，请限制进程的网络出口（包括内网和元数据服务）、磁盘配额与文件权限。私用与共享实例应使用不同的低权限账户、空的状态目录、专用下载目录和不同端口；不要混入私人文件、登录信息或旧任务。两个目录不要嵌套，不能由其他人写入。
+
+1. 在服务主机上明确指定浏览器使用的唯一源。下例是**示例域名和文档地址**，请替换为自己内网使用的值。便携包可将 `python -m web.server` 换成对应可执行文件。
+
+   ```sh
+   python -m web.server --port 18787 --public-origin https://media.example \
+     --data-dir ./shared-state --download-dir ./shared-output
+   ```
+
+2. 服务仍然只监听 `127.0.0.1:18787`。在同一主机用反向代理绑定特定内网地址，在代理上限制来源、配置认证与受信任的 TLS 证书，禁止公网转发。以下为 Nginx `server` 示例；还需按主机配置证书、密码文件和防火墙。`--public-origin` 只接受 `http(s)://主机[:端口]`，不能包含路径或通配符；使用非默认端口时须保留端口。HTTP 明文会暴露分享、提取码与文件，不要在不可信网络或明文连接中发送凭据。
+
+   ```nginx
+   server {
+       listen 192.0.2.10:443 ssl;
+       server_name media.example;
+       ssl_certificate     /etc/nginx/media.crt;
+       ssl_certificate_key /etc/nginx/media.key;
+       allow 192.0.2.0/24;
+       deny all;
+       auth_basic "TideHaul";
+       auth_basic_user_file /etc/nginx/media.htpasswd;
+       location / {
+           proxy_pass http://127.0.0.1:18787;
+           proxy_set_header Host $http_host;
+           proxy_set_header Authorization "";
+           proxy_set_header Cookie "";
+           proxy_buffering off;
+           proxy_read_timeout 120s;
+       }
+   }
+   ```
+
+3. 在获准的手机或电脑打开 `https://media.example/`，检查“局域网共享”提示，粘贴获许可链接。浏览器不能读剪贴板时可长按输入框粘贴。文件先下载到服务器，在队列或历史点“保存到此设备”取回。验证未获准设备无法打开页面或下载。停用时先关闭代理入口，再停止共享实例；不带 `--public-origin` 重启即回到本机模式。
+
+不要改写 `Host` 为固定值、伪造 `Origin`、开放跨域访问或把后端直接暴露给外部。即使健康检查也要保留外部 `Host`。服务不信任 `Forwarded` 或 `X-Forwarded-*`。共享模式拒绝打开主机目录，概览不返回源地址、主机路径、引擎原始错误或播放列表地址；播放列表可用 `POST /api/parse` 提交 `{"job":"<id>","playlist":[0,1]}`（索引从 0 开始）。标题、作者、网盘文件名等展示信息仍可能含有隐私。不要分享日志、状态目录或敏感内容。
+
+### 成品取回
+
+本机和共享模式均可通过 `GET /api/overview` 中 `tasks` 或 `history` 条目的可选 `download` **相对 URL** 取回。直接同源 `GET`，按附件流式保存，不接受用户指定路径。只登记从 0.2.0 开始实际完成的非空普通单文件，包括收到引擎完成通知的网盘单文件。旧历史、仅命中已有文件且未经登记的任务、目录型图集与多文件种子、字幕等附属文件、链接文件和未完成的下载均不提供取回。若身份或大小变化、文件被移走或记录失效，链接将消失或返回 404。文件标记是文件系统元数据，不是防篡改校验；使用支持稳定文件标识的本地磁盘。
+
 ## 同机程序调用
 
 服务只监听 `127.0.0.1`，API 和 Web 页面共用端口。`GET /health` 检查 HTTP 服务，`GET /api/overview` 查询解析结果、下载任务和历史。发送 JSON 写请求时，请设置 `Origin` 为当前回环服务地址、`X-TideHaul: 1`、`Content-Type: application/json`。例如：
@@ -85,4 +127,33 @@ Invoke-RestMethod "$base/api/parse" -Method Post -Headers $headers -ContentType 
 
 `/api/parse` 返回 `ids`。在 `overview.jobs` 中等待该任务进入 `ready` 状态，再向 `POST /api/download-video` 提交 `{"job":"<id>","video":0,"quality":0}`（两个索引从 0 开始，以返回的选项为准）。对提供弹幕的视频，可加 `"danmakuArea":25`，可选 10、25、50、75（默认）、100，表示 ASS 滚动弹幕占画面的百分比；0 关闭弹幕下载。底部弹幕仍从底部排起。接口返回 `task` ID；在 `overview.tasks` 查询任务状态和文件名。网盘或 BT 使用 `/api/download-share`，提交 `job` 和需要下载的 `entries` ID。
 
-这是信任本机调用者的接口，**不是带账号认证的公网服务，也不是面向 QQ 任意链接的代理**。不要直接暴露到局域网／公网；若接入聊天 bot，应在 bot 侧继续做链接来源、访问目标、内容、文件及配额检查，不要把聊天消息无条件转发给它。
+### Bot 示例：同机获取一条已授权任务的成品
+
+以下 Python 片段使用项目依赖 `requests`。由 Bot 保存自己提交的 `task` ID 与会话的对应关系；传入该 ID 以及 Bot 自己分配的全新目标路径。未就绪时稍后重查，失败或取消时停止，不能让聊天用户任意指定 ID、URL 或本地路径。
+
+```python
+import re
+import requests
+
+
+def retrieve(task_id, target):
+    base = 'http://127.0.0.1:8787'
+    with requests.Session() as client:
+        client.trust_env = False
+        result = client.get(base + '/api/overview', timeout=5, allow_redirects=False)
+        if result.status_code != 200:
+            raise RuntimeError('无法查询任务')
+        task = next(t for t in result.json()['tasks'] if t['id'] == task_id)
+        link = task.get('download', '')
+        if not re.fullmatch(r'/api/files/(video|pan)/[A-Za-z0-9_-]+', link):
+            return task['state'], False
+        with client.get(base + link, stream=True, timeout=30, allow_redirects=False) as response:
+            if response.status_code != 200:
+                raise RuntimeError('成品不可用')
+            with open(target, 'xb') as output:
+                for chunk in response.iter_content(256 * 1024):
+                    output.write(chunk)
+    return task['state'], True
+```
+
+只在完整成功返回后转交文件；下载中断时由调用方清理本次临时文件。Bot 还须自行校验发送者、授权、来源、重定向、内容、大小和配额，不能把聊天消息直接转给下载器，也不要将整个队列、原链接或服务地址发到聊天中。

@@ -15,7 +15,8 @@ class PanError(RuntimeError):
 
 
 class PanEngine:
-    def __init__(self, binary, data_dir, download_dir, version):
+    def __init__(self, binary, data_dir, download_dir, version, on_completed=None):
+        self.on_completed = on_completed
         self.command = [str(binary), '-data', str(data_dir), '-download', str(download_dir),
                         '-app-version', version, '-non-interactive']
         self.process = None
@@ -44,6 +45,14 @@ class PanEngine:
         try:
             for line in process.stdout:
                 message = json.loads(line)
+                if message.get('event') == 'tasks' and self.on_completed:
+                    for item in message['data']['updated']:
+                        if item['status'] == 'completed':
+                            try:
+                                self.on_completed(item)
+                            except Exception:
+                                # A storage error must not break unrelated RPCs.
+                                log.error('Cannot record completed share file')
                 if message.get('event') == 'fatal':
                     failure = message['data']
                 with self.lock:
