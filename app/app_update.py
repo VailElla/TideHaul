@@ -22,6 +22,33 @@ def platform_suffix():
         return _TARGETS.get(sys.platform)
 
 
+def parse_notes(body):
+    """Group the release's changelog, not the portable package table or other platforms' notes."""
+    section = re.split(r'(?m)^##[ \t]+更新内容[ \t]*$', body.replace('\r\n', '\n'), maxsplit=1)
+    text = re.split(r'(?m)^##[ \t]+', section[1], maxsplit=1)[0] if len(section) > 1 else section[0]
+    platforms = {'windows': 'win32', 'macos': 'darwin', 'linux': 'linux', 'android': 'android', '安卓版': 'android'}
+    groups = [{'title': '', 'items': []}]
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith('|'):
+            continue
+        title = re.match(r'^#{1,3}\s+(.+)', line)
+        if title:
+            groups.append({'title': title[1], 'items': []})
+            continue
+        line = re.sub(r'^(?:[-*+•]|\d+[.、])\s+', '', line)
+        tag = re.match(r'^[\[【]([^\]】]+)[\]】][:：]?\s*(.*)', line)
+        if tag and tag[1].lower() in platforms:
+            if platforms[tag[1].lower()] != sys.platform:
+                continue
+            line = tag[2]
+        # UI uses textContent, never HTML from a release. Link to the complete release separately.
+        line = re.sub(r'\[([^\]]+)\]\([^)]+\)', r'\1', line).replace('**', '').replace('`', '')
+        if line:
+            groups[-1]['items'].append(line)
+    return [group for group in groups if group['items']]
+
+
 def parse_release(data, current=APP_VERSION):
     tag = data.get('tag_name') or ''
     if (not re.fullmatch(r'v\d+\.\d+\.\d+', tag) or data.get('draft') or data.get('prerelease')):
@@ -40,8 +67,10 @@ def parse_release(data, current=APP_VERSION):
         size = int(asset.get('size') or 0)
         if re.fullmatch(r'sha256:[0-9a-fA-F]{64}', digest) and 0 < size <= 512 * 1024**2:
             assets.append({'name': name, 'size': size, 'sha256': digest[7:].lower()})
+    notes = (data.get('body') or '')[:4000]
     return {'version': version, 'newer': newer, 'page': f'{RELEASES}/tag/{tag}',
-            'notes': (data.get('body') or '')[:4000], 'assets': assets if newer else []}
+            'published': (data.get('published_at') or '')[:10], 'notes': notes,
+            'sections': parse_notes(notes), 'assets': assets if newer else []}
 
 
 def _open(url, proxy):

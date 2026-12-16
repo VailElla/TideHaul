@@ -59,6 +59,72 @@ class ReleaseTest(unittest.TestCase):
         for fields in ({'digest': None}, {'name': 'TideHaul-1.1.2-source.zip'}, {'size': -1}):
             self.assertFalse(app.parse_release({**RELEASE, 'assets': [{**asset('source.zip'), **fields}]})['assets'])
 
+    def test_platform_release_notes_and_date(self):
+        notes = ("## 更新内容\r\n### 改进\r\n- **共同**更新 `说明`\n- [Windows] 更新安装提示\n"
+                 "- [Linux] 适用性提示\n### 修复\n- [详情](https://example.invalid)\n## 其他\n不要显示")
+        with patch.object(sys, 'platform', 'win32'):
+            rel = app.parse_release({**RELEASE, 'body': notes, 'published_at': '2026-12-05T01:02:03Z'})
+        self.assertEqual(rel['published'], '2026-12-05')
+        self.assertEqual(rel['sections'], [{'title': '改进', 'items': ['共同更新 说明', '更新安装提示']},
+                                           {'title': '修复', 'items': ['详情']}])
+        self.assertEqual(app.parse_notes('摘要\n### 下载\n| 文件 | 说明 |'), [{'title': '', 'items': ['摘要']}])
+
+    def test_no_browser_startup_cadence_and_manual_override(self):
+        updates = Updates()
+        updates.settings = Settings(check_app_update=True, check_core_update=True, auto_core_update=False,
+                                    skip_app_version=VERSION)
+        updates.update_lock = threading.Lock()
+        stop = threading.Event()
+        finished = threading.Event()
+        waits = []
+
+        def wait(delay):
+            waits.append(delay)
+            if len(waits) == 3:
+                stop.set()
+                finished.set()
+            return stop.is_set()
+
+        rel = app.parse_release(RELEASE)
+        with patch.object(stop, 'wait', side_effect=wait), patch('web.updates.time.monotonic', return_value=0) as clock, \
+                patch.object(app, 'check', return_value=rel) as check, \
+                patch.object(core, 'latest_version', return_value=(VERSION, [])) as parser:
+            close = updates.start_update_checks(stop, supervised=True)
+            try:
+                self.assertTrue(finished.wait(timeout=5))
+            finally:
+                close()
+            self.assertEqual(waits, [5, 3, 180])
+            self.assertIsNone(updates.release)
+            self.assertTrue(updates.update_status()['supervised'])
+            updates.app_action({'action': 'automatic'})
+            check.assert_called_once()
+            parser.assert_called_once()
+            clock.return_value = 12 * 3600
+            updates.app_action({'action': 'automatic'})
+            self.assertEqual(check.call_count, 2)
+            parser.assert_called_once()
+            clock.return_value = 20 * 3600
+            updates.app_action({'action': 'automatic'})
+            self.assertEqual(parser.call_count, 2)
+            self.assertEqual(updates.app_action({'action': 'check'})['release'], rel)
+            self.assertEqual(updates.settings.skip_app_version, VERSION)
+            check.side_effect = OSError('offline')
+            with self.assertRaisesRegex(OSError, 'offline'):
+                updates.app_action({'action': 'check'})
+            clock.return_value = 48 * 3600
+            updates.app_action({'action': 'automatic'})  # Silent app failure cannot block the other check.
+            self.assertEqual(parser.call_count, 3)
+
+    def test_no_network_without_opt_in(self):
+        updates = Updates()
+        updates.settings = Settings()
+        updates.update_lock = threading.Lock()
+        with patch.object(app, 'check') as app_check, patch.object(updates, '_core_action') as parser:
+            updates.app_action({'action': 'automatic'})
+            app_check.assert_not_called()
+            parser.assert_not_called()
+
     def test_local_and_lan_download_and_settings(self):
         for shared in (False, True):
             with self.subTest(shared=shared), LoopbackServer(('127.0.0.1', 0), Handler) as server:

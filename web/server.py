@@ -888,6 +888,7 @@ def main():
                 signal.signal(sig, lambda *_: shutdown_event.set())
             if args.exit_on_stdin_eof:
                 threading.Thread(target=watch_stdin, args=(shutdown_event,), daemon=True).start()
+            stack.callback(server.downloads.start_update_checks(shutdown_event, args.exit_on_stdin_eof))
             server.timeout = 0.5
             log.info('Web UI listening on http://127.0.0.1:%s', server.server_port)
             while not shutdown_event.is_set():
