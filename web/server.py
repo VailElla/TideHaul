@@ -169,6 +169,9 @@ class Downloads(Features, Shares):
                     mark = None
                 if mark:
                     self.originals[task.id] = (task.filepath, mark)
+                    # The muxer and renderer share MERGING; persist the retry checkpoint even without a status change.
+                    if task.burn_pending:
+                        self.store.save_async(list(self.manager.tasks))
             if task.status != self.core.MERGING and not task.burn_pending:
                 self.originals.pop(task.id, None)
             if self.task_status.get(task.id) == task.status:

@@ -137,8 +137,11 @@ class History:
         except OSError:
             pass
         count = len(v.info.get('vd_gallery') or []) if task.option.kind == 'gallery' else 0
+        meta = details.collect(v.info, task.option)
+        if getattr(task, 'burned_path', '') and task.note:
+            meta['render'] = task.note
         return self.add_record(video_key(v.info), v.title, v.platform, v.uploader, v.info.get('webpage_url') or v.url,
-                               task.tag, task.filepath, size, count=count, meta=details.collect(v.info, task.option),
+                               task.tag, task.filepath, size, count=count, meta=meta,
                                artifact=artifact, existing=existing)
 
     def add_record(self, vkey, title, platform, uploader, url, quality, filepath, size, kind=VIDEO, count=0,

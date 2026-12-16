@@ -109,7 +109,7 @@ class Nodes:
     def _request(self, key, meta, data):
         action = meta['action']
         if key == 'pair':
-            name = meta['name'].strip()
+            name = meta['name'].strip() if isinstance(meta['name'], str) else ''
             if action != 'pair' or not name.isprintable() or not 1 <= len(name) <= 40:
                 raise ValueError('invalid name')
             node, secret = secrets.token_hex(12), secrets.token_urlsafe(32)
@@ -124,13 +124,15 @@ class Nodes:
         seen = self.seen.setdefault(key, {})
         job = self.active.get(key)
         if action == 'poll':
+            if not isinstance(meta['speeds'], dict):
+                raise ValueError('invalid capabilities')
             speeds = {k: v for k, v in meta['speeds'].items() if k in ENCODERS and 0 < v < 100000}
             if not 0 < meta['rate'] < 10**12:
                 raise ValueError('invalid rate')
             seen.update(time=time.monotonic(), speeds=speeds, rate=meta['rate'])
-            if job and job['ready'] and not job['claimed']:
+            if job and job['ready'] and not job['claimed'] and not job.get('failure'):
                 job['claimed'] = True
-                job['start'] = time.monotonic()
+                job['heartbeat'] = job['start'] = time.monotonic()
                 return job['spec'], b''
             return {}, b''
         if not job or not job['ready'] or not job['claimed'] or job['spec']['job'] != meta['job'] or job['done'] or job.get('failure'):
@@ -212,7 +214,7 @@ class Nodes:
         self.check_inputs(task)
         marks = task.burn_pending['marks']
         width, height, rate, duration, _, _ = danmaku_encoders.media(self.ffmpeg, video)
-        if not math.isfinite(duration) or duration <= 0 or not 0 < rate < 1000:
+        if not math.isfinite(duration) or duration <= 0 or not 0 < rate < 1000 or min(width, height) <= 0:
             raise ValueError('原片时长或帧率不可用')
         size = Path(video).stat().st_size
         frames = duration * (fps or rate) * width * height / (1280 * 720)
@@ -252,7 +254,7 @@ class Nodes:
                 io = self._remote(key, job, video, ass, out, marks, progress, stop)
             w, h, r, length, codec, fmt = danmaku_encoders.media(self.ffmpeg, out)
             if ((width, height) != (w, h) or 'mp4' not in fmt or codec != 'h264' or not math.isfinite(length)
-                    or abs(length - duration) > max(1, duration * .01) or (fps and abs(r - fps) > 1)):
+                    or abs(length - duration) > max(1, duration * .01) or abs(r - (fps or rate)) > max(1, (fps or rate) * .02)):
                 raise RuntimeError('弹幕版格式、帧率或时长校验失败')
             if stop():
                 raise InterruptedError()
@@ -264,7 +266,7 @@ class Nodes:
                           speed=frames/max(.001, total-io), rate=(size+result)/max(.001, io))
             with self.lock:
                 self.seen.setdefault(key, {}).setdefault('last', {})[actual] = record
-            task.note = f'{label} · 总用时 {total:.1f}s（含双向传输 {io:.1f}s）'
+            task.note = (task.note + ' · ' if task.note else '') + f'{label} · 总用时 {total:.1f}s（含双向传输 {io:.1f}s）'
         finally:
             with self.lock:
                 self.active.pop(key, None)

@@ -144,7 +144,9 @@ def main():
     args = parser.parse_args()
     if args.pair_only and not (args.pair or args.pair_stdin):
         parser.error('--pair-only requires --pair or --pair-stdin')
-    if not args.pair_only and (not args.ffmpeg or not Path(args.ffmpeg).is_file()):
+    ffprobe = 'ffprobe.exe' if os.name == 'nt' else 'ffprobe'
+    if not args.pair_only and (not args.ffmpeg or not Path(args.ffmpeg).is_file()
+                               or not Path(args.ffmpeg).with_name(ffprobe).is_file()):
         parser.error('需要带 libass 的 FFmpeg 和同目录 ffprobe')
     if not args.pair_only:
         args.ffmpeg = str(Path(args.ffmpeg).absolute())

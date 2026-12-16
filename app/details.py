@@ -93,6 +93,7 @@ def rows(rec, meta=None, media=None, where=''):
             out.append((name, str(value), kind))
     add('作者', meta.get('author') or rec.get('uploader'))
     add('平台', rec.get('platform'))
+    add('弹幕处理', meta.get('render'))
     if meta.get('pub'):
         add('发布时间', datetime.datetime.fromtimestamp(meta['pub']).strftime('%Y-%m-%d %H:%M'))
     elif meta.get('date'):
