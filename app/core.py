@@ -1676,6 +1676,7 @@ class DownloadTask:
         self.keep_original = None
         self.original_ready = False
         self.sidecars = []
+        self.gallery_marks = {}
         self.extras = []
         self.subs_embedded = False  # 字幕已经放进视频文件里了
         self.burned_path = ''
@@ -2266,6 +2267,7 @@ class DownloadManager:
         task.speed, task.eta = 0, None
 
     GALLERY_WORKERS = 4
+    gallery_completed = None
 
     def _download_gallery(self, task):
         """图文：几张图同时下（不经过 yt-dlp 的格式选择），存进以标题命名的文件夹（只有一张图时直接存成一个文件）。
@@ -2320,6 +2322,9 @@ class DownloadManager:
                     with lock:
                         got['done'] += 1
                         created.append(final)
+                        task.sidecars.append(final)
+                        if self.gallery_completed:
+                            self.gallery_completed(task, final)
                     report()
 
                 report(force=True)
@@ -2336,7 +2341,6 @@ class DownloadManager:
         except Exception as e:  # noqa: BLE001
             errors.append(e)
         task.speed, task.eta = 0, None
-        task.sidecars.extend(created)
         if task._stop:
             for _job, p in pending:         # 下了一半的那几张（图片小，下次从头下）
                 try:
@@ -2366,7 +2370,7 @@ class DownloadManager:
             self.log('warning', f'[任务{task.id}] 图文有 {len(errors)} 个文件下载失败：{raw[:200]}')
             return
         task.filepath = task._expected_name
-        if len(jobs) == 1:      # 只有一个文件：扩展名可能按真实格式改过
+        if len(jobs) == 1 and paths[0] == task.filepath:  # 只有一个文件：扩展名可能按真实格式改过
             task.filepath = (created[0] if created else existing_variant(task.filepath, video=jobs[0][4])) \
                 or task.filepath
         task.progress, task.stage = 1.0, ''

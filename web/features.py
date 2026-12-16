@@ -115,6 +115,16 @@ class Features(Updates):
                     or hashlib.sha256(path.read_bytes()).hexdigest() != path.stem):
                 raise ValueError('种子文件已移走或更改，请重新导入')
             return self.open_torrent(path)
+        if cmd == 'last-comments':
+            from app import comments
+            last = comments.last_export(body['url'])
+            if not last:
+                raise ValueError('没有可用的上次评论导出')
+            files = []
+            for r in db.recent(limit=-1):
+                if r['platform'] == '评论' and r['filepath'] == last['out_dir']:
+                    files.extend(self.outputs(f"video:{r['id']}"))
+            return {'outputs': files, 'title':last['title'], 'main':last['n_main'], 'sub':last['n_sub']}
         if cmd == 'help':
             return {'groups': help_guide.groups('pc')}
         if cmd == 'visibility':

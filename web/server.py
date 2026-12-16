@@ -135,6 +135,7 @@ class Downloads(Features, Shares):
         self.parser = core.Parser(lambda: self.settings, self.core_log, workers=3)
         self.manager = core.DownloadManager(lambda: self.settings, self.task_changed, self.core_log)
         self.manager.renderer = self.nodes
+        self.manager.gallery_completed = self.gallery_completed
         for task in task_store.load():
             self.manager.restore(task)
         self.resume_core_retry()
@@ -151,6 +152,14 @@ class Downloads(Features, Shares):
         if level == 'error':
             log.error('Video core reported a download error')
 
+    def gallery_completed(self, task, path):
+        # Save ownership at each completed slide, not just at the final task
+        # transition. An existing file found on resume isn't proof of ownership.
+        info = files.inspect_file(self.folder, path)
+        with self.lock:
+            task.gallery_marks[path] = (files.fingerprint(info), info.st_size)
+            self.store.save_async(list(self.manager.tasks))
+
     def task_changed(self, task):
         with self.lock:
             if task.status == self.core.MERGING and task.original_ready and task.id not in self.originals:
@@ -166,13 +175,26 @@ class Downloads(Features, Shares):
                 return
             self.task_status[task.id] = task.status
             if task.status in (self.core.DONE, self.core.EXISTS) and task.filepath:
-                mark = files.identity(self.folder, task.filepath, task.total)
-                self.records[task.id] = self.history.add(task, artifact=mark, existing=task.status == self.core.EXISTS)
-                if task.status == self.core.DONE:
-                    paths = [*task.sidecars, task.danmaku_xml, task.burned_path]
-                    if task.save_cover and task._covers is not None:
-                        paths.extend(self.manager._cover_files(task) - task._covers)
-                    self.record_outputs(f'video:{self.records[task.id]}', (p for p in paths if p != task.filepath))
+                gallery = task.option.kind == 'gallery'
+                marks = {p:(m,n) for p,(m,n) in task.gallery_marks.items()
+                         if m == files.identity(self.folder, p, n)}
+                mark = (marks.get(task.filepath, (None,))[0] if gallery
+                        else files.identity(self.folder, task.filepath, task.total))
+                existing = task.status == self.core.EXISTS and not marks
+                row = self.records[task.id] = self.history.add(task, artifact=mark, existing=existing)
+                if not existing and (marks or not gallery):
+                    if gallery:
+                        paths = list(marks)
+                        for path, (stamp, size) in marks.items():
+                            if path != task.filepath:
+                                self.history.add_output(f'video:{row}', path, stamp, size)
+                        if not mark:
+                            self.history.gallery_size(row, sum(f['size'] for f in self.outputs(f'video:{row}')))
+                    else:
+                        paths = [*task.sidecars, task.danmaku_xml, task.burned_path]
+                        if task.save_cover and task._covers is not None:
+                            paths.extend(self.manager._cover_files(task) - task._covers)
+                        self.record_outputs(f'video:{row}', (p for p in paths if p != task.filepath))
                     try:
                         self.accounts.cloud.completed(f'video:{self.records[task.id]}', task.filepath,
                                                       task.video.title, task.video.platform, getattr(task, 'cloud', False), paths)
@@ -232,10 +254,15 @@ class Downloads(Features, Shares):
                 item['preview'] = files.preview_type(item['filepath'])
             for output in item.get('outputs', []):
                 output['preview'] = files.preview_type(output['name'])
+        from app import comments
+        parses = self.history.parses(limit=-1)
+        for item in [*history, *parses]:
+            if item.get('url') and comments.supported(item['url']):
+                item['comments'] = True
         history.sort(key=lambda item: item['ts'], reverse=True)
         return {'version': APP_VERSION, 'jobs': jobs, 'tasks': tasks, 'history': history,
                 'display': {k: getattr(self.settings, k) for k in ('preset','save_danmaku','danmaku_area','burn_danmaku','danmaku_fps','keep_original')},
-                'parses': self.history.parses(limit=-1), 'sections': self.history.sections(), 'directory': str(self.folder),
+                'parses': parses, 'sections': self.history.sections(), 'directory': str(self.folder),
                 'ffmpeg': self.ffmpeg, 'pan': self.pan_version, 'panError': self.pan_error}
 
     def pan_completed(self, item):
@@ -287,7 +314,7 @@ class Downloads(Features, Shares):
                 'downloaded': task.downloaded, 'size': task.total, 'speed': task.speed,
                 'progress': task.progress, 'error': task.error, 'raw': task.error_raw, 'file': Path(task.filepath).name,
                 'live': task.live, 'recorded': task.recorded, 'note': task.note, 'retry': task.retry,
-                'url': task.video.url, 'filepath': task.filepath, 'eta': task.eta, 'extras': task.extras}
+                'url': task.video.url, 'format':task.option.format, 'keep':task.keep_original, 'filepath': task.filepath, 'eta': task.eta, 'extras': task.extras}
 
     @staticmethod
     def pan_task(task):
@@ -601,6 +628,11 @@ class Downloads(Features, Shares):
                               and task.video.url == video.url and task.video.title == video.title
                               and task.option.format == option.format and task.option.tag == option.tag), None)
             if duplicate:
+                if burn and keep and not duplicate.keep_original:
+                    if duplicate.status not in (self.core.QUEUED, self.core.PAUSED):
+                        raise InputError('同一弹幕版正在处理且未选择保留原片，请取消后重新添加')
+                    duplicate.keep_original = True
+                    self.store.save_async(list(self.manager.tasks))
                 return {'task': f'video:{duplicate.id}', 'existing': duplicate.status}
             from copy import copy
             task = self.core.DownloadTask(copy(video), option, self.settings.download_dir, self.settings.save_cover)

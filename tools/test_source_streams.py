@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 _state = tempfile.TemporaryDirectory()
 unittest.addModuleCleanup(_state.cleanup)
+os.environ['no_proxy'] = os.environ['NO_PROXY'] = '127.0.0.1,localhost,::1'
 os.environ['TIDEHAUL_DATA_ROOT'] = _state.name
 from app import core
 from app.config import CODEC_PREFERENCES

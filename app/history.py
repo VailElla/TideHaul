@@ -178,6 +178,10 @@ class History:
             self.conn.commit()
             return cur.lastrowid
 
+    def gallery_size(self, row, total):
+        with self._lock, self.conn:
+            self.conn.execute('UPDATE downloads SET size=? WHERE id=?', (total, row))
+
     def details(self, row_ids):
         """这些记录的详细信息：{记录 ID: {…}}（见 details.collect；旧版本下载的是空的）。列表里不带它：简介可能很长。"""
         ids = [int(i) for i in row_ids]

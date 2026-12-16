@@ -64,7 +64,8 @@ def _snapshot(tasks):
             'burn_device': t.burn_device, 'burn_encoder': t.burn_encoder,
             'burn_pending': dict(t.burn_pending, xml=t.danmaku_xml) if t.burn_pending and 'marks' in t.burn_pending else None,
             'danmaku_fps': t.danmaku_fps, 'keep_original': t.keep_original,
-            'burn_danmaku': t.burn_danmaku, 'sidecars': t.sidecars if t.option.kind == 'gallery' or t.burn_pending else [],
+            'burn_danmaku': t.burn_danmaku, 'gallery_marks': t.gallery_marks.copy(),
+            'sidecars': list(t.sidecars) if t.option.kind == 'gallery' or t.burn_pending else [],
             'danmaku_area': t.danmaku_area, 'cloud': getattr(t, 'cloud', False),
             'save_danmaku': t.save_danmaku, 'overwrite': t.overwrite, 'section': t.section, 'precise': t.precise,
             'pick': list(t.pick) if t.pick else None,
@@ -174,6 +175,7 @@ def load():
             t.keep_original = it.get('keep_original')
             t.burn_danmaku = it.get('burn_danmaku')
             t.sidecars = it.get('sidecars', [])
+            t.gallery_marks = it.get('gallery_marks', {})
             t.danmaku_area = it.get('danmaku_area')
             t.cloud = it.get('cloud', False)
             t.save_danmaku = it.get('save_danmaku', True)
