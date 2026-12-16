@@ -45,7 +45,8 @@ class DownloadTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             d = Downloads.__new__(Downloads)
             d.lock, d.folder, d.core = threading.RLock(), Path(folder), core
-            d.history, d.settings = History(str(d.folder / 'history.db')), Settings()
+            d.history, d.settings = History(':memory:'), Settings()
+            self.addCleanup(d.history.conn.close)
             d.pan_version, d.pan_error, d.ffmpeg = '', '', False
             d.jobs, d.records, d.originals, d.task_status = {}, {}, {}, {}
             d.accounts, d.store = Mock(), Mock()
@@ -57,7 +58,7 @@ class DownloadTest(unittest.TestCase):
             task.status = core.RUNNING
             d.task_changed(task)
             core.DownloadManager._finish(task)
-            self.assertEqual(d.overview()['tasks'][0]['state'], core.RUNNING)
+            self.assertEqual(d.overview()['tasks'][0]['state'], core.MERGING)
             d.task_changed(task)
             snapshot = d.overview()
             self.assertEqual(snapshot['tasks'][0]['state'], core.DONE)

@@ -220,16 +220,17 @@ class Downloads(Features, Shares):
             tasks = []
             for task in reversed(self.manager.tasks):
                 view = self.video_task(task)
-                # The worker updates its task before its completion callback acquires this lock.
-                # Publish the committed status and the corresponding history links together.
-                if view['state'] in (self.core.DONE, self.core.EXISTS):
-                    view['state'] = self.task_status.get(task.id, self.core.RUNNING)
                 row_id = self.records.get(task.id)
                 view['outputs'] = outputs.get(row_id, [])
                 if task.id in self.originals:
                     view['original'] = f'/api/files/original/{task.id}'
-                if view['state'] in (self.core.DONE, self.core.EXISTS) and row_id in links:
-                    view['download'] = links[row_id]
+                if view['state'] in (self.core.DONE, self.core.EXISTS):
+                    # _finish sets status before task_changed publishes history under this lock.
+                    # Delay the Web completion signal, not the worker or the next poll.
+                    if self.task_status.get(task.id) != view['state']:
+                        view.update(state=self.core.MERGING, stage='正在登记成品')
+                    elif row_id in links:
+                        view['download'] = links[row_id]
                 tasks.append(view)
         saved = self.history.pan_downloads()
         if self.pan_version:
