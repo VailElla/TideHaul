@@ -18,6 +18,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -33,7 +34,7 @@ from app import APP_VERSION, core, task_store
 from app.history import History
 from web import files
 from web.access import public_origin, shared_view
-from web.pan import PanEngine
+from web.pan import PanEngine, PanError
 from web.server import Downloads
 
 
@@ -316,7 +317,62 @@ class StartupTest(unittest.TestCase):
                 self.assertNotIn('secret', str(error.exception))
                 self.assertNotIn('private', str(error.exception))
             finally:
-                WebTest.stop(child)
+                if child.poll() is None:
+                    child.kill()
+                    child.wait()
+
+    def test_unexpected_exit_or_forced_stop_fails_acceptance(self):
+        for code in (0, 1):
+            child = Mock()
+            child.poll.return_value = code
+            child.wait.return_value = code
+            with self.assertRaises(AssertionError):
+                WebTest.stop(child, Path('unused'))
+        child = Mock()
+        child.poll.return_value = None
+        child.wait.side_effect = [subprocess.TimeoutExpired('web', 15), 1]
+        with self.assertRaises(AssertionError):
+            WebTest.stop(child, Path('unused'))
+        child.stdin.close.assert_called_once()
+        child.kill.assert_called_once()
+
+    def test_engine_shutdown_errors_propagate(self):
+        for early, outcomes in ((0, [0]), (None, [2]), (None, [subprocess.TimeoutExpired('pan', 5), 1])):
+            engine = PanEngine('unused', '.', '.', APP_VERSION)
+            child = engine.process = Mock()
+            child.poll.return_value = early
+            child.wait.side_effect = outcomes
+            with self.assertRaises(PanError):
+                engine.close()
+            child.stdin.close.assert_called_once()
+            if len(outcomes) > 1:
+                child.terminate.assert_called_once()
+
+    def test_engine_close_drains_last_completion(self):
+        entered, release, saved = (threading.Event() for _ in range(3))
+
+        def save(item):
+            entered.set()
+            if release.wait(8):
+                saved.set()
+
+        engine = PanEngine('unused', '.', '.', APP_VERSION, on_completed=save)
+        event = {'event': 'tasks', 'data': {'updated': [{'status': 'completed'}]}}
+        engine.command = [sys.executable, '-c',
+                          'import json, sys; assert json.loads(sys.stdin.readline())["method"] == "shutdown"; '
+                          f'print({json.dumps(event)!r}, flush=True)']
+        process = engine.start()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            closing = pool.submit(engine.close)
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertEqual(process.wait(timeout=5), 0)
+                self.assertFalse(closing.done())
+            finally:
+                release.set()
+            closing.result(timeout=5)
+        self.assertTrue(saved.is_set())
+        self.assertFalse(engine.readers)
 
     def test_timeout_without_output(self):
         with tempfile.TemporaryDirectory() as root:
@@ -425,23 +481,32 @@ class WebTest(unittest.TestCase):
         legacy = cls.root / 'desktop' / 'VideoDownloader'
         legacy.mkdir(parents=True)
         (legacy / 'bilibili.txt').write_text('desktop login file sentinel', encoding='utf-8')
-        log = cls.root / 'server.log'
-        with log.open('wb') as output:
-            running = subprocess.Popen(cls.command(cls.data, 0), cwd=ROOT, env=cls.env, stdout=output,
-                                       stderr=subprocess.STDOUT)
-        cls.addClassCleanup(cls.stop, running)
-        cls.port = wait_for_web(running, log)
+        cls.port = cls.start(cls.data, cls.root / 'server.log', cls.addClassCleanup)
         cls.origin = f'http://127.0.0.1:{cls.port}'
 
+    @classmethod
+    def start(cls, data, log, register_cleanup, host=None):
+        command = cls.command(data, 0) + ['--exit-on-stdin-eof']
+        if host:
+            command.extend(['--public-origin', 'http://' + host])
+        with log.open('wb') as output:
+            child = subprocess.Popen(command, cwd=ROOT, env=cls.env, stdin=subprocess.PIPE,
+                                     stdout=output, stderr=subprocess.STDOUT)
+        register_cleanup(cls.stop, child, data)
+        return wait_for_web(child, log, host=host)
+
     @staticmethod
-    def stop(process):
-        if process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=8)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+    def stop(process, data):
+        early = process.poll() is not None
+        process.stdin.close()
+        try:
+            code = process.wait(timeout=15)
+        except subprocess.TimeoutExpired as exc:
+            process.kill()
+            process.wait()
+            raise AssertionError('Web shutdown timed out; forced termination') from exc
+        if early or code != 0:
+            raise AssertionError(f'Unexpected Web exit: early={early}, code={code}')
 
     @classmethod
     def command(cls, data, port):
@@ -546,12 +611,7 @@ class WebTest(unittest.TestCase):
     def test_shared_origin_and_retrieval(self):
         host = 'media.example:9876'
         origin = 'http://' + host
-        log = self.root / 'shared.log'
-        command = self.command(self.root / 'shared-state', 0) + ['--public-origin', origin]
-        with log.open('wb') as output:
-            child = subprocess.Popen(command, cwd=ROOT, env=self.env, stdout=output, stderr=subprocess.STDOUT)
-        self.addCleanup(self.stop, child)
-        port = wait_for_web(child, log, host=host)
+        port = self.start(self.root / 'shared-state', self.root / 'shared.log', self.addCleanup, host)
         self.origin = f'http://127.0.0.1:{port}'
         self.request('/health', 403)
         self.request('/health', 403, headers={'X-Forwarded-Host': host})

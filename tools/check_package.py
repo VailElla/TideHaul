@@ -4,6 +4,7 @@ import http.server
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -37,6 +38,38 @@ class PortableTest(web_test.WebTest):
     @classmethod
     def command(cls, data, port):
         return [str(cls.binary), '--port', str(port), '--data-dir', str(data), '--download-dir', str(cls.downloads)]
+
+    @staticmethod
+    def stop(process, data):
+        web_test.WebTest.stop(process, data)
+        if os.name == 'nt':
+            # The engine opens this file without sharing. Both the default and
+            # shared instances must release it before we remove their state.
+            with (data / 'core' / 'pan' / 'engine.lock').open('rb'):
+                pass
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX foreground process group')
+    def test_terminal_interrupt(self):
+        for supervised in (False, True):
+            with self.subTest(supervised=supervised):
+                command = self.command(self.root / f'interrupt-{supervised}', 0)
+                if supervised:
+                    command.append('--exit-on-stdin-eof')
+                log = self.root / 'interrupt.log'
+                with log.open('wb') as output:
+                    child = subprocess.Popen(command, env=self.env, start_new_session=True,
+                                             stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT)
+                try:
+                    port = web_test.wait_for_web(child, log)
+                    self.origin = f'http://127.0.0.1:{port}'
+                    self.assertTrue(json.loads(self.request('/api/overview'))['pan'])
+                    os.killpg(child.pid, signal.SIGINT)
+                    self.assertEqual(child.wait(timeout=15), 0)
+                finally:
+                    child.stdin.close()
+                    if child.poll() is None:
+                        child.kill()
+                        child.wait()
 
     def test_missing_notices_are_rejected(self):
         text = (self.binary.parent / 'THIRD-PARTY.txt').read_text(encoding='utf-8')
@@ -120,7 +153,8 @@ def main(archive):
             sys.exit('Unexpected executable version')
         suite = unittest.TestSuite(PortableTest(name) for name in (
             'test_missing_notices_are_rejected', 'test_startup_and_static_assets', 'test_browser_download',
-            'test_browser_request_checks', 'test_loopback_download_and_history', 'test_shared_origin_and_retrieval'))
+            'test_browser_request_checks', 'test_loopback_download_and_history', 'test_shared_origin_and_retrieval',
+            'test_terminal_interrupt'))
         if not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful():
             sys.exit(1)
 
