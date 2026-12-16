@@ -349,6 +349,8 @@ class Downloads(Features, Shares):
         detail = task.option.label
         if task.burn_danmaku:
             detail += ' · 弹幕版输出 ' + CODECS[task.burn_codec]
+            if task.burn_encoder in ENCODER_CODEC:
+                detail += ' · ' + task.burn_encoder
         return {'id': f'video:{task.id}', 'title': task.video.title, 'detail': detail,
                 'burnCodec': task.burn_codec if task.burn_danmaku else None,
                 'burnEncoder': task.burn_encoder if task.burn_danmaku else None,
@@ -489,6 +491,7 @@ class Downloads(Features, Shares):
         def on_done(future):
             if future.cancelled():
                 return
+            pending = ()
             with self.lock:
                 result = self.jobs[job_id]['view']
                 if future.exception():
@@ -497,13 +500,18 @@ class Downloads(Features, Shares):
                 elif result.get('videos') or result.get('playlist'):
                     self.update(job_id, state='ready')
                     if auto:
-                        for index, video in enumerate(self.jobs[job_id]['videos']):
-                            try:
-                                self.auto_download(job_id, index, video)
-                            except Exception as exc:
-                                self.update(job_id, error=str(exc), state='error')
+                        pending = tuple(self.jobs[job_id]['videos'])
                 else:
                     self.update(job_id, state='error', error=result.get('error') or '没有找到可下载的格式')
+            # A cold local probe must not block queue, progress or cancellation requests.
+            for index, video in enumerate(pending):
+                try:
+                    self.auto_download(job_id, index, video)
+                except Exception as exc:
+                    with self.lock:
+                        if job_id in self.jobs:
+                            self.update(job_id, error=str(exc), state='error')
+                    break
 
         future = self.parser.submit(source, on_result, on_error, on_expand, probe=probe, extra=extra,
                                     wanted=lambda: not self.jobs[job_id].get('discard'),
@@ -629,6 +637,12 @@ class Downloads(Features, Shares):
         area = body.get('danmakuArea', self.settings.danmaku_area if self.settings.save_danmaku else 0)
         if type(area) is not int or area not in (0, *DANMAKU_AREAS):
             raise InputError('请选择有效的弹幕范围')
+        burn = bool(area and body.get('burn', self.settings.burn_danmaku))
+        device = body.get('device', 'local') if burn else 'local'
+        encoder = body.get('encoder', 'auto') if burn else 'auto'
+        codec = body.get('burnCodec', 'h264') if burn else 'h264'
+        if burn and device in ('local', 'auto'):
+            self.nodes.probe()
         with self.lock:
             job = self.get_job(body, 'video', ready=True)
             index, quality = body.get('video'), body.get('quality')
@@ -649,13 +663,17 @@ class Downloads(Features, Shares):
             precise = bool(body.get('precise') and section)
             if option.pinned_codec and precise:
                 raise InputError('精确剪切需要重新编码。保留原编码请选择快速剪切')
-            burn = bool(area and body.get('burn', self.settings.burn_danmaku))
             fps = body.get('fps', self.settings.danmaku_fps) if burn else 0
             if fps not in (0, 60, 120):
                 raise InputError('请选择原帧率、60 帧或 120 帧')
-            device = body.get('device', 'local') if burn else 'local'
-            encoder = body.get('encoder', 'auto') if burn else 'auto'
-            codec = body.get('burnCodec', 'h264') if burn else 'h264'
+            # Resolve a default once, before duplicate detection and task persistence.
+            # Explicit cross-machine auto keeps its format-scoped ranking at dispatch.
+            if burn and device != 'auto' and 'burnCodec' not in body and 'encoder' not in body:
+                encoder = next((n['recommended'] for n in self.nodes.list()
+                                if n['id'] == device and n['online']), None)
+                if not encoder:
+                    raise InputError('所选设备离线或没有试编通过的编码器，不会自动换机')
+                codec = ENCODER_CODEC[encoder]
             if not isinstance(codec, str) or codec not in CODECS:
                 raise InputError('请选择弹幕版输出格式：H.264、AV1 或 HEVC')
             if (not isinstance(device, str) or not isinstance(encoder, str)
@@ -682,8 +700,7 @@ class Downloads(Features, Shares):
                     duplicate.keep_original = True
                     self.store.save_async(list(self.manager.tasks))
                 return {'task': f'video:{duplicate.id}', 'existing': duplicate.status}
-            # Quick downloads and legacy clients can request the local default before the first probe.
-            if burn and ('burnCodec' in body or encoder != 'auto' or device != 'local'):
+            if burn:
                 from .nodes import ranking
                 # Do not fetch a large source for an explicitly unsupported route.
                 # Dispatch rechecks the live capabilities when the inputs are ready.

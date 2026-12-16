@@ -18,7 +18,7 @@ unittest.addModuleCleanup(_state.cleanup)
 os.environ['TIDEHAUL_DATA_ROOT'] = _state.name
 from app import config, core, task_store
 from app.history import History
-from web import files
+from web import files, nodes
 from web.server import Downloads
 
 
@@ -39,6 +39,8 @@ class LanFeatures(unittest.TestCase):
         d = self.d = Downloads.__new__(Downloads)
         d.core, d.store, d.lock = core, Mock(UNFINISHED=task_store.UNFINISHED), threading.RLock()
         d.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        d.nodes = nodes.Nodes(d.folder, d.folder, None)
+        d.nodes.local = {'libx264': 25}
         d.history = History(':memory:')
         self.addCleanup(d.history.conn.close)
         d.settings = config.Settings(download_dir=str(d.folder))

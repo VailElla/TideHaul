@@ -9,6 +9,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from app import danmaku, danmaku_encoders
+from app.danmaku_encoders import SOFTWARE, SUPERFAST
 from . import files
 from .node_wire import CHUNK, seal, unseal, store
 
@@ -25,18 +26,19 @@ def ranking(nodes, target, encoder, frames, size, codec='h264'):
         for name, speed in node['speeds'].items():
             if danmaku_encoders.ENCODER_CODEC.get(name) != codec:
                 continue
-            if encoder == 'hardware' and name == 'libx264':
+            if encoder == 'hardware' and name in SOFTWARE:
                 continue
             if encoder not in ('auto', 'hardware', name):
                 continue
             last = node.get('last', {}).get(name, {})
-            encode = frames / last.get('speed', speed)
+            fps = last.get('speed', speed)
+            encode = frames / fps if fps else math.inf
             transfer = 0
             if node['id'] != 'local':
                 rate = last.get('rate', node['rate'])
                 transfer = size * (1 + last.get('ratio', 1)) / rate
             scores.append((encode + transfer, node['id'], name, transfer))
-    return sorted(scores)
+    return sorted(scores, key=lambda r: (r[0], r[2] in SOFTWARE, r[3], r[1], r[2]))
 
 
 class Nodes:
@@ -48,13 +50,16 @@ class Nodes:
         self.code, self.expires = '', 0
         self.seen, self.active, self.replays = {}, {}, {}
         self.local = None
+        self.preferred = None
         self.probing = threading.Lock()
         self.closed = False
 
     def probe(self):
         with self.probing:
             if self.local is None:
-                self.local = danmaku_encoders.probe(self.ffmpeg) if self.ffmpeg else {}
+                result = danmaku_encoders.capabilities(self.ffmpeg) if self.ffmpeg else ({}, None)
+                with self.lock:
+                    self.local, self.preferred = result
 
     def list(self):
         with self.lock:
@@ -62,9 +67,18 @@ class Nodes:
             for key, entry in [('local', {'name': '本机 · Web 主机', 'system': platform.system()}), *self.devices.items()]:
                 seen = self.seen.get(key, {})
                 local = key == 'local'
+                speeds = (self.local or {}) if local else seen.get('speeds', {})
+                preferred = self.preferred if local else seen.get('preferred')
+                # Compare the same 720p workload across formats, not unrelated past jobs.
+                matched = preferred in speeds and preferred in danmaku_encoders.MEASURED
+                hardware = [name for name in speeds if name not in SOFTWARE]
+                low_cpu = max(hardware, key=lambda name: (
+                    name == preferred or (preferred == SUPERFAST and name == 'hevc_videotoolbox'),
+                    speeds[name], danmaku_encoders.ENCODER_CODEC[name] == 'h264'), default=None)
+                best = preferred if matched else low_cpu or next(iter(speeds), None)
                 result.append(dict(id=key, name=entry['name'], system=entry['system'], busy=key in self.active,
                                    online=local or time.monotonic() - seen.get('time', -LEASE) < LEASE,
-                                   speeds=(self.local or {}) if local else seen.get('speeds', {}),
+                                   speeds=speeds, recommended=best, hardware=low_cpu, matched=matched,
                                    rate=seen.get('rate', 0), last=seen.get('last', {})))
             return result
 
@@ -128,10 +142,16 @@ class Nodes:
         if action == 'poll':
             if not isinstance(meta['speeds'], dict):
                 raise ValueError('invalid capabilities')
-            speeds = {k: v for k, v in meta['speeds'].items() if k in ENCODERS and 0 < v < 100000}
+            speeds = {k: v for k, v in meta['speeds'].items()
+                      if k in ENCODERS and type(v) in (float, int) and 0 <= v < 100000
+                      and (v or 'preferred' in meta)}
             if not 0 < meta['rate'] < 10**12:
                 raise ValueError('invalid rate')
-            seen.update(time=time.monotonic(), speeds=speeds, rate=meta['rate'])
+            preferred = meta.get('preferred')
+            if preferred != SUPERFAST or self.devices[key]['system'] != 'Darwin':
+                speeds.pop(SUPERFAST, None)
+            seen.update(time=time.monotonic(), speeds=speeds, rate=meta['rate'],
+                        preferred=preferred if isinstance(preferred, str) and preferred in speeds else None)
             if job and job['ready'] and not job['claimed'] and not job.get('failure'):
                 if job['spec']['encoder'] not in speeds:
                     job['failure'] = '节点编码能力已变化，请刷新设备后重试'
@@ -250,7 +270,8 @@ class Nodes:
             label = next(n['name'] for n in nodes if n['id'] == key) + ' · ' + actual
             label += ' · 输出 ' + danmaku_encoders.CODECS[task.burn_codec]
             def progress(text):
-                update(f'{label} · {text} · 预计共 {estimate:.1f}s（传输 {transfer:.1f}s）')
+                eta = f'预计共 {estimate:.1f}s' if math.isfinite(estimate) else '暂无处理估时'
+                update(f'{label} · {text} · {eta}（传输 {transfer:.1f}s）')
             start = time.monotonic()
             if key == 'local':
                 progress('开始烧录')

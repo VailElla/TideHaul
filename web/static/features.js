@@ -621,4 +621,5 @@ for (const [title, states, command] of [
     if (errors.length) throw new Error(errors.join('\n'));
   }));
 }
-preferences().catch(e => notify(e.message,true)).finally(poll);
+// The first overview may already contain videos. Wait for all deferred controls.
+document.addEventListener('DOMContentLoaded', () => preferences().catch(e => notify(e.message,true)).finally(poll));

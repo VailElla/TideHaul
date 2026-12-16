@@ -105,6 +105,177 @@ class NodesTest(unittest.TestCase):
             with self.subTest(extra=extra), self.assertRaises(server.InputError):
                 self.d.download_video({**request, **extra, 'fps': 60})
 
+    def test_measured_hardware_match_is_exact(self):
+        preference = danmaku_encoders.measured_preference
+        with patch.object(sys, 'platform', 'linux'), patch.object(Path, 'read_text') as model:
+            model.return_value = 'model name\t: Intel(R) N100\n'
+            self.assertEqual(preference({'h264_vaapi'}), 'h264_vaapi')
+            self.assertIsNone(preference({'hevc_vaapi'}))
+            model.return_value = 'model name\t: Intel(R) N1000\n'
+            self.assertIsNone(preference({'h264_vaapi'}))
+        with patch.object(sys, 'platform', 'darwin'), patch.object(subprocess, 'run') as run:
+            run.return_value.stdout = 'Apple M4 Pro\n'
+            self.assertEqual(preference({'hevc_videotoolbox'}), 'hevc_videotoolbox')
+            run.return_value.stdout = 'Apple M4 Max\n'
+            self.assertIsNone(preference({'hevc_videotoolbox'}))
+        with patch.object(shutil, 'which', return_value='nvidia-smi'), patch.object(subprocess, 'run') as run:
+            run.return_value.stdout = 'NVIDIA GeForce RTX 4070 Ti SUPER\n'
+            self.assertEqual(preference({'av1_nvenc'}), 'av1_nvenc')
+            run.return_value.stdout += 'NVIDIA GeForce RTX 4070 Ti\n'
+            self.assertIsNone(preference({'av1_nvenc'}))
+            run.side_effect = OSError()
+            self.assertIsNone(preference({'av1_nvenc'}))
+
+    def test_n100_retry_never_offloads_or_reselects(self):
+        d = self.d
+        d.nodes.local = {'h264_vaapi': 50, 'hevc_qsv': 80}
+        d.nodes.preferred = 'h264_vaapi'
+        self.client.call('poll', speeds={'h264_vaapi': 5000}, rate=10**9)
+        t = self.prepare(local=True, encoder=None)
+        self.assertEqual((t.burn_device, t.burn_codec, t.burn_encoder), ('local', 'h264', 'h264_vaapi'))
+        Path(t.filepath).write_bytes(b'video')
+        t.status = core.PAUSED
+        with patch('app.core.ffmpeg_dir', return_value='/unused'), patch('app.core.os.path.isfile', return_value=True), \
+                patch('app.danmaku_encoders.media', return_value=(320,240,30,1,'h264','mp4')), \
+                patch('app.danmaku.burn', side_effect=RuntimeError('local failure')) as burn, \
+                patch.object(d.nodes, '_remote') as remote:
+            for preferred in ('h264_vaapi', 'hevc_qsv'):
+                d.nodes.preferred = preferred
+                d.task_action(dict(action='resume', task=f'video:{t.id}'))
+                self.finished(t, core.FAILED)
+                self.assertEqual(burn.call_args.kwargs['encoder'], 'h264_vaapi')
+            self.assertEqual(burn.call_count, 2)
+            remote.assert_not_called()
+
+    def test_fast_mac_choice_is_not_a_hardware_encoder(self):
+        d = self.d
+        fast = danmaku_encoders.SUPERFAST
+        d.nodes.local = {fast: 100, 'hevc_videotoolbox': 300, 'h264_videotoolbox': 0, 'libx264': 0}
+        d.nodes.preferred = fast
+        snapshot = d.nodes.list()
+        self.assertEqual(snapshot[0]['recommended'], fast)
+        self.assertEqual(snapshot[0]['hardware'], 'hevc_videotoolbox')
+        self.assertEqual([r[2] for r in nodes.ranking(snapshot, 'local', 'hardware', 1, 1)], ['h264_videotoolbox'])
+        d.download_video(dict(self.request, burn=True))
+        task, = d.manager.tasks
+        task_store.save([task])
+        self.addCleanup(task_store.save, [])
+        saved, = task_store.load()
+        self.assertEqual((saved.burn_device, saved.burn_codec, saved.burn_encoder, saved.danmaku_fps),
+                         ('local', 'h264', fast, 0))
+        with patch.object(danmaku_encoders, 'measured_preference', return_value=None), \
+                patch.object(danmaku_encoders, 'candidates', return_value={fast: [], 'libx264': []}), \
+                patch.object(danmaku_encoders, '_trial', return_value=50):
+            self.assertEqual(danmaku_encoders.capabilities('ffmpeg'), ({'libx264':50}, None))
+
+    @unittest.skipUnless(environ.get('TIDEHAUL_TEST_VT') == '1', 'real Mac burn not requested')
+    def test_real_mac_fast_choice_burn_command(self):
+        # Exercise the exact profile even on Mac runners with a different CPU.
+        with patch.object(danmaku_encoders, 'measured_preference', return_value='hevc_videotoolbox'):
+            self.d.nodes.local = None
+            self.d.nodes.probe()
+        t = self.prepare(local=True, encoder=None)
+        self.assertEqual(t.burn_encoder, 'libx264_superfast')
+        subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=320x240:r=24000/1001',
+                        '-t', '1', '-c:v', 'libx264', t.filepath], check=True)
+        t.status = core.PAUSED
+        with patch.object(subprocess, 'Popen', wraps=subprocess.Popen) as spawn:
+            self.d.manager.resume(t)
+            self.finished(t, core.DONE)
+        cmd, = [call.args[0] for call in spawn.call_args_list if '-progress' in call.args[0]]
+        for key, value in {'-c:v:0':'libx264', '-preset':'superfast', '-crf':'23', '-fps_mode:v:0':'passthrough',
+                           '-enc_time_base:v:0':'demux', '-c:a':'copy'}.items():
+            self.assertEqual(cmd[cmd.index(key)+1], value)
+        self.assertFalse(any(arg.startswith('-threads') for arg in cmd))
+        info = danmaku_encoders.media(self.d.nodes.ffmpeg, t.burned_path)
+        self.assertEqual(info[4], 'h264')
+        self.assertAlmostEqual(info[2], 24000 / 1001, places=3)
+
+    def test_4070_recommendation_keeps_automatic_p1_with_no_split_trials(self):
+        from app import danmaku, danmaku_windows
+        with patch.object(danmaku_encoders, 'platform_module', return_value=danmaku_windows), \
+                patch.object(danmaku_encoders, 'measured_preference', return_value='av1_nvenc'), \
+                patch.object(danmaku_encoders, '_trial', side_effect=lambda *a, timed: 100 if timed else 0) as trial:
+            speeds, preferred = danmaku_encoders.capabilities('ffmpeg')
+            self.assertEqual([c.args[2] for c in trial.call_args_list if c.kwargs['timed']], ['av1_nvenc'])
+            self.assertEqual(sum(name.startswith('av1_nvenc') for name in speeds), 1)
+            self.client.call('poll', speeds=speeds, preferred=preferred, rate=10**6)
+            self.d.download_video(dict(self.request, burn=True, device=self.client.node))
+            t, = self.d.manager.tasks
+            self.assertEqual((t.burn_codec, t.burn_encoder), ('av1', 'av1_nvenc'))
+            with patch.object(subprocess, 'run', return_value=Mock(stdout='2616000')):
+                args = danmaku._encoder_args('ffprobe', 'source', t.danmaku_fps, t.burn_encoder)
+            settings = dict(zip(args[::2], args[1::2], strict=True))
+            self.assertEqual(settings['-c:v:0'], 'av1_nvenc')
+            self.assertEqual(settings['-preset:v:0'], 'p1')
+            self.assertEqual(settings['-rc:v:0'], 'vbr')
+            self.assertEqual(settings['-b:v:0'], '3200k')
+            self.assertFalse(any('split' in arg for arg in args))
+
+    def test_timed_probe_only_for_confirmed_fast_path(self):
+        def sample(codec, seconds):
+            return (1280, 720, 30, seconds, codec, 'mp4')
+        options = {'libx264': [], 'h264_nvenc': [], 'av1_nvenc': []}
+        with patch.object(danmaku_encoders, 'candidates', return_value=options), \
+                patch.object(danmaku_encoders, 'measured_preference', return_value='av1_nvenc'), \
+                patch.object(subprocess, 'run') as run, patch.object(danmaku_encoders, 'media') as media:
+            media.side_effect = [sample('av1', 2), sample('h264', .1), sample('h264', .1)]
+            speeds, preferred = danmaku_encoders.capabilities('ffmpeg')
+            self.assertEqual(preferred, 'av1_nvenc')
+            self.assertGreater(speeds.pop(preferred), 0)
+            self.assertEqual(speeds, {'libx264': 0, 'h264_nvenc': 0})
+            self.assertEqual(sum('duration=2' in ' '.join(c.args[0]) for c in run.call_args_list), 1)
+            media.side_effect = [sample('h264', 2), sample('h264', 2), sample('h264', .1)]
+            speeds, preferred = danmaku_encoders.capabilities('ffmpeg')
+            self.assertIsNone(preferred)
+            self.assertNotIn('av1_nvenc', speeds)
+            self.assertGreater(speeds['h264_nvenc'], 0)
+
+    def test_default_api_and_preset_stay_on_web_host_and_restore_concrete_choice(self):
+        d = self.d
+        self.client.call('poll', speeds={'hevc_videotoolbox': 9999, 'av1_nvenc': 9000}, rate=10**9,
+                         preferred='av1_nvenc')
+        d.nodes.local = None
+        d.nodes.ffmpeg = 'unused'
+        d.settings.save_danmaku = d.settings.burn_danmaku = True
+        self.video.info['subtitles'] = {'danmaku': []}
+        local = {'h264_videotoolbox': 200, 'hevc_videotoolbox': 100, 'libx264': 0}
+        with patch.object(danmaku_encoders, 'capabilities', return_value=(local, 'hevc_videotoolbox')) as probe:
+            d.download_video(dict(job='1', video=0, quality=0))
+            d.auto_download('1', 0, self.video)
+            probe.assert_called_once()
+        task, = d.manager.tasks
+        expected = ('local', 'hevc', 'hevc_videotoolbox', 0)
+        self.assertEqual((task.burn_device, task.burn_codec, task.burn_encoder, task.danmaku_fps), expected)
+        view = d.video_task(task)
+        self.assertIn('hevc_videotoolbox', view['detail'])
+        task_store.save([task])
+        self.addCleanup(task_store.save, [])
+        d.nodes.local = {'h264_videotoolbox': 999}
+        saved, = task_store.load()
+        self.assertEqual((saved.burn_device, saved.burn_codec, saved.burn_encoder, saved.danmaku_fps), expected)
+        self.assertFalse(nodes.ranking(d.nodes.list(), saved.burn_device, saved.burn_encoder, 10, 10, saved.burn_codec))
+        d.nodes.local = {}
+        with self.assertRaisesRegex(server.InputError, '不会自动换机'):
+            d.download_video(dict(self.request, burn=True))
+        d.download_video(dict(self.request, burn=True, device=self.client.node))
+        remote = d.manager.tasks[-1]
+        self.assertEqual((remote.burn_device, remote.burn_codec, remote.burn_encoder),
+                         (self.client.node, 'av1', 'av1_nvenc'))
+
+    def test_unknown_hardware_uses_own_probe_and_compatibility_override(self):
+        d = self.d
+        d.nodes.local = {'libx264': 900, 'h264_nvenc': 120, 'hevc_nvenc': 130, 'av1_nvenc': 100}
+        self.assertEqual(d.nodes.list()[0]['recommended'], 'hevc_nvenc')
+        self.client.call('poll', speeds={'h264_nvenc': 0, 'av1_nvenc': 250}, rate=10**6, preferred='hevc_nvenc')
+        remote = d.nodes.list()[1]
+        self.assertFalse(remote['matched'])
+        self.assertEqual(remote['recommended'], 'av1_nvenc')
+        d.download_video(dict(self.request, burn=True, burnCodec='h264', encoder='libx264', fps=60))
+        t, = d.manager.tasks
+        self.assertEqual((t.burn_device, t.burn_codec, t.burn_encoder, t.danmaku_fps), ('local','h264','libx264',60))
+        self.assertEqual(nodes.ranking([remote], self.client.node, 'auto', 10, 10)[0][0], float('inf'))
+
     def test_probe_checks_actual_output(self):
         sample = (1280, 720, 30, 2, 'h264', 'mp4')
         with patch.object(danmaku_encoders, 'candidates', return_value={'av1_qsv': [], 'libx264': []}), \
@@ -114,7 +285,8 @@ class NodesTest(unittest.TestCase):
     def prepare(self, codec='h264', encoder='libx264', local=False):
         d = self.d
         device = 'local' if local else self.client.node
-        d.download_video(dict(self.request, burn=True, fps=0, device=device, burnCodec=codec, encoder=encoder, keep=True))
+        choice = dict(burnCodec=codec, encoder=encoder) if encoder else {}
+        d.download_video(dict(self.request, burn=True, fps=0, device=device, keep=True, **choice))
         t = d.manager.tasks[0]
         d.manager = core.DownloadManager(lambda:d.settings, d.task_changed, lambda *_: None)
         d.manager.renderer = d.nodes

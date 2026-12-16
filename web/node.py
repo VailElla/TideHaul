@@ -101,8 +101,8 @@ def run(args):
     if args.server != auth['origin']:
         raise ValueError('服务地址与配对记录不符')
     client = Client(args.server, auth['id'], auth['key'])
-    speeds = danmaku_encoders.probe(args.ffmpeg)
-    print('实测试编能力 (fps):', speeds, flush=True)
+    speeds, preferred = danmaku_encoders.capabilities(args.ffmpeg)
+    print('实测试编能力 (fps，0 表示仅验证可用):', speeds, flush=True)
     measured = 0
     while True:
         try:
@@ -111,7 +111,7 @@ def run(args):
                 _, echo = client.call('ping', bytes(CHUNK))
                 rate = int(2 * len(echo) / (time.monotonic() - start))
                 measured = time.monotonic() + 300
-            job, _ = client.call('poll', speeds=speeds, rate=rate)
+            job, _ = client.call('poll', speeds=speeds, rate=rate, preferred=preferred)
             if not job:
                 time.sleep(2)
                 continue

@@ -80,6 +80,56 @@ class PortableTest(web_test.WebTest):
             with self.subTest(fragment=fragment), self.assertRaises(ValueError):
                 check_notices(text.replace(fragment, ''))
 
+    def test_browser_local_first_recommendation(self):
+        from playwright.sync_api import sync_playwright, expect
+
+        snapshot = json.loads(self.request('/api/overview'))
+        snapshot['display'].update(save_danmaku=True, burn_danmaku=True, danmaku_fps=0)
+        video = dict(title='Movie', platform='Web', duration=10, danmaku=True, gallery=[], subtitles=[],
+                     options=[dict(label='720p', format='mp4', kind='video', codec='av1', size=1024)])
+        snapshot['jobs'] = [dict(id='1', kind='video', state='ready', videos=[video, video])]
+        devices = dict(codecs={'libx264_superfast':'h264', 'hevc_videotoolbox':'hevc', 'h264_videotoolbox':'h264', 'av1_nvenc':'av1'}, nodes=[
+            dict(id='local', name='Host', system='Darwin', online=True, last={}, matched=True,
+                 speeds={'libx264_superfast':80, 'hevc_videotoolbox':100, 'h264_videotoolbox':0},
+                 recommended='libx264_superfast', hardware='hevc_videotoolbox'),
+            dict(id='peer', name='Worker', system='Windows', online=True, last={}, matched=True,
+                 speeds={'av1_nvenc':900}, recommended='av1_nvenc', rate=1000000)])
+        requests = []
+        def record(route):
+            body = route.request.post_data_json
+            requests.append(tuple(body[key] for key in ('video', 'device', 'burnCodec', 'encoder', 'fps')))
+            route.fulfill(json={})
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel='chrome')
+            page = browser.new_page(viewport={'width':375, 'height':768})
+            page.route('**/api/overview', lambda r: r.fulfill(json=snapshot))
+            page.route('**/api/nodes', lambda r: r.fulfill(json=devices))
+            page.route('**/api/download-video', record)
+            page.goto(self.origin)
+            first, second = (page.locator('.variant').nth(i) for i in range(2))
+            expect(first.get_by_label('弹幕编码器')).to_have_value('libx264_superfast')
+            expect(first.locator('.burn-devices p')).to_contain_text('CPU 占用高')
+            first.get_by_role('button', name='低 CPU 硬编推荐').click()
+            expect(first.get_by_label('弹幕编码器')).to_have_value('hevc_videotoolbox')
+            expect(first).to_contain_text('请确认播放器支持 HEVC')
+            first.get_by_role('button', name='本机性能推荐').click()
+            first.get_by_role('button', name='下载', exact=True).click()
+            expect(page.locator('#tab-tasks')).to_have_attribute('aria-selected', 'true')
+            page.click('#tab-results')
+            first.get_by_label('弹幕版输出编码').select_option('h264')
+            first.get_by_label('弹幕编码器').select_option('h264_videotoolbox')
+            with page.expect_response('**/api/nodes'):
+                first.get_by_role('button', name='刷新设备').click()
+            expect(first).to_contain_text('已验证可用，未测速')
+            second.get_by_label('处理设备').select_option('peer')
+            expect(second).to_contain_text('请确认播放器支持 AV1')
+            page.get_by_role('button', name='全部下载', exact=True).click()
+            expect(page.locator('#tab-tasks')).to_have_attribute('aria-selected', 'true')
+            self.assertEqual(requests, [(0, 'local', 'h264', 'libx264_superfast', 0),
+                                        (0, 'local', 'h264', 'h264_videotoolbox', 0),
+                                        (1, 'peer', 'av1', 'av1_nvenc', 0)])
+            browser.close()
+
     def test_browser_pause_and_retry_routes(self):
         from playwright.sync_api import sync_playwright
 
@@ -190,7 +240,7 @@ def main(archive):
             sys.exit('Unexpected executable version')
         suite = unittest.TestSuite(PortableTest(name) for name in (
             'test_missing_notices_are_rejected', 'test_startup_and_static_assets', 'test_browser_download',
-            'test_browser_pause_and_retry_routes',
+            'test_browser_pause_and_retry_routes', 'test_browser_local_first_recommendation',
             'test_browser_request_checks', 'test_loopback_download_and_history', 'test_shared_origin_and_retrieval',
             'test_terminal_interrupt'))
         if not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful():
