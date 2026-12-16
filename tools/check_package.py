@@ -38,6 +38,15 @@ class PortableTest(web_test.WebTest):
     def command(cls, data, port):
         return [str(cls.binary), '--port', str(port), '--data-dir', str(data), '--download-dir', str(cls.downloads)]
 
+    @staticmethod
+    def stop(process, data):
+        web_test.WebTest.stop(process, data)
+        if os.name == 'nt':
+            # The engine opens this file without sharing. Both the default and
+            # shared instances must release it before we remove their state.
+            with (data / 'core' / 'pan' / 'engine.lock').open('rb'):
+                pass
+
     def test_missing_notices_are_rejected(self):
         text = (self.binary.parent / 'THIRD-PARTY.txt').read_text(encoding='utf-8')
         for fragment in ('===== github.com/anacrolix/multiless ', '===== github.com/anacrolix/sync ',

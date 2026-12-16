@@ -595,11 +595,23 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(200, data)
 
 
+def watch_stdin(shutdown_event):
+    # A supervisor can close its private pipe to request normal shutdown even
+    # on Windows, where Popen.terminate() would skip all Python cleanup.
+    try:
+        while os.read(sys.stdin.fileno(), 4096):
+            pass
+    finally:
+        shutdown_event.set()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--version', action='version', version=f'{APP_NAME} {APP_VERSION}')
     parser.add_argument('--public-origin', type=public_origin, metavar='ORIGIN',
                         help='enable a shared UI behind a trusted LAN reverse proxy; still bind loopback')
+    parser.add_argument('--exit-on-stdin-eof', action='store_true',
+                        help='shut down cleanly when a supervising process closes stdin')
     parser.add_argument('--port', type=int, default=8787)
     parser.add_argument('--data-dir', type=Path, default=default_data_dir())
     parser.add_argument('--download-dir', type=Path, default=Path.home() / 'Downloads' / 'TideHaul')
@@ -639,6 +651,8 @@ def main():
             shutdown_event = threading.Event()
             for sig in (signal.SIGTERM, signal.SIGINT):
                 signal.signal(sig, lambda *_: shutdown_event.set())
+            if args.exit_on_stdin_eof:
+                threading.Thread(target=watch_stdin, args=(shutdown_event,), daemon=True).start()
             server.timeout = 0.5
             log.info('Web UI listening on http://127.0.0.1:%s', server.server_port)
             while not shutdown_event.is_set():

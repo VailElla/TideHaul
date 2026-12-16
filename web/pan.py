@@ -109,19 +109,24 @@ class PanEngine:
             process = self.process
             if process is None:
                 return
+            requested = False
             if process.poll() is None:
                 try:
                     self.send(process, 0, 'shutdown', {})
+                    requested = True
                 except OSError:
-                    pass
+                    pass  # Still reap the child below, then report the failed shutdown.
         try:
-            process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
+            code = process.wait(timeout=5)
+            if not requested or code != 0:
+                raise PanError(f'网盘引擎关闭异常（退出码 {code}）')
+        except subprocess.TimeoutExpired as exc:
             process.terminate()
             try:
                 process.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
+            raise PanError('网盘引擎关闭超时，已强制终止') from exc
         finally:
             process.stdin.close()
