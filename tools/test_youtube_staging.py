@@ -157,6 +157,21 @@ class YouTubeStagingTest(unittest.TestCase):
         self.assertFalse(self.sub.exists())
         self.assertFalse(list(self.folder.glob('.extras-*')))
 
+    def test_cancel_reused_inode_and_clock_tick(self):
+        with mock.patch.object(core.DownloadManager, '_cleanup_stamp', return_value=[1, 42, 7, 8, 8]):
+            self.test_cancel_ownership_survives_pause_restart_and_replacement()
+
+    def test_cancel_does_not_adopt_legacy_marks(self):
+        part = self.folder / 'clip.mp4.part'
+        part.write_bytes(b'partial')
+        self.task._owned_partials[str(part)] = self.manager._cleanup_stamp(part.stat())
+        self.task.status = core.PAUSED
+        self.addCleanup(task_store.save, [])
+        task_store.save([self.task])
+        restored, = task_store.load()
+        self.manager.cancel(restored)
+        self.assertEqual(part.read_bytes(), b'partial')
+
     def test_cancel_ownership_survives_pause_restart_and_replacement(self):
         self.info['formats'] = [dict(format_id='137', ext='mp4'), dict(format_id='140', ext='m4a')]
         self.settings.save_subs = False
@@ -167,7 +182,8 @@ class YouTubeStagingTest(unittest.TestCase):
             ydl = new.return_value.__enter__.return_value
             ydl.prepare_filename.return_value = str(self.target)
             for restart, resume, replace in [(True, True, False), (True, False, False), (False, False, True),
-                                              (True, False, True), (True, True, True)]:
+                                              (True, False, True), (True, True, True), (False, False, False),
+                                              (False, True, False), (False, True, True)]:
                 with self.subTest(restart=restart, resume=resume, replace=replace):
                     part.unlink(missing_ok=True)
                     t = core.DownloadTask(self.task.video, self.task.option, str(self.folder))

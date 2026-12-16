@@ -3,6 +3,7 @@ import base64
 import collections
 import copy
 import glob
+import hashlib
 import html
 import os
 import re
@@ -2184,12 +2185,12 @@ class DownloadManager:
                         pending = self._prefetch_subtitles(task, info, ydl)
                     # Re-snapshot on every attempt, including after restart and reparse. Never adopt
                     # a pre-existing stream or a partial replaced while the task was paused.
-                    before = self._scratch_marks(task)
+                    unowned = self._unowned_partials(task)
                     try:
                         result = ydl.process_ie_result(job, download=True)
                     finally:
-                        for path, mark in self._scratch_marks(task).items():
-                            if path not in before or before[path] == task._owned_partials.get(path):
+                        for path in self._scratch_paths(task) - unowned:
+                            if mark := self._file_mark(task, path):
                                 task._owned_partials[path] = mark
                 path = (result.get('requested_downloads') or [{}])[0].get('filepath') or result.get('filepath')
                 if path:
@@ -2356,9 +2357,10 @@ class DownloadManager:
                 def one(job, path):
                     _i, urls, headers, _ext, _live = job
                     _n, final = fetch_file(ydl, urls, headers, path, on_bytes, lambda: bool(task._stop))
+                    mark = self._file_mark(task, final)
                     with lock:
                         got['done'] += 1
-                        created[final] = self._file_mark(task, final)
+                        created[final] = mark
                         task.sidecars.append(final)
                         if self.gallery_completed:
                             self.gallery_completed(task, final)
@@ -2913,7 +2915,13 @@ class DownloadManager:
         return scratch
 
     @staticmethod
-    def _file_mark(task, path):
+    def _cleanup_stamp(info):
+        # Windows path and handle ctime can differ; use creation time on both.
+        stamp = info.st_birthtime_ns if os.name == 'nt' else info.st_ctime_ns
+        return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, stamp]
+
+    @classmethod
+    def _file_mark(cls, task, path):
         root = Path(task.out_dir).absolute()
         try:
             parts = Path(path).absolute().relative_to(root).parts
@@ -2925,8 +2933,18 @@ class DownloadManager:
                 info = current.lstat()
                 if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
                     return None
-            if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-                return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                return None
+            # Linux can immediately reuse an inode within one filesystem clock tick.
+            # A metadata-only mark (including a legacy tasks.json entry) cannot prove ownership.
+            stamp = cls._cleanup_stamp(info)
+            with current.open('rb') as stream:
+                if cls._cleanup_stamp(os.fstat(stream.fileno())) != stamp:
+                    return None
+                digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+                if (cls._cleanup_stamp(os.fstat(stream.fileno())) == stamp
+                        and cls._cleanup_stamp(current.lstat()) == stamp):
+                    return [*stamp, digest]
         except (OSError, ValueError):
             pass
         return None
@@ -2939,8 +2957,16 @@ class DownloadManager:
             paths.add(task._expected_name)
         return paths
 
-    def _scratch_marks(self, task):
-        return {p: mark for p in self._scratch_paths(task) if (mark := self._file_mark(task, p))}
+    def _unowned_partials(self, task):
+        unowned = set()
+        for path in self._scratch_paths(task):
+            if not os.path.lexists(path):
+                continue
+            mark = task._owned_partials.get(path)
+            if not mark or self._file_mark(task, path) != mark:
+                task._owned_partials.pop(path, None)
+                unowned.add(path)
+        return unowned
 
     def _cleanup_partial(self, task):
         self._remove_partials(task, self._scratch_paths(task))

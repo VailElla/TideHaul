@@ -137,6 +137,12 @@ class LanFeatures(unittest.TestCase):
         self.assertEqual(prior.read_bytes(), b'other download')
         self.assertEqual(set(self.d.folder.iterdir()), {path, prior})
 
+    def test_gallery_cancel_reused_inode_and_clock_tick(self):
+        # Keep real files, the original same-size replacement and both assertions. Only
+        # force the repeated stat tuple that depends on the runner's filesystem/timing.
+        with patch.object(core.DownloadManager, '_cleanup_stamp', return_value=[1, 42, 5, 7, 7]):
+            self.test_gallery_cancel_preserves_replaced_slide()
+
     def test_gallery_cancel_preserves_replaced_slide(self):
         d = self.d
         manager = core.DownloadManager(lambda:d.settings, d.task_changed, Mock())
