@@ -133,7 +133,9 @@ class Accounts:
         imports = [name for name in core.cookie_file_names() if not name.startswith(core.SITE_PREFIX)]
         cookies = core.folder_cookies()
         sites = {s.key: s for s in [*site_login.SITES, *site_login.listed()]}
-        result = {'bili': bilibili.is_logged_in(), 'biliInfo': self.bili_info, 'biliExpires': bilibili.sessdata_expires(),
+        info = self.bili_info or {}
+        result = {'bili': bilibili.is_logged_in(), 'biliExpires': bilibili.sessdata_expires(),
+                  'biliInfo': {k: info[k] for k in ('name', 'vip_label', 'expired') if k in info},
                   'sites': [{'key': s.key, 'name': s.name, 'use': s.use, 'saved': s.key in saved,
                              'present': bool(login_check.login_cookies(s.key, cookies))} for s in sites.values()],
                   'browsers': [name for name, _ in browser.installed()], 'browser': self.settings.login_browser,
@@ -159,7 +161,7 @@ class Accounts:
                 url = view['url']
                 if key == 'bilibili.com':
                     host = urlsplit(url).hostname or ''
-                    if not any(login_check.match(host, k) for k in ('bilibili.com', 'b23.tv')):
+                    if not any(login_check.match(host, k) for k in ('bilibili.com', 'b23.tv', 'bili2233.cn')):
                         continue
                 elif view['state'] != 'error' or getattr(site_login.guess(url), 'key', '') != key:
                     continue
@@ -268,6 +270,7 @@ class Accounts:
                 state, message = session.poll()
                 result = {'state': 'confirmed' if state == bilibili.SUCCESS else state, 'message': message}
                 if state == bilibili.SUCCESS:
+                    self.bili_info = None
                     login_check.forget('bilibili.com')
                     self.refresh_videos('bilibili.com')
             else:
@@ -330,20 +333,22 @@ class Telegram:
             self.cloud.downloads.history.add_parse('pan', key, result['title'], 'Telegram', '',
                                                     url if post else result['url'], info, sum(counts.values()))
             with self.lock:
-                self.sessions[result['sessionId']] = self.folder / 'Telegram' / tg.safe_dir_name(result['title'])
-            self.mark_downloaded(result.get('postItems'), self.sessions[result['sessionId']])
+                folder = self.folder / 'Telegram' / tg.safe_dir_name(result['title'])
+                self.sessions[result['sessionId']] = folder, str(result['peerId']), result['title'], url
+            self.mark_downloaded(result.get('postItems'), folder)
             return result
         if action in ('tgScan', 'tgDownload', 'tgThumbs', 'tgClose'):
             session = text(body, 'sessionId')
             with self.lock:
-                folder = self.sessions.get(session)
+                entry = self.sessions.get(session)
                 if action == 'tgClose':
                     self.sessions.pop(session, None)
-            if not folder:
+            if not entry:
                 raise AccountError('请重新打开频道')
             if action == 'tgClose':
                 self.pan.call(action, sessionId=session)
                 return {}
+            folder, peer, title, url = entry
             if action == 'tgScan':
                 kind = text(body, 'kind')
                 if kind not in tg.KINDS:
@@ -357,8 +362,13 @@ class Telegram:
             if action == 'tgThumbs':
                 return self.pan.call(action, sessionId=session, ids=ids)
             result = self.pan.call(action, sessionId=session, ids=ids, saveDir=str(folder), timeout=90)
-            self.cloud.track(result['added'] or [])
-            return {'added': len(result['added'] or []), 'errors': result['errors']}
+            added = result['added'] or []
+            if added:
+                label = added[0]['name'] if len(added) == 1 else f'{title} · {len(added)} 个文件'
+                self.cloud.downloads.history.add_batch(tg.PROVIDER, peer, label, url, str(folder),
+                                                       [task['id'] for task in added])
+                self.cloud.track(added)
+            return {'added': len(added), 'errors': result['errors']}
         if action == 'tgSetApi':
             api_id = body.get('apiId')
             if type(api_id) is not int or not 0 <= api_id < 2 ** 31:
