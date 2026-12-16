@@ -163,7 +163,7 @@ class Cloud:
                 added += 1
         return added
 
-    def completed(self, key, filename, title, platform, automatic=False):
+    def completed(self, key, filename, title, platform, automatic=False, outputs=()):
         """Record only engine completion events, never client-supplied paths."""
         if not filename:
             return
@@ -172,7 +172,7 @@ class Cloud:
         if path.is_dir() and not path.is_symlink():
             candidates = path.rglob('*') if pan else path.iterdir()
         else:
-            candidates = [path] if pan else [path, *map(Path, gdrive.sidecars(str(path)))]
+            candidates = [path, *map(Path, filter(None, outputs))]
         items = []
         now = time.time()
         for candidate in candidates:
