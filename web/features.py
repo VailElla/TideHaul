@@ -288,7 +288,7 @@ class Features(Updates):
                                       self.settings.yt_api_key).fetch(url)
             comments.remember(result, url)
             title = result.meta.get('title') or url
-            outputs = list(result.files.values())
+            outputs = [*result.files.values(), *result.created_media]
             row_id = self.history.add_record('comments:' + url, title, '评论', '', url, '评论', result.out_dir,
                                              sum(Path(p).stat().st_size for p in outputs))
             owner = f'video:{row_id}'

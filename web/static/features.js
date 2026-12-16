@@ -44,7 +44,7 @@ function pickTools(list) {
     for (const item of list.children) item.hidden = !item.textContent.toLowerCase().includes(find.value.toLowerCase());
   };
   function mark(value) {
-    list.querySelectorAll('.pick-row:not([hidden]) input').forEach(el => { el.checked = value ?? !el.checked; });
+    list.querySelectorAll('.pick-row:not([hidden]) input').forEach(el => { if (!el.disabled) { el.checked = value ?? !el.checked; el.onchange?.(); } });
   }
   return row(find, action('全选', () => mark(true)), action('反选', () => mark()), action('全不选', () => mark(false)));
 }
@@ -61,7 +61,8 @@ function appendOutputs(card, item) {
   card.append(list);
 }
 function parseTimestamp(value) {
-  const fields = value.trim().split(/[:：]/);
+  const fields = value.trim().replace(/(\d+)\s*(?:小时|时)/, '$1:')
+    .replace(/(\d+)\s*分(?:钟)?/, '$1:').replace(/秒$/, '').replace(/:$/, ':0').split(/[:：]/);
   if (!fields.every(f => /^\d+(\.\d+)?$/.test(f))) throw new Error('请输入秒数或 时:分:秒');
   return fields.reduce((total, number) => total * 60 + Number(number), 0);
 }
@@ -100,6 +101,7 @@ function videoControls(variant, video, job, index) {
   const preserve = labeled('保留原片',keep);
   if (video.danmaku) controls.append(mode, area, fps, preserve);
   const clip = disclosure('只下载一段');
+  clip.append(element('p','支持秒数、时:分:秒、1分30秒。片段不附字幕，弹幕从片段起点对齐。','metadata'));
   const start = input('开始 0:00');
   const end = input('结束时间或秒数');
   const precise = input('精确剪切', false, 'checkbox');
@@ -119,14 +121,28 @@ function videoControls(variant, video, job, index) {
   };
   mode.onchange = select.onchange = update;
   update();
-  const preview = picture => action('预览', async () => {
+  const preview = picture => action(picture ? '预览' : '预览及保存封面', async () => {
     const {image} = await request('/api/thumbnail', {job:job.id,video:index,picture});
     const photo = element('img');
     photo.className = 'photo';
     photo.alt = video.title;
     photo.src = image;
-    photo.onclick = () => photo.remove();
-    variant.prepend(photo);
+    const panel = row(photo);
+    const save = element('a', '另存图片', 'secondary file-link');
+    save.download = `${video.title}${picture ? ' - ' + picture : ''}.${image.slice(11,image.indexOf(';'))}`;
+    save.href = image;
+    panel.append(save, action('复制图片', async () => {
+      const bitmap = await createImageBitmap(await (await fetch(image)).blob());
+      const canvas = document.createElement('canvas');
+      canvas.width = bitmap.width;
+      canvas.height = bitmap.height;
+      canvas.getContext('2d').drawImage(bitmap, 0, 0);
+      bitmap.close();
+      const blob = await new Promise(resolve => canvas.toBlob(resolve));
+      await navigator.clipboard.write([new ClipboardItem({'image/png': blob})]);
+      notify('图片已复制');
+    }), action('关闭预览', () => panel.remove()));
+    variant.prepend(panel);
   });
   if (video.cover) controls.append(preview(0));
   let gallery;
@@ -311,7 +327,18 @@ async function showSettings() {
     notify(await Notification.requestPermission());
   }), action('新手帮助', async () => {
     const help = await request('/api/library', {action:'help'});
-    const section = disclosure('上游桌面版帮助（Web 请用设置、账号与备份、浏览成品）');
+    const section = disclosure('使用帮助');
+    const find = input('搜索帮助', '', 'search');
+    section.append(find, element('p','浏览器中从“账号与备份”登录，打开“设置与帮助”调整格式及并发。文件保存在服务主机，点“保存到此设备”取回。下方为上游说明，桌面菜单与系统操作不适用于网页。'));
+    find.oninput = () => {
+      for (const group of section.querySelectorAll(':scope > details')) {
+        group.open = !!find.value;
+        for (const entry of group.querySelectorAll('details')) {
+          entry.hidden = !entry.textContent.toLowerCase().includes(find.value.toLowerCase());
+        }
+        group.hidden = !group.querySelector('details:not([hidden])');
+      }
+    };
     for (const [title, entries] of help.groups) {
       const topic = disclosure(title);
       for (const [label, text] of entries) topic.append(disclosure(label, text));

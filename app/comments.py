@@ -131,6 +131,7 @@ class Result:
     notes: list = field(default_factory=list)
     out_dir: str = ''
     files: dict = field(default_factory=dict)      # 格式 → 文件路径
+    created_media: list = field(default_factory=list)
     media: dict = field(default_factory=dict)      # 原网址 → 相对路径
 
     @property
@@ -478,6 +479,7 @@ class Fetcher:
                     os.makedirs(os.path.dirname(dest), exist_ok=True)
                     with open(dest, 'wb') as f:
                         f.write(b''.join(data))
+                    result.created_media.append(dest)
                 ok = rel
             except (requests.RequestException, ValueError, OSError):
                 ok = None

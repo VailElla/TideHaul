@@ -300,7 +300,10 @@ class Downloads(Features, Shares):
                 if (not isinstance(picked, list) or not picked or
                         not all(type(i) is int and 0 <= i < len(entries) for i in picked)):
                     raise InputError('请勾选播放列表中的视频')
-                text = '\n'.join(entries[i]['url'] for i in picked)
+                urls = [entries[i]['url'] for i in picked if not entries[i].get('invalid')]
+                if 'urls' in body and urls != body['urls']:
+                    raise InputError('列表已切换，请重新选择')
+                text = '\n'.join(urls)
         if not isinstance(text, str) or not text.strip():
             raise InputError('请粘贴要解析的链接')
         text = self.core.unwrap_links(text)
@@ -347,7 +350,7 @@ class Downloads(Features, Shares):
             for url in urls:
                 job_id = self.new_job('video', url)
                 ids.append(job_id)
-                self.submit_video(job_id, url, probe='playlist' not in body)
+                self.submit_video(job_id, url, probe='playlist' not in body, auto=body.get('auto'))
             for link in shares:
                 job_id = self.new_job('share', link['url'], link=link)
                 ids.append(job_id)
@@ -369,7 +372,7 @@ class Downloads(Features, Shares):
             job = self.jobs[job_id]
             job['view'] = dict(job['view'], **fields)
 
-    def submit_video(self, job_id, source, probe=True, extra=None):
+    def submit_video(self, job_id, source, probe=True, extra=None, auto=False):
         from app import comments, details, history, help_guide
 
         def on_result(_url, video):
@@ -416,6 +419,12 @@ class Downloads(Features, Shares):
                     self.update(job_id, state='error', error=str(future.exception()))
                 elif result.get('videos') or result.get('playlist'):
                     self.update(job_id, state='ready')
+                    if auto:
+                        for index, video in enumerate(self.jobs[job_id]['videos']):
+                            try:
+                                self.auto_download(job_id, index, video)
+                            except Exception as exc:
+                                self.update(job_id, error=str(exc), state='error')
                 else:
                     self.update(job_id, state='error', error=result.get('error') or '没有找到可下载的格式')
 
@@ -516,6 +525,25 @@ class Downloads(Features, Shares):
                                    folder, [task['id'] for task in added])
             self.accounts.cloud.track(added)
         return {'added': len(added), 'errors': result['errors'] or []}
+
+    def auto_download(self, job_id, index, video):
+        preset = self.settings.preset
+        choices = [o for o in video.options if not o.pinned_codec]
+        if not choices:
+            return
+        opt = choices[0]
+        if preset in ('audio', 'mp3'):
+            target = 'mp3' if preset == 'mp3' else 'flac'
+            opt = next((o for o in choices if o.convert == target), None) or next(
+                (o for o in choices if o.tag == '音频'), next((o for o in choices if o.kind == 'audio'), opt))
+        elif preset.isdecimal():
+            videos = [o for o in choices if o.kind == 'video']
+            if videos:
+                opt = next((o for o in videos if o.res and o.res <= int(preset)), videos[-1])
+        request = {'job': job_id, 'video': index, 'quality': video.options.index(opt)}
+        if opt.kind != 'video' or not self.core.has_danmaku(video.info):
+            request['danmakuArea'] = 0
+        self.download_video(request)
 
     def download_video(self, body):
         from app.config import DANMAKU_AREAS
