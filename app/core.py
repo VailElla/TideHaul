@@ -14,6 +14,7 @@ import time
 import types
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 
@@ -634,6 +635,15 @@ def pick_fast_urls(info, format_ids, ydl, is_cancelled=None):
 page_fetch = None       # 用真的浏览器打开网页拿源码的函数（见 extractors.page_fetch），启动时由界面放进来
 
 
+@contextmanager
+def probe_ydl(opts, cookies=()):
+    """Format checks write test fragments even for download=False. Never use the launch directory."""
+    with tempfile.TemporaryDirectory(prefix='probe-', dir=DATA) as folder:
+        paths = {**opts.get('paths', {}), 'temp': folder}
+        with new_ydl(dict(opts, paths=paths), cookies) as ydl:
+            yield ydl
+
+
 def new_ydl(opts, cookies=()):
     """cookies：只给这一次用的额外 Cookie（网页嗅探到的资源，带着浏览器里那个页面的 Cookie）。"""
     y = yt()
@@ -828,7 +838,7 @@ def _extract(opts, url, cookies, log):
     别的网站：保存的登录早就失效了，网站连公开的内容也不给看（X 说「Could not authenticate you」）。失败时问一下登录还认不认，
     不认就不带登录再试一次；还不行就报这一次的错：说的才是这个链接本身的问题。"""
     def run(o):
-        with new_ydl(dict(o), cookies) as ydl:
+        with probe_ydl(o, cookies) as ydl:
             state['login'] = bool(_site_cookies(ydl, _YT_LOGIN))
             had = bool(login_check.login_cookies(login_check.key_of(url), ydl.cookiejar))
             # X 的个人主页、抖音首页……没有专门的解析器，通用的那个有时会在网页里随便抓到一个视频，看着像解析成功了。
@@ -1576,7 +1586,7 @@ class Parser:
     def _flat(url, settings):
         opts = {**base_options(settings, _Logger()), 'extract_flat': True, 'noplaylist': False,
                 'playlistend': collection.MAX_ENTRIES}
-        with new_ydl(opts) as ydl:
+        with probe_ydl(opts) as ydl:
             return ydl.extract_info(url, download=False)
 
     @staticmethod

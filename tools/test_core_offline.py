@@ -1089,6 +1089,50 @@ class FriendlyErrorTest(unittest.TestCase):
         self.assertEqual(core.friendly_error(Exception(raw))[0], '没有找到视频地址')
 
 
+@unittest.skipUnless(importlib.util.find_spec('yt_dlp'), '没装 yt-dlp')
+class ProbeTest(unittest.TestCase):
+    def test_read_only_cwd_parse_and_reparse(self):
+        from app.config import Settings
+        url = 'https://www.youtube.com/watch?v=example1234'
+        settings = Settings()
+        logger = core._Logger()
+        seen = []
+
+        def check(ydl, source, download=False):
+            def download_sample(path, fmt, test):
+                seen.append(Path(path).parent)
+                self.assertEqual(seen[-1].parent, Path(core.DATA))
+                Path(path + '.part').write_bytes(b'fragment')
+                return True, True
+            ydl.dl = download_sample
+            formats = list(ydl._check_formats([{'format_id': '616'}]))
+            self.assertEqual(len(formats), 1)
+            return {'id': 'sample', 'title': 'video', 'url': source, 'webpage_url': source, 'formats': formats}
+
+        with tempfile.TemporaryDirectory() as cwd, mock.patch.object(core.yt().YoutubeDL, 'extract_info', check), \
+                mock.patch.object(core, 'ensure_js_runtime'):
+            previous = os.getcwd()
+            os.chdir(cwd)
+            try:
+                os.chmod(cwd, 0o555)
+                info = core.extract(core.base_options(settings, logger), url)
+                video = core.ParsedVideo(url, info, 'video', 'YouTube', 1, '', [])
+                task = core.DownloadTask(video, core.QualityOption('sample', 'test', '616', 'video'), _TMP)
+                manager = core.DownloadManager(lambda: settings, mock.Mock(), mock.Mock())
+                manager._reparse(task, info, logger)
+                self.assertEqual(len(set(seen)), 2)
+                self.assertFalse(any(p.exists() for p in seen))
+                self.assertEqual(list(Path.cwd().iterdir()), [])
+                with self.assertRaisesRegex(RuntimeError, 'abort'):
+                    with core.probe_ydl({}) as ydl:
+                        failed = Path(ydl.get_output_path('temp'))
+                        raise RuntimeError('abort')
+                self.assertFalse(failed.exists())
+            finally:
+                os.chdir(previous)
+                os.chmod(cwd, 0o700)
+
+
 class DownloadRetryTest(unittest.TestCase):
     """下载断了不要立刻连试 10 次就放弃（电脑刚睡醒、网络还没连上时一两秒就试完了）：重试之间要等一会儿"""
 

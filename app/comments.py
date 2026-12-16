@@ -635,7 +635,7 @@ class Fetcher:
         self._report(stage='start')
 
         def fetch():
-            with core.new_ydl(dict(opts)) as ydl:
+            with core.probe_ydl(opts) as ydl:
                 return ydl.extract_info(f'https://www.youtube.com/watch?v={vid}', download=False)
         try:
             info = core.past_bot_check(fetch, lambda _text: not self.cancel.is_set())
