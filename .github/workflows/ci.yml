@@ -53,6 +53,7 @@ jobs:
       - run: python tools/test_lan_features.py
       - run: python tools/test_danmaku_windows.py
       - run: python tools/test_danmaku_macos.py
+      - run: python tools/test_youtube_staging.py
       - run: python tools/test_source_streams.py
       - run: python tools/test_accounts_offline.py
       - run: python tools/test_shares_offline.py

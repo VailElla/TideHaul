@@ -475,13 +475,18 @@ func TestRateLimit(t *testing.T) {
 	defer srv.Close()
 	path := filepath.Join(t.TempDir(), "a.pandl")
 	start := time.Now()
-	if _, err := run(t, Options{Path: path, Conns: 4, MinSplit: 256 << 10, Limiter: NewRateLimiter(2 << 20)}, staticSource(srv.URL, -1), State{}); err != nil {
+	limiter := NewRateLimiter(2 << 20)
+	if _, err := run(t, Options{Path: path, Conns: 4, MinSplit: 256 << 10, Limiter: limiter}, staticSource(srv.URL, -1), State{}); err != nil {
+		t.Fatal(err)
+	}
+	// 每个动态拆分段的最后一块只记账，不等待；段数并不等于连接数。
+	// 等共享限速器结清全部欠账再断言 4 MiB / 2 MiB/s，保留 4 秒上限。
+	if err := limiter.WaitN(t.Context(), 0); err != nil {
 		t.Fatal(err)
 	}
 	el := time.Since(start)
 	checkFile(t, path, ts.data)
-	// 4MB / 2MB/s = 2 秒，减去突发额度（0.25 秒）和最后 4 条连接欠的账（各 256KB，共 0.5 秒）
-	if el < 1200*time.Millisecond || el > 4*time.Second {
+	if el < 1950*time.Millisecond || el > 4*time.Second {
 		t.Fatalf("限速不准确：用时 %v", el)
 	}
 }
