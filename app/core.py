@@ -13,7 +13,7 @@ import threading
 import time
 import types
 import urllib.parse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 
@@ -2144,6 +2144,11 @@ class DownloadManager:
                 check_source(task.option, info)
                 with new_ydl(self._build_opts(task, logger)) as ydl:
                     task._expected_name = ydl.prepare_filename(info)
+                    if not first_name and not resumed:
+                        candidates = self._partial_paths(task, task._expected_name)
+                        if task.live:
+                            candidates.add(task._expected_name)
+                        task._prior_files = {p for p in candidates if os.path.exists(p)}
                     first_name = first_name or task._expected_name
                     ext = _final_ext(task)
                     expected = os.path.splitext(task._expected_name)[0] + '.' + ext if ext else task._expected_name
@@ -2182,6 +2187,8 @@ class DownloadManager:
                 if task.option.convert == 'gif':
                     self._make_gif(task)
                 self._download_extras(task, logger, pending)
+                if task._stop == 'cancel':
+                    raise y.DownloadCancelled
                 if task.burn_pending and self.renderer:
                     self._render_pending(task)
                     return
@@ -2494,6 +2501,13 @@ class DownloadManager:
             with (nullcontext(pending.folder.name) if reuse else
                   tempfile.TemporaryDirectory(dir=os.path.dirname(base), prefix='.extras-')) as folder:
                 stem = os.path.join(folder, 'media')
+                if reuse:
+                    while not pending.future.done():
+                        if task._stop == 'cancel':
+                            return
+                        wait([pending.future], timeout=0.1)
+                if task._stop == 'cancel':
+                    return
                 try:
                     if reuse:
                         pending.future.result()
@@ -2501,6 +2515,8 @@ class DownloadManager:
                         self._fetch_extras(stem, s, info, task.option, logger, human, autos, want_dm)
                 except Exception as e:  # noqa: BLE001
                     self.log('warning', f'[任务{task.id}] 字幕/弹幕下载失败：{e}')
+                    return
+                if task._stop == 'cancel':
                     return
                 xml = stem + '.danmaku.xml'
                 if want_dm and os.path.isfile(xml):
@@ -2513,11 +2529,15 @@ class DownloadManager:
                     if prefix != 'media' or lang not in human + autos or name.endswith('.part'):
                         continue
                     target = final_base + name[len('media'):]
+                    if task._stop == 'cancel':
+                        return
                     if self._publish_extra(os.path.join(folder, name), target, task.overwrite):
                         subs.append((lang, target))
                         task.extras.append(lang)
                         self.log('info', f'[任务{task.id}] 已保存字幕：{sub_name(lang, lang in autos)}')
                 subs.sort(key=lambda pair: (human + autos).index(pair[0]))
+                if task._stop == 'cancel':
+                    return
                 if subs and s.embed_subs and task.option.kind == 'video':
                     self._embed_subs(task, subs, autos)
                 if not task.subs_embedded:
@@ -2831,41 +2851,59 @@ class DownloadManager:
         base = os.path.splitext(task._expected_name)[0] if task._expected_name else ''
         return {p for x in ('jpg', 'jpeg', 'png', 'webp') for p in glob.glob(f'{glob.escape(base)}.{x}')} if base else set()
 
+    @staticmethod
+    def _partial_paths(task, name):
+        """Use exact container and selected stream names, never a title prefix or .f* glob."""
+        if not name:
+            return set()
+        base = os.path.splitext(name)[0]
+        paths = {name}
+        scratch = set()
+        ext = _final_ext(task)
+        if ext and ext.isalnum():
+            paths.add(f'{base}.{ext}')
+            scratch.add(f'{base}.temp.{ext}')
+        chosen = set(_stream_ids(task.option))
+        for fmt in task.video.info.get('formats') or []:
+            fid, ext = fmt.get('format_id'), fmt.get('ext')
+            if fid in chosen and ext and ext.isalnum() and re.fullmatch(r'[\w.-]+', fid):
+                paths.add(f'{base}.{ext}')
+                scratch.add(f'{base}.f{fid}.{ext}')
+        for path in paths | scratch:
+            scratch.update(path + suffix for suffix in ('.part', '.ytdl', '.part.vdstate', '.part.vdstate.tmp'))
+            for frag in glob.glob(glob.escape(path) + '.part-Frag*'):
+                if re.fullmatch(r'\.part-Frag\d+(?:\.part)?', frag[len(path):]):
+                    scratch.add(frag)
+        return scratch
+
     def _cleanup_partial(self, task):
-        base = os.path.splitext(task._expected_name)[0] if task._expected_name else ''
-        if not base:
-            return
-        esc = glob.escape(base)
-        left = [p for pattern in (esc + '*.part', esc + '*.part-Frag*', esc + '*.ytdl', esc + '.f*.*', esc + '.temp.*',
-                                  esc + '*.part.vdstate*') for p in glob.glob(pattern)]
+        paths = self._partial_paths(task, task._expected_name)
         if task._covers is not None:
-            left += self._cover_files(task) - task._covers
-        if task.live:
-            left.append(task._expected_name)        # 录直播时直接写成最后的文件，没有 .part
-        for p in left:
+            paths.update(self._cover_files(task) - task._covers)
+        if task.live and task._expected_name:
+            paths.add(task._expected_name)
+        self._remove_partials(task, paths)
+
+    def _remove_partials(self, task, paths):
+        protected = set(task.sidecars) | {task.filepath}
+        protected.update(getattr(task, '_prior_files', ()))
+        for other in self.tasks:
+            if other is not task and other._expected_name:
+                protected.update(self._partial_paths(other, other._expected_name))
+                protected.add(other._expected_name)
+        removed = 0
+        for p in paths - protected:
             try:
                 os.remove(p)
+                removed += 1
             except OSError:
                 pass
+        return removed
 
     def _drop_old_partials(self, task, old_name):
-        """重新解析后文件名变了：旧名字下了一半的临时文件续不上了，删掉（不然几 GB 的 .part 一直留在下载文件夹里）。
-        只删这个任务自己的临时文件：旧名字的 .part / .ytdl / .temp，和这个任务各路格式的「.f编号」文件"""
-        base = os.path.splitext(old_name)[0] if old_name else ''
-        if not base or base == os.path.splitext(task._expected_name or '')[0]:
+        if not old_name or os.path.splitext(old_name)[0] == os.path.splitext(task._expected_name or '')[0]:
             return
-        esc = glob.escape(base)
-        # 旧名字后面紧跟「.」：「标题 2.mp4.part」这类别的视频的临时文件不会被当成这个任务的
-        patterns = [esc + '.*.part', esc + '.*.part-Frag*', esc + '.*.ytdl', esc + '.temp.*', esc + '.*.part.vdstate*']
-        patterns += [esc + '.f' + glob.escape(fid) + '.*' for fid in set(_stream_ids(task.option))]
-        removed = 0
-        for pattern in patterns:
-            for p in glob.glob(pattern):
-                try:
-                    os.remove(p)
-                    removed += 1
-                except OSError:
-                    pass
+        removed = self._remove_partials(task, self._partial_paths(task, old_name))
         if removed:
             self.log('info', f'[任务{task.id}] 文件名变了，删掉了旧名字下了一半的 {removed} 个临时文件')
 

@@ -132,6 +132,42 @@ class YouTubeStagingTest(unittest.TestCase):
         self.assertFalse(self.sub.exists())
         self.assertFalse(waited.is_set())
 
+    def test_cancel_while_waiting_does_not_publish_or_delete_video(self):
+        release = threading.Event()
+        started = threading.Event()
+        def fetch(stem, *_):
+            started.set()
+            release.wait(4)
+            Path(stem + '.en.srt').write_text('discard')
+        def result(*a, **kw):
+            self.assertTrue(started.wait(2))
+            self.target.write_bytes(b'video')
+            return {'filepath': str(self.target)}
+        def on_stage(task):
+            if task.status == core.MERGING and not task._stop:
+                self.manager.cancel(task)
+        self.manager.on_update = on_stage
+        try:
+            self.simulate(result, fetch)
+            self.assertEqual(self.task.status, core.CANCELED)
+            self.assertEqual(self.target.read_bytes(), b'video')
+        finally:
+            release.set()
+            self.manager.shutdown()
+        self.assertFalse(self.sub.exists())
+        self.assertFalse(list(self.folder.glob('.extras-*')))
+
+    def test_only_exact_selected_stream_partials_removed(self):
+        self.info['formats'] = [dict(format_id='137',ext='mp4'), dict(format_id='140',ext='m4a')]
+        keep = ['clip.fr.srt','clip.mp4','clip2.mp4.part','clip.f138.mp4','clip.f137.srt',
+                'clip.f137.mp4.part-Frag9.backup','clip.sub.mp4.part','clip.f140.m4a']
+        drop = ['clip.f137.mp4','clip.mp4.part','clip.f140.m4a.part-Frag2','clip.mp4.part.vdstate.tmp']
+        for x in keep + drop:
+            (self.folder/x).write_bytes(b'x')
+        self.task._prior_files = {str(self.folder / 'clip.f140.m4a')}
+        self.manager._cleanup_partial(self.task)
+        self.assertCountEqual([x.name for x in self.folder.iterdir()],keep)
+
     def test_failure_preserves_existing_subtitle_and_video(self):
         self.sub.write_text('owned')
         def result(*a, **kw):
