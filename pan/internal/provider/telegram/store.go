@@ -18,7 +18,7 @@ import (
 
 const storeMagic = "PANDL-TELEGRAM-1:"
 
-// maxPeers 是缓存的频道数上限（解析过的公开频道 + 加入的频道 / 群组）。
+// maxPeers 是缓存的对话数上限（解析过的公开频道 + 加入的频道 / 群组 + 机器人）。
 const maxPeers = 5000
 
 // User 是登录的 Telegram 账号。
@@ -30,10 +30,10 @@ type User struct {
 	Premium  bool   `json:"premium,omitempty"`
 }
 
-// Peer 是缓存的频道 / 群组：查一次用户名后记住 ID 和 access_hash，避免反复查（Telegram 对查用户名限制得很严）。
+// Peer 是缓存的频道 / 群组 / 机器人：查一次用户名后记住 ID 和 access_hash，避免反复查（Telegram 对查用户名限制得很严）。
 type Peer struct {
-	Kind     string `json:"k"`           // channel 频道 / group 超级群 / chat 普通群
-	ID       int64  `json:"id"`          // 频道 ID（不带 -100）
+	Kind     string `json:"k"`           // channel 频道 / group 超级群 / chat 普通群 / bot 机器人 / saved 收藏夹（不缓存）
+	ID       int64  `json:"id"`          // 频道 ID（不带 -100）；机器人、收藏夹是用户 ID
 	Hash     int64  `json:"h,omitempty"` // access_hash
 	Username string `json:"u,omitempty"`
 	Title    string `json:"t,omitempty"`
@@ -45,7 +45,7 @@ type state struct {
 	APIHash string          `json:"apiHash,omitempty"`
 	Session []byte          `json:"session,omitempty"` // gotd 的会话（含 auth key）：等于登录凭证，必须加密
 	User    *User           `json:"user,omitempty"`
-	Peers   map[string]Peer `json:"peers,omitempty"` // "u:<小写用户名>" 或 "id:<频道ID>" → 频道
+	Peers   map[string]Peer `json:"peers,omitempty"` // "u:<小写用户名>"、"id:<频道ID>" 或 "user:<机器人ID>" → 对话
 }
 
 // store 保存 Telegram 的登录信息（Windows 用 DPAPI，安卓用 Keystore 管理的密钥加密）。
@@ -186,7 +186,7 @@ func (s *store) putPeers(ps ...Peer) {
 		if p.ID == 0 || (p.Hash == 0 && p.Kind != kindChat) {
 			continue
 		}
-		keys := []string{peerIDKey(p.ID)}
+		keys := []string{p.cacheKey()}
 		if p.Username != "" {
 			keys = append(keys, peerNameKey(p.Username))
 		}
@@ -200,7 +200,7 @@ func (s *store) putPeers(ps ...Peer) {
 	if len(s.st.Peers) > maxPeers*2 { // 太多了就清空重来（只是缓存）
 		s.st.Peers = map[string]Peer{}
 		for _, p := range ps {
-			s.st.Peers[peerIDKey(p.ID)] = p
+			s.st.Peers[p.cacheKey()] = p
 		}
 	}
 	if changed {
@@ -209,5 +209,13 @@ func (s *store) putPeers(ps ...Peer) {
 }
 
 func peerIDKey(id int64) string { return fmt.Sprintf("id:%d", id) }
+
+// cacheKey 是按 ID 缓存时的键。用户和频道的 ID 是两套，会有一样的数字，所以机器人单独一种键。
+func (p Peer) cacheKey() string {
+	if p.Kind == kindBot {
+		return fmt.Sprintf("user:%d", p.ID)
+	}
+	return peerIDKey(p.ID)
+}
 
 func peerNameKey(name string) string { return "u:" + strings.ToLower(name) }

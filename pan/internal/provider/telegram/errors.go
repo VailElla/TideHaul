@@ -50,6 +50,7 @@ var rpcMessages = map[string]string{
 	"CHANNEL_PUBLIC_GROUP_NA":   "这个频道暂时无法访问",
 	"CHAT_ID_INVALID":           "群组不存在或无法访问",
 	"PEER_ID_INVALID":           "频道不存在或无法访问",
+	"USER_ID_INVALID":           "机器人不存在或无法访问",
 	"INVITE_HASH_EXPIRED":       "邀请链接已失效",
 	"INVITE_HASH_INVALID":       "邀请链接无效",
 	"INVITE_HASH_EMPTY":         "邀请链接无效",

@@ -28,6 +28,10 @@ type Source struct {
 	NoRange bool
 	// MaxConns 是平台建议的最大连接数，0 表示不限制。
 	MaxConns int
+	// ReconnectSlow 为 true 表示服务器对每条连接先给高速、几秒后限速（有用户反馈夸克非会员是这样：先 4～6 MB/s，
+	// 几秒后掉到 250 KB/s，暂停一下再继续又快几秒）：发现一条连接从高速掉下来，就断开重连；重连也快不起来时换一次下载地址。
+	// 只在「先快后慢」时触发（见 slowWatch），一直慢的不会反复重连。
+	ReconnectSlow bool
 	// MaxChunk 是单次请求允许的最大字节数（例如百度网页版下载地址每次最多 4MB），0 表示不限制。
 	// 设置后每条连接会按这个大小连续发多次请求。
 	MaxChunk int64

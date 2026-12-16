@@ -2,11 +2,8 @@ package engine
 
 import (
 	"crypto/tls"
-	"fmt"
 	"net"
 	"net/http"
-	"net/url"
-	"strings"
 	"time"
 )
 
@@ -15,7 +12,7 @@ import (
 //   - 关闭 HTTP/2：HTTP/2 会把多条“连接”合并成一条 TCP 连接，而网盘 CDN 通常按连接限速，
 //     多连接下载必须用多条真正的 TCP 连接。
 //   - 关闭自动 gzip：否则会破坏 Range 和文件大小。
-//   - proxy 为空时使用系统环境变量里的代理（HTTP_PROXY / HTTPS_PROXY）。
+//   - proxy 为空时使用环境变量里的代理（HTTP_PROXY / HTTPS_PROXY）；国外网盘另外设（见 SetAbroadProxy）。
 func NewHTTPClient(proxy string) (*http.Client, error) {
 	proxyFunc, err := proxyFor(proxy)
 	if err != nil {
@@ -61,19 +58,4 @@ func NewAPIClient(proxy string) (*http.Client, error) {
 		ForceAttemptHTTP2:     true,
 	}
 	return &http.Client{Transport: tr, Timeout: 60 * time.Second}, nil
-}
-
-func proxyFor(proxy string) (func(*http.Request) (*url.URL, error), error) {
-	p := strings.TrimSpace(proxy)
-	if p == "" {
-		return http.ProxyFromEnvironment, nil
-	}
-	if !strings.Contains(p, "://") {
-		p = "http://" + p
-	}
-	u, err := url.Parse(p)
-	if err != nil {
-		return nil, fmt.Errorf("代理地址格式不对：%w", err)
-	}
-	return http.ProxyURL(u), nil
 }

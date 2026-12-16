@@ -226,17 +226,23 @@ func (l *Loginer) Check(ctx context.Context, acc account.Account) (account.Accou
 			Nickname string `json:"nickname"`
 		} `json:"data"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&r); err != nil {
-		return acc, errors.New("夸克账号信息无法识别")
-	}
-	if !r.Success || r.Data.Nickname == "" {
-		return acc, account.ErrExpired
+	_ = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&r)
+	named := r.Success && r.Data.Nickname != ""
+	merged, m, err := freshCookies(ctx, l.client, acc.Cookies)
+	if !named && err != nil {
+		// 没给昵称不等于没登录：系统繁忙、要验证的时候也是这样，而没登录时它回的是「成功」加空的 data。会员接口会明确说要不要登录
+		if errors.Is(err, account.ErrExpired) {
+			return acc, account.ErrExpired
+		}
+		return acc, fmt.Errorf("没问到夸克的登录还有没有效：%w", err)
 	}
 	acc.Provider = share.Quark
-	acc.Nickname = r.Data.Nickname
-	acc.UID = r.Data.Nickname // 夸克的账号信息里没有公开的数字 ID，用昵称区分
-	acc.IsVIP, acc.VIP = false, ""
-	if merged, m, err := freshCookies(ctx, l.client, acc.Cookies); err == nil {
+	if named {
+		acc.Nickname = r.Data.Nickname
+		acc.UID = r.Data.Nickname // 夸克的账号信息里没有公开的数字 ID，用昵称区分
+	}
+	if err == nil {
+		acc.IsVIP, acc.VIP = false, ""
 		acc.Cookies = merged // 顺便刷新 __puus
 		if m.MemberType != "" && m.MemberType != "NORMAL" {
 			acc.IsVIP = true

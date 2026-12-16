@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"pandl/internal/account"
 	"pandl/internal/config"
 	"pandl/internal/engine"
 	"pandl/internal/fsutil"
@@ -40,6 +41,8 @@ type Options struct {
 	DataDir        string          // 保存任务列表和设置的目录
 	Defaults       config.Settings // 默认设置
 	Events         EventSink
+	// OnExpired 在下载、清理临时文件时网盘说登录已失效后调用（在单独的 goroutine 里），可以为 nil。
+	OnExpired func(provider string)
 }
 
 // Manager 管理所有下载任务。所有方法都可以并发调用。
@@ -48,8 +51,11 @@ type Manager struct {
 	dataDir        string
 	defaults       config.Settings
 	events         EventSink
+	onExpired      func(provider string)
 	client         *http.Client
-	limiter        *engine.RateLimiter
+	limiter        *engine.RateLimiter // 走引擎的下载共用
+	ownLimiters    []SpeedLimiter      // 自己下载数据的平台（BT 种子）
+	ownRate        int64               // 现在分给它们的限速
 
 	mu             sync.Mutex
 	settings       config.Settings
@@ -63,7 +69,9 @@ type Manager struct {
 	started        bool
 	closed         bool
 	saveClosed     bool
-	bg             sync.WaitGroup // 后台善后协程
+	bg             sync.WaitGroup  // 后台善后协程
+	bgCtx          context.Context // 善后时问网盘用：退出时最多再等 closeGrace 就取消
+	bgCancel       context.CancelFunc
 
 	saveCh      chan struct{} // 通知后台协程“有修改要存盘”
 	saveMu      sync.Mutex    // 串行写 tasks.json；取得它前必须先取得 mu（最终关闭除外）
@@ -82,7 +90,9 @@ type job struct {
 	meter    speedMeter
 	speed    int64
 	phase    string
-	peers    int // 平台自己下载（BT）时连着的节点数，由 m.mu 保护
+	own      bool // 平台自己下载（BT），不走引擎；这两个由 m.mu 保护
+	peers    int  // 平台自己下载时连着的节点数
+	slow     slowMeter
 }
 
 // New 创建队列，并从 DataDir 读取上次保存的任务和设置。调用 Start 后才会开始下载。
@@ -98,6 +108,7 @@ func New(opts Options) (*Manager, error) {
 		dataDir:        opts.DataDir,
 		defaults:       opts.Defaults,
 		events:         opts.Events,
+		onExpired:      opts.OnExpired,
 		resolvers:      map[string]Resolver{},
 		tasks:          map[string]*Task{},
 		jobs:           map[string]*job{},
@@ -110,6 +121,7 @@ func New(opts Options) (*Manager, error) {
 	if m.events == nil {
 		m.events = nopSink{}
 	}
+	m.bgCtx, m.bgCancel = context.WithCancel(context.Background())
 
 	s := opts.Defaults
 	if err := fsutil.ReadJSON(m.settingsPath(), &s); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -125,7 +137,8 @@ func New(opts Options) (*Manager, error) {
 		client, _ = engine.NewHTTPClient("")
 	}
 	m.client = client
-	m.limiter = engine.NewRateLimiter(s.SpeedLimitKB * 1024)
+	m.ownRate = s.SpeedLimitKB * 1024
+	m.limiter = engine.NewRateLimiter(m.ownRate)
 
 	var saved struct {
 		Tasks    []*Task   `json:"tasks"`
@@ -158,6 +171,10 @@ func (m *Manager) Register(provider string, r Resolver) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.resolvers[provider] = r
+	if l, ok := r.(SpeedLimiter); ok {
+		m.ownLimiters = append(m.ownLimiters, l)
+		l.SetSpeedLimit(m.ownRate)
+	}
 }
 
 // Client 返回下载用的 HTTP 客户端（平台适配器可以共用）。
@@ -179,6 +196,9 @@ func (m *Manager) Start() {
 	m.sweepLocked()
 }
 
+// closeGrace：退出时正在清理的网盘临时文件最多再等这么久，没清完的下次启动再清。连不上网盘时不能让用户干等。
+var closeGrace = 3 * time.Second
+
 // Close 停止所有下载（下次启动会自动继续），并把状态保存到磁盘。
 func (m *Manager) Close() {
 	m.mu.Lock()
@@ -197,8 +217,11 @@ func (m *Manager) Close() {
 	}
 	m.mu.Unlock()
 
+	giveUp := time.AfterFunc(closeGrace, m.bgCancel)
 	m.wg.Wait()
 	m.bg.Wait()
+	giveUp.Stop()
+	m.bgCancel()
 	if started {
 		close(m.stopTick)
 		<-m.tickDone
@@ -365,7 +388,7 @@ func (m *Manager) resumeLocked(t *Task) bool {
 	}
 	m.stopTimerLocked(t.ID)
 	t.Status = StatusQueued
-	t.Error = ""
+	t.Error, t.NeedLogin = "", false
 	t.RetryAt = 0
 	m.saveLocked()
 	m.events.TaskUpdated(m.viewLocked(t))
@@ -463,9 +486,40 @@ func (m *Manager) UpdateSettings(s config.Settings) (config.Settings, error) {
 		return m.settings, fmt.Errorf("保存设置失败：%w", err)
 	}
 	m.settings = s
-	m.limiter.SetRate(s.SpeedLimitKB * 1024)
+	m.limitLocked()
 	m.scheduleLocked() // 同时下载数调大后立即开始更多任务
 	return s, nil
+}
+
+// limitLocked 按设置里的限速和现在各自的速度，重新分给引擎和自己下载数据的平台。每次统计速度时调用。
+func (m *Manager) limitLocked() {
+	total := m.settings.SpeedLimitKB * 1024
+	var ownTasks, engTasks int
+	var ownSpeed, engSpeed int64
+	for _, j := range m.jobs {
+		if j.own {
+			ownTasks++
+			ownSpeed += j.speed
+		} else if j.dl != nil {
+			engTasks++
+			engSpeed += j.speed
+		}
+	}
+	own, eng := splitLimit(total, ownTasks, engTasks, ownSpeed, engSpeed)
+	// 差一点点不用改（每半秒算一次）；开关限速、回到全部归一边时要改准
+	changed := func(old, now int64) bool {
+		d := old - now
+		return d != 0 && (old == 0 || now == 0 || now == total || d > total/50 || -d > total/50)
+	}
+	if changed(m.ownRate, own) {
+		m.ownRate = own
+		for _, l := range m.ownLimiters {
+			l.SetSpeedLimit(own)
+		}
+	}
+	if changed(m.limiter.Rate(), eng) {
+		m.limiter.SetRate(eng)
+	}
 }
 
 // ---------------- 内部实现 ----------------
@@ -497,7 +551,7 @@ func (m *Manager) startLocked(t *Task) {
 	j := &job{cancel: cancel, phase: "正在解析"}
 	m.jobs[t.ID] = j
 	t.Status = StatusRunning
-	t.Error = ""
+	t.Error, t.NeedLogin = "", false
 	t.RetryAt = 0
 	m.saveLocked()
 	m.events.TaskUpdated(m.viewLocked(t))
@@ -607,7 +661,7 @@ func (m *Manager) download(ctx context.Context, t *Task, j *job) error {
 		t.Size = src.Size
 	}
 	partial := t.FilePath + partialExt
-	j.phase = "正在下载"
+	j.phase = phaseDownloading
 	m.saveLocked()
 	m.events.TaskUpdated(m.viewLocked(t))
 	m.mu.Unlock()
@@ -698,6 +752,9 @@ func (m *Manager) download(ctx context.Context, t *Task, j *job) error {
 
 // fetch 让平台自己下载（engine.Source.Fetch，BT 种子用）：进度由平台汇报，速度按已下好的字节数的增长算。
 func (m *Manager) fetch(ctx context.Context, t *Task, j *job, src *engine.Source, partial string) error {
+	m.mu.Lock()
+	j.own = true
+	m.mu.Unlock()
 	var last int64
 	report := func(p engine.FetchProgress) {
 		m.mu.Lock()
@@ -755,10 +812,15 @@ func (m *Manager) retryCleanupsLocked() {
 				failed = append(failed, c) // 平台还没注册：留着下次
 				continue
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			ctx, cancel := context.WithTimeout(m.bgCtx, time.Minute)
 			err := f.Finish(ctx, c.Source)
 			cancel()
+			if err != nil && m.bgCtx.Err() != nil { // 软件要退出了，没做完：不算一次失败，下次启动再来
+				failed = append(failed, c)
+				continue
+			}
 			if err != nil {
+				m.noteExpired(c.Provider, err)
 				c.Tries++
 				c.LastErr = err.Error()
 				if c.Tries < 50 {
@@ -792,12 +854,20 @@ func (m *Manager) sweepLocked() {
 		m.bg.Add(1)
 		go func() {
 			defer m.bg.Done()
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			ctx, cancel := context.WithTimeout(m.bgCtx, 2*time.Minute)
 			defer cancel()
-			if err := s.Sweep(ctx, list); err != nil {
+			if err := s.Sweep(ctx, list); err != nil && m.bgCtx.Err() == nil {
 				log.Printf("清理残留临时文件失败（%s）：%v", name, err)
+				m.noteExpired(name, err)
 			}
 		}()
+	}
+}
+
+// noteExpired 在网盘说登录已失效时告诉外壳。放在单独的 goroutine 里：外壳可能要再问一次网盘。
+func (m *Manager) noteExpired(provider string, err error) {
+	if m.onExpired != nil && errors.Is(err, account.ErrExpired) {
+		go m.onExpired(provider)
 	}
 }
 
@@ -846,7 +916,7 @@ func (m *Manager) finishJob(ctx context.Context, t *Task, j *job, err error) {
 	case err == nil:
 		t.Status = StatusCompleted
 		t.FinishedAt = time.Now().UnixMilli()
-		t.Error = ""
+		t.Error, t.NeedLogin = "", false
 		t.AutoRetries = 0
 		t.Downloaded = t.Size
 		t.State = engine.State{Size: t.Size, Started: true}
@@ -856,7 +926,12 @@ func (m *Manager) finishJob(ctx context.Context, t *Task, j *job, err error) {
 		t.Status = StatusQueued // 下次启动继续
 	default:
 		t.Status = StatusFailed
-		t.Error = err.Error()
+		shown := engine.Friendly(err)
+		if shown != err {
+			log.Printf("下载出错（%s）：%v", t.Provider, err) // 界面上显示的是看得懂的话，原文记在日志里
+		}
+		t.Error, t.NeedLogin = shown.Error(), account.NeedsLogin(err)
+		m.noteExpired(t.Provider, err)
 		if !engine.IsPermanent(err) && t.AutoRetries < m.settings.MaxAutoRetries && !m.closed {
 			t.AutoRetries++
 			delay := retryDelay(t.AutoRetries)
@@ -956,6 +1031,7 @@ func (m *Manager) viewLocked(t *Task) TaskView {
 		Downloaded: t.Downloaded,
 		Status:     t.Status,
 		Error:      t.Error,
+		NeedLogin:  t.NeedLogin,
 		ETA:        -1,
 		CreatedAt:  t.CreatedAt,
 		FinishedAt: t.FinishedAt,
@@ -964,7 +1040,7 @@ func (m *Manager) viewLocked(t *Task) TaskView {
 		Files:      t.Files,
 	}
 	if j := m.jobs[t.ID]; j != nil {
-		v.Phase = j.phase
+		v.Phase = m.phaseLocked(t, j)
 		v.Speed = j.speed
 		if j.dl != nil {
 			v.Downloaded = j.dl.Downloaded()
@@ -977,6 +1053,21 @@ func (m *Manager) viewLocked(t *Task) TaskView {
 		}
 	}
 	return v
+}
+
+const phaseDownloading = "正在下载"
+
+// abroad 是国内不开代理就很慢、甚至连不上的网盘。
+var abroad = map[string]string{"mega": "Mega", "pikpak": "PikPak"}
+
+// phaseLocked 返回给界面看的阶段。国外的网盘在国内直连，常常连得上、但每秒只有几 KB，
+// 光写「正在下载」用户会以为软件坏了，所以慢成这样时说明原因。
+func (m *Manager) phaseLocked(t *Task, j *job) string {
+	site := abroad[t.Provider]
+	if site == "" || !j.slow.slow || j.phase != phaseDownloading || (m.settings.SpeedLimitKB > 0 && m.settings.SpeedLimitKB < 100) {
+		return j.phase
+	}
+	return phaseDownloading + "，但很慢：国内下 " + site + " 要开代理（VPN），开了的话换个节点"
 }
 
 func (m *Manager) tickLoop() {
@@ -1018,7 +1109,8 @@ func (m *Manager) tick(checkpoint bool) {
 		}
 		t := m.tasks[id]
 		j.speed = j.meter.sample(j.received.Load(), now)
-		item := ProgressItem{ID: id, Phase: j.phase, Speed: j.speed, ETA: -1}
+		j.slow.sample(j.received.Load(), now, j.phase == phaseDownloading)
+		item := ProgressItem{ID: id, Phase: m.phaseLocked(t, j), Speed: j.speed, ETA: -1}
 		if j.dl != nil {
 			t.Downloaded = j.dl.Downloaded()
 			if s := j.dl.Size(); s >= 0 {
@@ -1038,6 +1130,7 @@ func (m *Manager) tick(checkpoint bool) {
 		p.Items = append(p.Items, item)
 		p.TotalSpeed += j.speed
 	}
+	m.limitLocked()
 	p.Running = len(m.jobs)
 	// 在锁里发出，保证不会排在“任务已完成”之类的事件后面
 	if len(p.Items) > 0 || m.lastRunning > 0 {

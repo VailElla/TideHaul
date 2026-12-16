@@ -97,9 +97,10 @@ func (b *captchaBroker) list() []CaptchaView {
 	return list
 }
 
-func (b *captchaBroker) answer(id, code string, cancel bool) error {
+// answer 交回用户的回答；stop 不为空表示不填了（取消、换一张）。
+func (b *captchaBroker) answer(id, code string, stop error) error {
 	code = strings.TrimSpace(code)
-	if !cancel && (code == "" || utf8.RuneCountInString(code) > 32) {
+	if stop == nil && (code == "" || utf8.RuneCountInString(code) > 32) {
 		return errors.New("请输入 1–32 个字符的验证码")
 	}
 	b.mu.Lock()
@@ -108,11 +109,7 @@ func (b *captchaBroker) answer(id, code string, cancel bool) error {
 	if p == nil || p.ctx.Err() != nil {
 		return errors.New("验证码已失效，请等待新图片或重试")
 	}
-	a := captchaAnswer{code: code}
-	if cancel {
-		a.err = engine.Permanent(errors.New("已取消验证码，请重新解析或重试任务"))
-	}
-	p.answer <- a
+	p.answer <- captchaAnswer{code: code, err: stop}
 	delete(b.pending, id) // 单次提交；下一次平台挑战使用新 ID。
 	return nil
 }
@@ -134,6 +131,11 @@ func (c *Core) captchaContext(ctx context.Context) context.Context {
 	return ctx
 }
 
+var errCaptchaCanceled = engine.Permanent(errors.New("已取消验证码，请重新解析或重试任务"))
+
 func (c *Core) PendingCaptchas() []CaptchaView      { return c.captchas.list() }
-func (c *Core) SubmitCaptcha(id, code string) error { return c.captchas.answer(id, code, false) }
-func (c *Core) CancelCaptcha(id string) error       { return c.captchas.answer(id, "", true) }
+func (c *Core) SubmitCaptcha(id, code string) error { return c.captchas.answer(id, code, nil) }
+func (c *Core) CancelCaptcha(id string) error       { return c.captchas.answer(id, "", errCaptchaCanceled) }
+func (c *Core) RefreshCaptcha(id string) error {
+	return c.captchas.answer(id, "", engine.ErrCaptchaRefresh)
+}

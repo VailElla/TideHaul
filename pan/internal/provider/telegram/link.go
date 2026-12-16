@@ -15,7 +15,9 @@ import (
 //	https://t.me/<用户名>/<消息号>        公开频道里的一条消息（t.me/s/… 、?single 等写法也认）
 //	https://t.me/c/<频道ID>/<消息号>      私有频道里的一条消息（「复制消息链接」得到的，要已经加入）
 //	https://t.me/+<邀请码>、t.me/joinchat/<邀请码>   邀请链接
+//	https://t.me/<机器人用户名>           和机器人的私聊（?start=… 是机器人的取件链接）
 //	tg://resolve?domain=…&post=…、tg://privatepost?channel=…&post=…、tg://join?invite=…
+//	tg://saved                            自己的收藏夹（Saved Messages）。这是本软件自己定的写法，Telegram 没有收藏夹的链接
 //
 // telegram.me、telegram.dog 和 t.me 一样。
 type Link struct {
@@ -24,11 +26,18 @@ type Link struct {
 	Channel  int64  `json:"channel,omitempty"`  // t.me/c/ 链接里的频道 ID（不带 -100 前缀）
 	Invite   string `json:"invite,omitempty"`   // 邀请码
 	Post     int    `json:"post,omitempty"`     // 消息号，0 表示整个频道
+	Start    string `json:"start,omitempty"`    // 机器人取件链接里的参数（t.me/xxx_bot?start=…）
+	Saved    bool   `json:"saved,omitempty"`    // 收藏夹
 }
+
+// SavedURL 是收藏夹的链接（解析记录里存的、界面打开时用的）。
+const SavedURL = "tg://saved"
 
 // Key 是同一个频道的标识（解析页里同一个频道只显示一张卡片）。
 func (l Link) Key() string {
 	switch {
+	case l.Saved:
+		return "saved"
 	case l.Username != "":
 		return "u:" + strings.ToLower(l.Username)
 	case l.Channel != 0:
@@ -41,10 +50,11 @@ func (l Link) Key() string {
 var (
 	// 文字里的 Telegram 链接（不带 https:// 的 t.me/xxx 也认）。链接本身只有 ASCII 字符：
 	// 紧跟在后面的中文、全角括号（如「t.me/xxx（51万订阅）」）不算链接的一部分
-	linkRe = regexp.MustCompile(`(?i)(?:https?://)?(?:www\.)?(?:t|telegram)\.(?:me|dog)/[A-Za-z0-9_+\-/?=&%.~#]+|tg://[a-z]+\?[A-Za-z0-9_\-=&%.]+`)
+	linkRe = regexp.MustCompile(`(?i)(?:https?://)?(?:www\.)?(?:t|telegram)\.(?:me|dog)/[A-Za-z0-9_+\-/?=&%.~#]+|tg://[a-z]+\?[A-Za-z0-9_\-=&%.]+|tg://saved\b`)
 	// 用户名：5~32 位字母数字下划线，字母开头（老的短用户名和 fragment 用户名最少 4 位）
 	usernameRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]{2,31}$`)
 	inviteRe   = regexp.MustCompile(`^[A-Za-z0-9_-]{8,}$`)
+	startRe    = regexp.MustCompile(`^[A-Za-z0-9_=-]{1,64}$`)
 )
 
 // t.me 下面不是频道的路径（贴纸、分享、代理、登录……）
@@ -146,6 +156,9 @@ func ParseLink(raw string) (Link, bool) {
 			l.Post = p
 		}
 	}
+	if s := u.Query().Get("start"); startRe.MatchString(s) {
+		l.Start = s
+	}
 	l.URL = canonical(l)
 	return l, true
 }
@@ -167,8 +180,13 @@ func parseTg(s string) (Link, bool) {
 			return Link{}, false
 		}
 		l := Link{Username: d, Post: post}
+		if s := q.Get("start"); startRe.MatchString(s) {
+			l.Start = s
+		}
 		l.URL = canonical(l)
 		return l, true
+	case "saved":
+		return Link{Saved: true, URL: SavedURL}, true
 	case "privatepost":
 		id, err := strconv.ParseInt(q.Get("channel"), 10, 64)
 		if err != nil || id <= 0 {
@@ -195,6 +213,8 @@ func inviteLink(hash string) (Link, bool) {
 
 func canonical(l Link) string {
 	switch {
+	case l.Saved:
+		return SavedURL
 	case l.Invite != "":
 		return "https://t.me/+" + l.Invite
 	case l.Channel != 0:
@@ -207,6 +227,9 @@ func canonical(l Link) string {
 		u := "https://t.me/" + l.Username
 		if l.Post > 0 {
 			u += "/" + strconv.Itoa(l.Post)
+		}
+		if l.Start != "" {
+			u += "?start=" + l.Start
 		}
 		return u
 	}
