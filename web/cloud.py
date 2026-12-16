@@ -21,11 +21,15 @@ class Cloud:
         self.remote = {}
         self.drive = gdrive.Drive(lambda: self.settings.proxy)
         self.drive.identity = lambda path: files.fingerprint(files.inspect_file(downloads.folder, path))
+        self.drive.open_file = lambda path, mark: files.open_file(downloads.folder, path, mark)
         self.uploader = gdrive.Uploader(self.drive)
         self.index = os.path.join(gdrive.DIR, 'completed.bin')
         self.records = secure_store.read_json(self.index, {})
         self.flags = os.path.join(gdrive.DIR, 'batches.bin')
         self.batches = set(secure_store.read_json(self.flags, []))
+        self.generation = os.path.join(gdrive.DIR, 'generation.bin')
+        self.owner = secure_store.read_json(self.generation, None) or secrets.token_urlsafe()
+        secure_store.write_json(self.generation, self.owner)
 
     def status(self):
         return {'configured': gdrive.available(), 'connected': self.drive.auth.logged_in,
@@ -112,6 +116,8 @@ class Cloud:
                     error = gdrive.import_client_data(json.loads(text(body, 'client', 65536)))
                     if error:
                         raise ValueError(error)
+                self.owner = secrets.token_urlsafe()
+                secure_store.write_json(self.generation, self.owner)
                 self.drive.auth.logout()
                 self.drive.auth = gdrive.Auth(self.drive.session)
                 # Never reuse another account's upload sessions, folder IDs or deduplication cache.
@@ -135,7 +141,7 @@ class Cloud:
         raise ValueError('未知的云盘操作')
 
     def wanted(self):
-        return self.drive.auth.logged_in and self.settings.cloud_upload
+        return self.owner if self.drive.auth.logged_in and self.settings.cloud_upload else None
 
     def track(self, added):
         if not self.wanted():
@@ -159,20 +165,19 @@ class Cloud:
         for path, mark, folder in record['files']:
             if self.drive.identity(path) != mark:
                 raise ValueError('成品已变化，请重新下载')
-            if self.uploader.add(path, folder, record['title'], key, self.settings.cloud_keep_local):
+            if self.uploader.add(path, folder, record['title'], key, self.settings.cloud_keep_local, identity=mark):
                 added += 1
         return added
 
     def completed(self, key, filename, title, platform, automatic=False, outputs=()):
         """Record only engine completion events, never client-supplied paths."""
-        if not filename:
+        if not filename and not outputs:
             return
-        path = Path(filename)
+        path = Path(filename) if filename else self.downloads.folder
         pan = key.startswith('pan:')
-        if path.is_dir() and not path.is_symlink():
-            candidates = path.rglob('*') if pan else path.iterdir()
-        else:
-            candidates = [path, *map(Path, filter(None, outputs))]
+        # Output paths come from the completed task's manifest only. A folder
+        # can contain unrelated, older files and files selected by another job.
+        candidates = dict.fromkeys([path, *map(Path, filter(None, outputs))])
         items = []
         now = time.time()
         for candidate in candidates:
@@ -183,6 +188,8 @@ class Cloud:
             relative = candidate.parent.relative_to(self.downloads.folder)
             folder = (gdrive.pan_folder(platform, now, '/'.join(relative.parts[1:])) if pan
                       else gdrive.video_folder(platform, now))
+            if not pan and path.is_dir():
+                folder.append(path.name)
             items.append((str(candidate), mark, folder))
         if not items:
             return
@@ -192,6 +199,6 @@ class Cloud:
             if key in self.batches:
                 self.batches.remove(key)
                 secure_store.write_json(self.flags, sorted(self.batches))
-                automatic = True
-            if automatic and self.drive.auth.logged_in:
+                automatic = self.owner
+            if automatic == self.owner and self.drive.auth.logged_in:
                 self.upload(key)

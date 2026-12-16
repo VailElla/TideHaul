@@ -95,6 +95,17 @@ func FindLinks(text string) []Link {
 	return out
 }
 
+// WithoutLinks keeps the rest of a mixed paste for the other parsers. Do not
+// remove unrecognized links such as Telegram posts served over a web page.
+func WithoutLinks(text string) string {
+	return linkRe.ReplaceAllStringFunc(text, func(raw string) string {
+		if _, ok := ParseLink(raw); ok {
+			return " "
+		}
+		return raw
+	})
+}
+
 // ParseLink 解析一个 Telegram 链接。
 func ParseLink(raw string) (Link, bool) {
 	s := strings.TrimSpace(raw)
