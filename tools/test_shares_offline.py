@@ -148,6 +148,7 @@ class ShareTest(unittest.TestCase):
         d.pan.call.side_effect = call
         self.start_http()
         # Download history edits affect display only; media still uses the original path and identity.
+        task_id = task["id"]
         collection = d.history.create_section('Series', kind='pan')
         d.library({'action':'rename', 'id':'pan:'+task_id, 'title':'Renamed'})
         d.library({'action':'move', 'id':'pan:'+task_id, 'section':collection})
