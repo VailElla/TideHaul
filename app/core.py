@@ -1914,6 +1914,7 @@ def fetch_file(ydl, urls, headers, dest, on_bytes=None, should_stop=None, chunk=
 
 class DownloadManager:
     renderer = None
+
     def __init__(self, get_settings, on_update, log):
         self.get_settings = get_settings
         self.on_update = on_update      # 回调(task)，在下载线程中调用
@@ -2634,7 +2635,7 @@ class DownloadManager:
 
     def _render_pending(self, task):
         """Retry just the render, never use a pre-existing video or ASS found by filename."""
-        task.status, task.note, task.stage = MERGING, '', '准备弹幕版'
+        task.status, task.stage = MERGING, '准备弹幕版'
         task.filepath = task.burn_pending['video']
         settings = self.get_settings()
         ass = task.burn_pending['ass']
@@ -2710,8 +2711,12 @@ class DownloadManager:
                              f'{os.path.basename(out)}')
             keep = s.keep_original if task.keep_original is None else task.keep_original
             if not keep and not task.option.pinned_codec:
-                os.remove(task.filepath)
-                task.filepath = out
+                try:
+                    os.remove(task.filepath)
+                except OSError:
+                    task.note += ' · 原片仍在使用，已保留'
+                else:
+                    task.filepath = out
         except InterruptedError:
             if self.renderer:
                 raise
