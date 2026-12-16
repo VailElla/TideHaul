@@ -48,8 +48,10 @@ class Features(Updates):
             info, s.codec_preference, hdr=s.show_hdr, native=True)
         video.options = auto + native
         codecs = {f.get('format_id'): details.codec_name(f.get('vcodec')) for f in info.get('formats') or [info]}
+        rates = {f.get('format_id'): f.get('fps') for f in info.get('formats') or [info]}
         human, translated = self.core.pick_subtitles(info, s.sub_langs)
         return {'options': [{'label': o.label, 'size': o.size, 'kind': o.kind, 'res': o.res, 'convert': o.convert, 'tag': o.tag,
+                             'fps': rates.get(o.streams[0][0]) if o.streams else info.get('fps'),
                              'codec': codecs.get(o.streams[0][0], '') if o.streams and o.kind == 'video' else '',
                              'pinned': o.pinned_codec, 'format': o.format} for o in video.options],
                 'subtitles': [self.core.sub_name(k, k in translated) for k in human + translated]}

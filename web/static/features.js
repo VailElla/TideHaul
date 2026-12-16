@@ -99,7 +99,8 @@ function videoControls(variant, video, job, index) {
   const fps = choose(choices.danmaku_fps, settings.danmaku_fps, '弹幕版帧率');
   const keep = input('保留原片', settings.keep_original, 'checkbox');
   const preserve = labeled('保留原片',keep);
-  if (video.danmaku) controls.append(mode, area, fps, preserve);
+  const burn = video.danmaku ? burnControls(video, select, fps) : null;
+  if (burn) controls.append(mode, area, fps, preserve, burn.box);
   const clip = disclosure('只下载一段');
   clip.append(element('p','支持秒数、时:分:秒、1分30秒。片段不附字幕，弹幕从片段起点对齐。','metadata'));
   const start = input('开始 0:00');
@@ -111,6 +112,7 @@ function videoControls(variant, video, job, index) {
     mode.hidden = chosen.kind !== 'video';
     area.hidden = mode.hidden || mode.value === 'off';
     fps.hidden = mode.hidden || mode.value !== 'burn';
+    burn?.show(!fps.hidden);
     preserve.hidden = fps.hidden || Boolean(chosen.pinned);
     clip.hidden = ['gif','gallery'].includes(chosen.kind) || chosen.convert === 'gif';
     precise.disabled = Boolean(chosen.pinned);
@@ -158,7 +160,7 @@ function videoControls(variant, video, job, index) {
     const o = options[Number(select.value)];
     const body = {job: job.id, video: index, quality: Number(select.value), format: o.format, pinned: o.pinned,
       overwrite: overwrite.checked, danmakuArea: video.danmaku && !area.hidden ? Number(area.value) : 0,
-      burn: mode.value === 'burn', fps:Number(fps.value), keep:keep.checked};
+      burn: mode.value === 'burn', ...burn?.values(), fps:Number(fps.value), keep:keep.checked};
     if (!clip.hidden && (start.value || end.value)) {
       body.section = [parseTimestamp(start.value || '0'), parseTimestamp(end.value || String(video.duration))];
       body.precise = precise.checked;

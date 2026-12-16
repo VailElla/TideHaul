@@ -201,6 +201,10 @@ footer {
 .file-preview img, .file-preview video, .file-preview audio { display: block; width: 100%; max-height: 70dvh; object-fit: contain; }
 .file-preview pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 
+#node-panel { width: min(620px, 94vw); overflow-wrap: anywhere; }
+#node-pair input { display: block; width: 100%; margin: 10px 0; }
+.burn-devices { flex-basis: 100%; min-width: 0; }
+.burn-devices select { max-width: 100%; }
 #avatar, .avatar-editor { border-radius: 50%; }
 .avatar-editor { display: block; max-width: 100%; height: auto; cursor: grab; touch-action: none; }
 .avatar-editor:active { cursor: grabbing; }
