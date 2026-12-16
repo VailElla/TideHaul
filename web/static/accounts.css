@@ -1,0 +1,35 @@
+.form-actions { flex-wrap: wrap; }
+#accounts-open { margin-right: auto; }
+.account-dialog {
+  width: min(48rem, 96vw); max-height: 90dvh; padding: 0; color: var(--ink); background: #fff;
+  border: 1px solid var(--line); border-radius: 16px; overflow: auto; overscroll-behavior: contain;
+}
+.account-dialog::backdrop { background: #10192775; }
+.account-dialog header, .account-dialog .account-row {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+}
+.account-dialog header {
+  position: sticky; top: 0; z-index: 1; border-bottom: 1px solid var(--line); background: inherit;
+  padding: 12px 16px;
+}
+.account-dialog header h2 { flex: 1; font-size: 1.1rem; }
+.account-dialog .account-content { padding: 16px; overflow-wrap: anywhere; }
+.account-dialog section { padding: 12px 0; border-bottom: 1px solid var(--line); }
+.account-dialog h3 { font-size: 1rem; margin: 0; }
+.account-dialog .account-row + *, .account-dialog p + .account-row, .account-dialog section > * + * { margin-top: 8px; }
+.account-dialog .account-row > div { flex: 1 1 12rem; min-width: 0; }
+.account-dialog button, .account-dialog a, .account-dialog label { max-width: 100%; white-space: normal; }
+.account-dialog input:not([type=checkbox]), .account-dialog select {
+  min-width: 0; max-width: 100%; border: 1px solid var(--line); background: inherit; color: inherit;
+  border-radius: 8px; padding: 9px; flex: 1 1 10rem;
+}
+.account-dialog .account-message { padding: 10px 16px; background: var(--accent-bg); position: sticky; bottom: 0; }
+.account-dialog .account-message:empty { display: none; }
+.account-dialog .account-message.error { color: var(--error); background: #fff1ef; }
+.account-dialog .account-image { display: block; max-width: 100%; margin: 10px auto; image-rendering: pixelated; }
+.account-dialog .account-choice { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 6px; }
+.account-dialog .account-choice:has(:checked) { background: var(--accent-bg); }
+.account-dialog .account-choice img { max-width: 72px; max-height: 64px; }
+.account-dialog .account-list { max-height: 41dvh; overflow: auto; }
+.account-dialog .hint { margin-top: 4px; font-size: .92rem; }
+.account-dialog .account-nav { margin-bottom: 10px; }
