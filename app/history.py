@@ -19,7 +19,7 @@ from . import details
 from .config import DATA
 
 DB_PATH = os.path.join(DATA, 'history.db')
-SCHEMA = 10
+SCHEMA = 11
 VIDEO, PAN = 'video', 'pan'
 
 # 内置分区：(平台键, 名称, 图标, 类别)；记录里的平台名 → 平台键
@@ -80,6 +80,9 @@ class History:
             artifact TEXT NOT NULL, size INTEGER NOT NULL, UNIQUE(owner, filepath))''')
         self.conn.execute('''CREATE TABLE IF NOT EXISTS pan_artifacts (
             task_id TEXT PRIMARY KEY, filepath TEXT NOT NULL, artifact TEXT NOT NULL)''')
+        self.conn.execute('''CREATE TABLE IF NOT EXISTS pan_downloads (
+            task_id TEXT PRIMARY KEY, name TEXT NOT NULL, provider TEXT NOT NULL, size INTEGER NOT NULL,
+            finished INTEGER NOT NULL, verified TEXT, files INTEGER, hidden INTEGER DEFAULT 0)''')
         self.conn.execute('''CREATE TABLE IF NOT EXISTS sections (
             id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, icon TEXT, platform TEXT,
             builtin INTEGER DEFAULT 0, sort INTEGER DEFAULT 0, ts REAL)''')
@@ -197,20 +200,51 @@ class History:
             return self.conn.execute("SELECT filepath, artifact FROM outputs WHERE id=? AND owner NOT LIKE 'pan:%'",
                                      (file_id,)).fetchone()
 
-    def record_pan_members(self, task_id, root, members):
-        # A replayed event must never authorize replacements, even for an initially missing member.
+    def _save_pan_details(self, item):
+        # Persist display metadata independently of the engine's removable queue.
+        # A legacy artifact with no provider/name remains available in the queue.
+        if item.get('provider') and item.get('name'):
+            self.conn.execute('INSERT OR IGNORE INTO pan_downloads '
+                              '(task_id, name, provider, size, finished, verified, files) VALUES (?,?,?,?,?,?,?)',
+                              (item['id'], item['name'], item['provider'], item['size'], item['finishedAt'],
+                               item.get('verified'), item.get('files')))
+
+    def record_pan_artifact(self, item, mark, members=()):
+        # Commit metadata and all members together. Replayed events must never
+        # authorize replacement files, even for an initially missing member.
         with self._lock, self.conn:
-            cursor = self.conn.execute('INSERT OR IGNORE INTO pan_artifacts VALUES (?,?,?)', (task_id, root, 'manifest'))
+            cursor = self.conn.execute('INSERT OR IGNORE INTO pan_artifacts VALUES (?,?,?)',
+                                       (item['id'], item['filePath'], mark))
             if not cursor.rowcount:
                 return False
+            self._save_pan_details(item)
             self.conn.executemany('INSERT OR IGNORE INTO outputs(owner, filepath, artifact, size) VALUES (?,?,?,?)',
-                                  [('pan:' + task_id, *member) for member in members])
+                                  [('pan:' + item['id'], *member) for member in members])
             return True
 
-    def record_pan_artifact(self, task_id, filepath, mark):
+    def pan_downloads(self, task_id=None):
+        query = ('SELECT a.task_id, a.filepath, d.name, d.provider, d.size, d.finished, d.verified, d.files, d.hidden '
+                 'FROM pan_artifacts a JOIN pan_downloads d USING(task_id)')
+        params = ()
+        if task_id is not None:
+            query += ' WHERE a.task_id=? AND d.hidden=0'
+            params = (task_id,)
         with self._lock:
-            self.conn.execute('INSERT OR IGNORE INTO pan_artifacts VALUES (?,?,?)', (task_id, filepath, mark))
-            self.conn.commit()
+            rows = self.conn.execute(query, params).fetchall()
+        keys = ('id', 'filePath', 'name', 'provider', 'size', 'finishedAt', 'verified', 'files', 'hidden')
+        return {row[0]: dict(zip(keys, row), status='completed') for row in rows}
+
+    def retain_pan_details(self, item):
+        # Upgrade an already registered pre-v11 task: never create a new
+        # identity or discover files from a queue snapshot.
+        with self._lock, self.conn:
+            if self.conn.execute('SELECT 1 FROM pan_artifacts WHERE task_id=? AND filepath=?',
+                                 (item['id'], item['filePath'])).fetchone():
+                self._save_pan_details(item)
+
+    def delete_pan(self, task_id):
+        with self._lock, self.conn:
+            self.conn.execute('UPDATE pan_downloads SET hidden=1 WHERE task_id=?', (task_id,))
 
     def pan_artifact(self, task_id, filepath):
         with self._lock:
@@ -322,6 +356,7 @@ class History:
         with self._lock:
             self.conn.execute("DELETE FROM outputs WHERE owner LIKE 'video:%'")
             self.conn.execute('DELETE FROM downloads')
+            self.conn.execute('UPDATE pan_downloads SET hidden=1')
             self.conn.commit()
 
     # ------------------------------------------------------------ 分区

@@ -6,6 +6,7 @@ import io
 import itertools
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -40,7 +41,9 @@ class ShareTest(unittest.TestCase):
         d.folder = self.root / 'downloads'
         d.folder.mkdir()
         d.settings = config.Settings(subfolder='none')
-        d.history = History(self.root / 'history.db')
+        self.db = self.root / 'state' / 'core' / 'history.db'
+        self.db.parent.mkdir(parents=True)
+        d.history = History(self.db)
         self.addCleanup(lambda: d.history.conn.close())
         d.manager = SimpleNamespace(tasks=[])
         d.pan_version, d.pan_error, d.ffmpeg = 'test', '', False
@@ -90,7 +93,7 @@ class ShareTest(unittest.TestCase):
         self.complete()
         self.assertEqual(self.d.accounts.cloud.completed.call_args.kwargs['outputs'], [str(self.rootfile), str(self.media)])
         self.d.history.conn.close()
-        self.d.history = History(self.root / 'history.db')
+        self.d.history = History(self.db)
         self.start_http()
         result = json.loads(self.get('/api/overview')[0])
         outputs = result['tasks'][0]['outputs']
@@ -120,7 +123,76 @@ class ShareTest(unittest.TestCase):
         self.get(preview, 404)
         self.assertEqual(len(self.d.overview()['tasks'][0]['outputs']), 1)
         self.d.pan.call.return_value = []
+        self.assertEqual(self.get(text)[0], b'root')
+        self.d.library({'action': 'delete', 'id': 'pan:ABC'})
         self.get(text, 404)
+
+    def test_remove_queue_then_restart_service_without_engine(self):
+        from tools.test_web_offline import wait_for_web
+        d = self.d
+        single = d.folder / 'plain.txt'
+        single.write_bytes(b'plain')
+        task = dict(self.task, id='one', provider='quark', filePath=str(single), name=single.name, files=0,
+                    size=5, downloaded=5, verified='MD5')
+        self.complete()
+        d.pan_completed(task)
+        tasks = [self.task, task]
+
+        def call(method, **params):
+            if method == 'listTasks':
+                return tasks
+            self.assertEqual(method, 'removeMany')
+            self.assertFalse(params['deleteFile'])
+            tasks[:] = [t for t in tasks if t['id'] not in params['ids']]
+
+        d.pan.call.side_effect = call
+        self.start_http()
+        expected = json.loads(self.get('/api/overview')[0])['history']
+        for item in expected:
+            conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+            try:
+                conn.request('POST', '/api/task-action', json.dumps({'task': item['id'], 'action': 'remove'}),
+                             {'Origin': f'http://127.0.0.1:{self.port}', 'Content-Type': 'application/json',
+                              'X-TideHaul': '1'})
+                self.assertEqual(conn.getresponse().status, 200)
+            finally:
+                conn.close()
+        self.assertFalse(tasks)
+
+        def check():
+            result = json.loads(self.get('/api/overview')[0])
+            self.assertEqual(result['tasks'], [])
+            self.assertCountEqual(result['history'], expected)
+            rows = {r['id']: r for r in result['history']}
+            paths = [rows['pan:one']['download'], *[o['download'] for o in rows['pan:ABC']['outputs']]]
+            digests = [hashlib.sha256(self.get(path)[0]).hexdigest() for path in paths]
+            self.assertEqual(digests, [hashlib.sha256(p.read_bytes()).hexdigest()
+                                       for p in (single, self.media, self.rootfile)])
+
+        check()
+        d.history.conn.close()
+        log = self.root / 'server.log'
+        with log.open('wb') as out:
+            child = subprocess.Popen([sys.executable, '-m', 'web.server', '--data-dir', str(self.root / 'state'),
+                                      '--download-dir', str(d.folder), '--pan-engine', str(self.root / 'missing'),
+                                      '--port', '0', '--exit-on-stdin-eof'], stdin=subprocess.PIPE, stdout=out,
+                                     stderr=subprocess.STDOUT, cwd=ROOT)
+        try:
+            self.port = wait_for_web(child, log)
+            check()
+        finally:
+            child.stdin.close()
+            try:
+                self.assertEqual(child.wait(timeout=15), 0)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+                raise
+        d.history = History(self.db)
+        d.library({'action':'clear'})
+        self.assertEqual(d.overview()['history'], [])
+        self.assertTrue(single.exists())
+        self.assertTrue(self.media.exists())
 
     def test_no_directory_scans_or_active_preview(self):
         outside = self.d.folder / 'outside'

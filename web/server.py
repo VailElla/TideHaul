@@ -194,6 +194,7 @@ class Downloads(Features, Shares):
                 if task.status in (self.core.DONE, self.core.EXISTS) and row_id in links:
                     view['download'] = links[row_id]
                 tasks.append(view)
+        saved = self.history.pan_downloads()
         if self.pan_version:
             try:
                 pan_tasks = self.pan.call('listTasks', timeout=2) or []
@@ -203,19 +204,21 @@ class Downloads(Features, Shares):
                     if item['id'] in batches:
                         view['batch'] = batches[item['id']]
                     tasks.append(view)
+                    stored = saved.pop(item['id'], None)
                     if item['status'] == 'completed':
-                        row = {'id': view['id'], 'title': item['name'], 'platform': item['provider'],
-                               'quality': '网盘 / 种子', 'size': item['size'], 'ts': item['finishedAt'] / 1000}
-                        if self.pan_identity(item):
-                            view['download'] = row['download'] = f"/api/files/pan/{item['id']}"
-                        elif item['provider'] == 'torrent':
-                            view['outputs'] = row['outputs'] = self.pan_outputs(item)
-                        row.update(filepath=item['filePath'], verified=item.get('verified'), files=item.get('files'))
-                        history.append(row)
+                        row = self.pan_history_row(item)
+                        if not stored and (row.get('download') or row.get('outputs')):
+                            self.history.retain_pan_details(item)
+                        if not stored or not stored['hidden']:
+                            history.append(row)
+                        for key in ('download', 'outputs'):
+                            if key in row:
+                                view[key] = row[key]
             except PanError as exc:
                 self.pan_error = str(exc)
             else:
                 self.pan_error = ''
+        history.extend(self.pan_history_row(item) for item in saved.values() if not item['hidden'])
         for item in [*tasks, *history]:
             if item.get('download'):
                 item['preview'] = files.preview_type(item['filepath'])
@@ -235,7 +238,7 @@ class Downloads(Features, Shares):
         paths = self.pan_members(item) if item.get('manifest') else []
         mark = files.identity(self.folder, item['filePath'], item['size']) if not item.get('manifest') else None
         if mark:
-            self.history.record_pan_artifact(item['id'], item['filePath'], mark)
+            self.history.record_pan_artifact(item, mark)
 
         if hasattr(self, 'accounts') and (mark or paths):
             self.accounts.cloud.completed('pan:' + item['id'], item['filePath'], item['name'], item['provider'],
@@ -259,17 +262,14 @@ class Downloads(Features, Shares):
         if video:
             return self.history.artifact(video[1])
         pan = re.fullmatch(r'/api/files/pan/([a-zA-Z0-9_-]{1,64})(?:/([1-9][0-9]{0,17}))?', path)
-        if pan and self.pan_version:
-            for item in self.pan.call('listTasks', timeout=2) or []:
-                if item['id'] != pan[1] or item['status'] != 'completed':
-                    continue
-                if pan[2]:
-                    record = self.history.output(pan[2], pan=pan[1])
-                    if record and Path(record[0]).is_relative_to(item['filePath']):
-                        return record
-                    return None
-                if mark := self.pan_identity(item):
-                    return item['filePath'], mark
+        if pan and (item := self.pan_record(pan[1])):
+            if pan[2]:
+                record = self.history.output(pan[2], pan=pan[1])
+                if record and Path(record[0]).is_relative_to(item['filePath']):
+                    return record
+                return None
+            if mark := self.pan_identity(item):
+                return item['filePath'], mark
         return None
 
     @staticmethod
@@ -441,7 +441,8 @@ class Downloads(Features, Shares):
                     self.history.add_parse('pan', f"{link['provider']}:{link['id']}", result['title'],
                                            result['providerName'], '', link['url'], count=len(result['entries'] or []))
                     self.update(job_id, state='ready', title=result['title'], platform=result['providerName'],
-                                provider=link['provider'], dirs=[], entries=result['entries'] or [], note=note, error='')
+                                revision=self.jobs[job_id]['view'].get('revision', 0) + 1, provider=link['provider'],
+                                dirs=[], entries=result['entries'] or [], note=note, error='')
         except PanError as exc:
             self.update(job_id, state='error', error=str(exc))
 
@@ -579,6 +580,8 @@ class Downloads(Features, Shares):
             return self.retry_pan(batch=task_id)
         if kind == 'pan':
             if action in ('remove', 'cancel'):
+                if action == 'remove' and (item := self.pan_record(task_id)):
+                    self.history.retain_pan_details(item)
                 self.pan.call('removeMany', ids=[task_id], deleteFile=False)
             else:
                 self.pan.call(action, id=task_id)

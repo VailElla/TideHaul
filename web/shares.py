@@ -113,7 +113,7 @@ class Shares:
             path = root / rel
             if mark := files.identity(self.folder, path, entry['size']):
                 members.append((str(path), mark, entry['size']))
-        if self.history.record_pan_members(item['id'], str(root), members):
+        if self.history.record_pan_artifact(item, 'manifest', members):
             return [p for p, _, _ in members]
         return []
 
@@ -124,3 +124,25 @@ class Shares:
                 outputs.append({'name': Path(path).relative_to(item['filePath']).as_posix(), 'size': size,
                                 'download': f"/api/files/pan/{item['id']}/{fid}"})
         return outputs
+
+    def pan_history_row(self, item):
+        row = {'id': 'pan:' + item['id'], 'title': item['name'], 'platform': item['provider'],
+               'quality': '网盘 / 种子', 'size': item['size'], 'ts': item['finishedAt'] / 1000,
+               'filepath': item['filePath'], 'verified': item.get('verified'), 'files': item.get('files')}
+        if self.pan_identity(item):
+            row['download'] = f"/api/files/pan/{item['id']}"
+        elif item['provider'] == 'torrent':
+            row['outputs'] = self.pan_outputs(item)
+        return row
+
+    def pan_record(self, task_id):
+        # Live tasks still take precedence (never serve a paused/incomplete
+        # task). Removed tasks and offline engines use the completion record.
+        if self.pan_version:
+            try:
+                for item in self.pan.call('listTasks', timeout=2) or []:
+                    if item['id'] == task_id:
+                        return item if item['status'] == 'completed' else None
+            except PanError:
+                pass
+        return self.history.pan_downloads(task_id).get(task_id)
