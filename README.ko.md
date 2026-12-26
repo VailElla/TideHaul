@@ -1,5 +1,6 @@
 <p align="center">
-  <a href="./README.md">English</a> &nbsp;·&nbsp; <a href="./README.zh-CN.md">简体中文</a> &nbsp;·&nbsp; <a href="./README.ja.md">日本語</a> &nbsp;·&nbsp; <strong>한국어</strong>
+  <a href="./README.md">English</a> &nbsp;·&nbsp; <a href="./README.zh-CN.md">简体中文</a> &nbsp;·&nbsp; <a href="./README.zh-TW.md">繁體中文</a> &nbsp;·&nbsp; <a href="./README.ja.md">日本語</a> &nbsp;·&nbsp; <strong>한국어</strong><br>
+  <a href="./README.es.md">Español</a> &nbsp;·&nbsp; <a href="./README.fr.md">Français</a> &nbsp;·&nbsp; <a href="./README.de.md">Deutsch</a> &nbsp;·&nbsp; <a href="./README.ru.md">Русский</a> &nbsp;·&nbsp; <a href="./README.pt-BR.md">Português</a>
 </p>
 
 # TideHaul
@@ -13,10 +14,10 @@
 | 플랫폼 | 포장 마무리 장식 | 시작 방법 |
 |---|---|---|
 | Windows x64 | `windows-x64.zip` | 압축 해제 디렉터리에서 `TideHaul.exe`를 두 번 클릭하거나 `.\TideHaul.exe`를 실행하세요 |
-| macOS Apple Silicon | `macos-arm64.tar.gz` | `tar -xzf 文件名`로 압축을 해제한 후 `TideHaul`로 진입하여 `./TideHaul`을 실행하세요 |
+| macOS Apple Silicon | `macos-arm64.tar.gz` | `tar -xzf 파일명`로 압축을 해제한 후 `TideHaul`로 진입하여 `./TideHaul`을 실행하세요 |
 | Linux x64 (Ubuntu 22.04 빌드) | `linux-x64.tar.gz` | 위와 동일하며, 호환 가능한 glibc가 필요합니다. Alpine/musl은 적용되지 않습니다 |
 
-Windows에서는 `Get-FileHash 文件名 -Algorithm SHA256`를 실행할 수 있으며, macOS에서는 `shasum -a 256 -c 文件名.sha256`를 사용하고, Linux에서는 `sha256sum -c 文件名.sha256`를 사용합니다. Windows용 패키지에는 코드 서명이 없으며, macOS는 Developer ID 서명 및 공증이 이루어지지 않아 시스템이 실행을 차단할 수 있습니다. 다른 아키텍처에서 또는 미리 컴파일된 패키지를 실행할 수 없는 경우 소스 코드로부터 시작하십시오.
+Windows에서는 `Get-FileHash 파일명 -Algorithm SHA256`를 실행할 수 있으며, macOS에서는 `shasum -a 256 -c 파일명.sha256`를 사용하고, Linux에서는 `sha256sum -c 파일명.sha256`를 사용합니다. Windows용 패키지에는 코드 서명이 없으며, macOS는 Developer ID 서명 및 공증이 이루어지지 않아 시스템이 실행을 차단할 수 있습니다. 다른 아키텍처에서 또는 미리 컴파일된 패키지를 실행할 수 없는 경우 소스 코드로부터 시작하십시오.
 
 실행 후 [127.0.0.1:8787](http://127.0.0.1:8787/)을 열고 터미널 창을 유지한 채 Ctrl+C를 눌러 중지하세요. 음성과 영상을 합치고 변환 코덱을 적용하려면 **FFmpeg와 FFprobe**를 별도로 설치하여 `PATH`에 추가해야 하며, 일부 사이트에서는 Deno도 필요합니다. 이 세 가지는 패키지에 포함되어 제공되지 않습니다.
 

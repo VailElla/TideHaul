@@ -1,5 +1,6 @@
 <p align="center">
-  <strong>English</strong> &nbsp;·&nbsp; <a href="./README.zh-CN.md">简体中文</a> &nbsp;·&nbsp; <a href="./README.ja.md">日本語</a> &nbsp;·&nbsp; <a href="./README.ko.md">한국어</a>
+  <strong>English</strong> &nbsp;·&nbsp; <a href="./README.zh-CN.md">简体中文</a> &nbsp;·&nbsp; <a href="./README.zh-TW.md">繁體中文</a> &nbsp;·&nbsp; <a href="./README.ja.md">日本語</a> &nbsp;·&nbsp; <a href="./README.ko.md">한국어</a><br>
+  <a href="./README.es.md">Español</a> &nbsp;·&nbsp; <a href="./README.fr.md">Français</a> &nbsp;·&nbsp; <a href="./README.de.md">Deutsch</a> &nbsp;·&nbsp; <a href="./README.ru.md">Русский</a> &nbsp;·&nbsp; <a href="./README.pt-BR.md">Português</a>
 </p>
 
 # TideHaul
@@ -13,10 +14,10 @@ Download the platform package and its corresponding `.sha256` file from [GitHub 
 | Platform | Filename suffix | How to start |
 |---|---|---|
 | Windows x64 | `windows-x64.zip` | Double-click `TideHaul.exe` in the extraction directory, or run `.\TideHaul.exe` |
-| macOS Apple Silicon | `macos-arm64.tar.gz` | Extract using `tar -xzf 文件名`, navigate into `TideHaul`, and run `./TideHaul` |
+| macOS Apple Silicon | `macos-arm64.tar.gz` | Extract using `tar -xzf filename`, navigate into `TideHaul`, and run `./TideHaul` |
 | Linux x64 (Ubuntu 22.04 build) | `linux-x64.tar.gz` | Same as above; requires compatible glibc; Alpine/musl is not applicable |
 
-On Windows, run `Get-FileHash 文件名 -Algorithm SHA256`; on macOS, use `shasum -a 256 -c 文件名.sha256`; on Linux, use `sha256sum -c 文件名.sha256`. The Windows package is unsigned and the macOS package has neither a Developer ID signature nor notarization, so the system may block execution. If the package is compiled for other architectures or cannot be run, start it from the source code.
+On Windows, run `Get-FileHash filename -Algorithm SHA256`; on macOS, use `shasum -a 256 -c filename.sha256`; on Linux, use `sha256sum -c filename.sha256`. The Windows package is unsigned and the macOS package has neither a Developer ID signature nor notarization, so the system may block execution. If the package is compiled for other architectures or cannot be run, start it from the source code.
 
 After startup, open [127.0.0.1:8787](http://127.0.0.1:8787/), keep the terminal window open, and press Ctrl+C to stop. Merging audio and video and transcoding require installing **FFmpeg and FFprobe** separately and adding them to `PATH`; some sites also require Deno, and none of these three tools are included with the package.
 
@@ -32,7 +33,7 @@ uv run --no-project --offline python -m web.server
 
 Open [127.0.0.1:8787](http://127.0.0.1:8787/) on the same computer, paste the link you have permission to download, and select the format. Press Ctrl+C to stop the service. The service will continue running even after the browser closes. The optional Go engine supports cloud storage sharing and BT; video and image downloads work without it. See [Platform-Specific Guides and API](web/README.md) for details.
 
-By default, it is used only on the local machine. Starting with version 0.2.0, a restricted reverse proxy can be configured via [Local Network Sharing Guide](web/README.md#可选局域网共享), allowing access via mobile devices; in the queue or history, click "Save to This Device" to retrieve completed downloads and attachments. The service still only listens on IPv4 loopback addresses and does not provide account authentication; shared users can use the same login, settings, backups, queue, original links, error details, and history, and it should not be exposed to the public internet. Download history, sharing addresses, and logs may contain sensitive information, so do not upload them. When Windows parses certain YouTube links, if no JavaScript runtime is available, the core may download and validate the runtime from the official Deno release page.
+By default, it is used only on the local machine. Starting with version 0.2.0, a restricted reverse proxy can be configured via [Anleitung zur Freigabe im lokalen Netzwerk](web/README.md#可选局域网共享), allowing access via mobile devices; in the queue or history, click "Save to This Device" to retrieve completed downloads and attachments. The service still only listens on IPv4 loopback addresses and does not provide account authentication; shared users can use the same login, settings, backups, queue, original links, error details, and history, and it should not be exposed to the public internet. Download history, sharing addresses, and logs may contain sensitive information, so do not upload them. When Windows parses certain YouTube links, if no JavaScript runtime is available, the core may download and validate the runtime from the official Deno release page.
 
 The newly added [Browser Feature Comparison Table](web/PARITY.md) and [Account and Backup Guide](web/ACCOUNTS.md) in the development branch are based on the source code and do not imply that these features were already included in the previous release package.
 
