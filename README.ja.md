@@ -1,5 +1,6 @@
 <p align="center">
-  <a href="./README.md">English</a> &nbsp;·&nbsp; <a href="./README.zh-CN.md">简体中文</a> &nbsp;·&nbsp; <strong>日本語</strong> &nbsp;·&nbsp; <a href="./README.ko.md">한국어</a>
+  <a href="./README.md">English</a> &nbsp;·&nbsp; <a href="./README.zh-CN.md">简体中文</a> &nbsp;·&nbsp; <a href="./README.zh-TW.md">繁體中文</a> &nbsp;·&nbsp; <strong>日本語</strong> &nbsp;·&nbsp; <a href="./README.ko.md">한국어</a><br>
+  <a href="./README.es.md">Español</a> &nbsp;·&nbsp; <a href="./README.fr.md">Français</a> &nbsp;·&nbsp; <a href="./README.de.md">Deutsch</a> &nbsp;·&nbsp; <a href="./README.ru.md">Русский</a> &nbsp;·&nbsp; <a href="./README.pt-BR.md">Português</a>
 </p>
 
 # TideHaul
@@ -13,10 +14,10 @@
 | プラットフォーム | パッケージ装飾 | 起動方法 |
 |---|---|---|
 | Windows x64 | `windows-x64.zip` | 解凍ディレクトリで `TideHaul.exe` をダブルクリックするか、`.\TideHaul.exe` を実行する |
-| macOS Apple Silicon | `macos-arm64.tar.gz` | `tar -xzf 文件名` で解凍し、`TideHaul` に移動して `./TideHaul` を実行する |
+| macOS Apple Silicon | `macos-arm64.tar.gz` | `tar -xzf ファイル名` で解凍し、`TideHaul` に移動して `./TideHaul` を実行する |
 | Linux x64（Ubuntu 22.04 ビルド） | `linux-x64.tar.gz` | 同上。互換性のある glibc が必要。Alpine/musl は対象外 |
 
-Windowsでは`Get-FileHash 文件名 -Algorithm SHA256`を実行できます。macOSでは`shasum -a 256 -c 文件名.sha256`、Linuxでは`sha256sum -c 文件名.sha256`を使用します。Windowsにはコード署名がありません。macOSではDeveloper ID署名および公証が行われておらず、システムによって実行が阻止される可能性があります。他のアーキテクチャや、プリコンパイル済みパッケージを実行できない場合は、ソースコードから起動してください。
+Windowsでは`Get-FileHash ファイル名 -Algorithm SHA256`を実行できます。macOSでは`shasum -a 256 -c ファイル名.sha256`、Linuxでは`sha256sum -c ファイル名.sha256`を使用します。Windowsにはコード署名がありません。macOSではDeveloper ID署名および公証が行われておらず、システムによって実行が阻止される可能性があります。他のアーキテクチャや、プリコンパイル済みパッケージを実行できない場合は、ソースコードから起動してください。
 
 起動後、[127.0.0.1:8787](http://127.0.0.1:8787/)を開き、ターミナルウィンドウを保持したまま Ctrl+C で停止する。音声・映像の統合や変換コーデックには、別途 **FFmpeg と FFprobe** をインストールし `PATH` に追加する必要があり、一部のサイトでは Deno も必要となる。これら3つはパッケージには含まれていない。
 
